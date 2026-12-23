@@ -1,0 +1,210 @@
+using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+using Nocturne.Core.Contracts.V4;
+
+namespace Nocturne.Connectors.Core.Interfaces;
+
+public interface IMetadataPublisher
+{
+    Task<bool> PublishProfilesAsync(
+        IEnumerable<Profile> profiles,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Every live basal schedule that <paramref name="source"/> stored for a profile in
+    /// <paramref name="profileNames"/>, each keyed by its document and name (<see cref="LegacyIdCase.DocumentKey"/>).
+    /// A read that fails throws, so a caller never takes the failure for a source with no stored schedules.
+    /// </summary>
+    Task<IReadOnlyList<BasalSchedule>> GetStoredBasalSchedulesAsync(
+        string source,
+        IReadOnlyCollection<string> profileNames,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> PublishFoodAsync(
+        IEnumerable<Food> foods,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<ConnectorFoodEntry>?> PublishConnectorFoodEntriesAsync(
+        IEnumerable<ConnectorFoodEntryImport> entries,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Every stored food entry of <paramref name="source"/> that is not deleted, by its external entry id. A
+    /// read that fails throws, so a caller never takes the failure for a source with no stored entries.
+    /// </summary>
+    Task<IReadOnlyDictionary<string, StoredFoodEntry>> GetStoredFoodEntriesAsync(
+        string source,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The external entry ids of the food entries <see cref="ReconcileConnectorFoodEntriesAsync"/> would
+    /// withdraw, or <c>null</c> if they could not be read.
+    /// </summary>
+    Task<IReadOnlyList<string>?> FindMissingConnectorFoodEntriesAsync(
+        IEnumerable<string> presentExternalEntryIds,
+        DateTimeOffset from,
+        DateTimeOffset to,
+        string source,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Withdraws pending food entries in <paramref name="from"/>..<paramref name="to"/> that
+    /// <paramref name="presentExternalEntryIds"/> does not mention. Call only after reading the source
+    /// exhaustively: absence from a partial read is not evidence of a deletion, and an incomplete list
+    /// withdraws every entry it omitted.
+    /// </summary>
+    /// <returns>The number of entries withdrawn, or <c>null</c> if reconciliation failed.</returns>
+    Task<int?> ReconcileConnectorFoodEntriesAsync(
+        IEnumerable<string> presentExternalEntryIds,
+        DateTimeOffset from,
+        DateTimeOffset to,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    Task<bool> PublishActivityAsync(
+        IEnumerable<Activity> activities,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Publishes activities a source may already have delivered: one never stored is created, and one the
+    /// source has changed since it was stored is written again. An edit made in Nocturne stays until the
+    /// source changes the activity, and nothing the user deleted comes back.
+    /// </summary>
+    /// <returns>How many were written, or null when the write failed.</returns>
+    Task<int?> PublishRecentActivityAsync(
+        IEnumerable<Activity> activities,
+        string source,
+        WriteOrigin origin,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The ids of the activities <paramref name="source"/> has stored with a time in
+    /// [<paramref name="from"/>, <paramref name="to"/>], each with that time.
+    /// </summary>
+    Task<IReadOnlyDictionary<string, DateTime>> GetStoredActivityIdsAsync(
+        string source,
+        DateTime from,
+        DateTime to,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Deletes <paramref name="source"/>'s activities under <paramref name="ids"/> as a system sweep, so
+    /// the source can publish them again should they reappear. Other sources' activities are left alone.
+    /// </summary>
+    /// <returns>How many activities were deleted.</returns>
+    Task<int> DeleteActivityAsync(
+        string source,
+        IReadOnlySet<string> ids,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> PublishStateSpansAsync(
+        IEnumerable<StateSpan> stateSpans,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The state spans of <paramref name="category"/> that <paramref name="source"/> stored and that have
+    /// not ended, by legacy id, each with its start.
+    /// </summary>
+    Task<IReadOnlyDictionary<string, DateTime>> GetOpenStateSpansAsync(
+        string source,
+        StateSpanCategory category,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The live state spans of <paramref name="category"/> stored under any of <paramref name="originalIds"/>,
+    /// whatever their source: the rows a publish of those ids writes over.
+    /// </summary>
+    Task<IReadOnlyList<StateSpan>> GetStateSpansKeyedAsync(
+        StateSpanCategory category,
+        IReadOnlyCollection<string> originalIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Upserts the active-program readings a connector reports as effective
+    /// <see cref="ProfileActivation"/>s, keyed by their <see cref="ProfileActivation.SyncIdentifier"/>.
+    /// </summary>
+    Task<bool> PublishProfileActivationsAsync(
+        IEnumerable<ProfileActivation> activations,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    Task<bool> PublishSystemEventsAsync(
+        IEnumerable<SystemEvent> systemEvents,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    Task<bool> PublishNotesAsync(
+        IEnumerable<Note> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Upserts body-weight measurements. A record matches a stored one by its sync identifier, else by
+    /// its <see cref="BodyWeight.Id"/>, so re-syncs update in place rather than duplicating.
+    /// </summary>
+    Task<bool> PublishBodyWeightsAsync(
+        IEnumerable<BodyWeight> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Upserts step-count records. A record matches a stored one by its sync identifier, else by its
+    /// <see cref="StepCount.Id"/>, so re-syncs update in place rather than duplicating.
+    /// </summary>
+    Task<bool> PublishStepCountsAsync(
+        IEnumerable<StepCount> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Upserts heart-rate records. A record matches a stored one by its sync identifier, else by its
+    /// <see cref="HeartRate.Id"/>, so re-syncs update in place rather than duplicating.
+    /// </summary>
+    Task<bool> PublishHeartRatesAsync(
+        IEnumerable<HeartRate> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Upserts sleep sessions, keyed by <see cref="SleepSession.Source"/> and
+    /// <see cref="SleepSession.OriginalId"/> so re-syncs replace a session in place rather than
+    /// duplicating it. A session the user deleted is left out.
+    /// </summary>
+    Task<bool> PublishSleepSessionsAsync(
+        IEnumerable<SleepSession> records,
+        string source,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns the timestamp of the most recent activity record written by
+    /// <paramref name="source"/>, used by connectors to resume catch-up from where they left off,
+    /// or <c>null</c> when this source has written none at or before <paramref name="notAfter"/>.
+    /// </summary>
+    /// <param name="source">The connector data source (e.g. <c>nightscout-connector</c>).</param>
+    /// <param name="notAfter">Records dated later are not read (<see cref="DeviceClockSkew.LatestCredible"/>).</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    Task<DateTime?> GetLatestActivityTimestampAsync(
+        string source,
+        DateTime notAfter,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns the start of the most recent state span <paramref name="source"/> published through
+    /// <see cref="PublishStateSpansAsync"/>, or <c>null</c> when it has published none at or before
+    /// <paramref name="notAfter"/>. Activity spans share the table but not this watermark; see
+    /// <see cref="GetLatestActivityTimestampAsync"/>.
+    /// </summary>
+    /// <param name="source">The connector data source (e.g. <c>nocturne-remote-connector</c>).</param>
+    /// <param name="notAfter">Records dated later are not read (<see cref="DeviceClockSkew.LatestCredible"/>).</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    Task<DateTime?> GetLatestStateSpanTimestampAsync(
+        string source,
+        DateTime notAfter,
+        CancellationToken cancellationToken = default);
+}

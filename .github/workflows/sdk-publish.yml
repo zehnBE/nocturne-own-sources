@@ -1,0 +1,669 @@
+name: Publish SDKs
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Override SDK version (e.g., 0.1.0-beta.1)"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: "11.0.x"
+  NODE_VERSION: "24"
+
+jobs:
+  # A missing registry secret skips that target instead of failing the release run. Untagged runs
+  # publish nothing, so they still build every target. Targets that publish through trusted
+  # publishing (C#, TypeScript, Python, Rust) hold no secret and are not checked here.
+  secrets:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      kotlin: ${{ steps.check.outputs.kotlin }}
+      java: ${{ steps.check.outputs.java }}
+      swift: ${{ steps.check.outputs.swift }}
+    steps:
+      - name: Check registry secrets
+        id: check
+        env:
+          MAVEN_SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
+          MAVEN_SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+          SWIFT_SDK_DEPLOY_KEY: ${{ secrets.SWIFT_SDK_DEPLOY_KEY }}
+        run: |
+          check() {
+            target="$1"
+            shift
+            ready=true
+            for name in "$@"; do
+              if [[ -z "${!name}" ]]; then
+                echo "::warning title=Skipping $target publish::Secret $name is not set"
+                ready=false
+              fi
+            done
+            echo "$target=$ready" >> "$GITHUB_OUTPUT"
+          }
+
+          check kotlin MAVEN_SIGNING_KEY MAVEN_SIGNING_PASSWORD MAVEN_USERNAME MAVEN_PASSWORD
+          check java MAVEN_SIGNING_KEY MAVEN_SIGNING_PASSWORD MAVEN_USERNAME MAVEN_PASSWORD
+          check swift SWIFT_SDK_DEPLOY_KEY
+
+  generate-spec:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sdk_version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Set up Node and pnpm
+        uses: ./.github/actions/setup-pnpm
+        with:
+          install: src/Web
+
+      - name: Build bridge package
+        working-directory: src/Web/packages/bridge
+        run: pnpm run build
+
+      - name: Restore .NET dependencies
+        run: dotnet restore
+
+      - name: Build API and generate OpenAPI spec
+        working-directory: src/API/Nocturne.API
+        run: dotnet build -c Release
+
+      - name: Determine SDK version
+        id: version
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          if [[ -n "$VERSION_OVERRIDE" ]]; then
+            echo "version=$VERSION_OVERRIDE" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Filter spec to SDK endpoints (V4 + OAuth)
+        run: node sdk/filter-v4-spec.js src/Web/packages/api-client/src/openapi.json sdk/openapi-v4.json
+
+      - name: Upload V4 OpenAPI spec
+        uses: actions/upload-artifact@v6
+        with:
+          name: openapi-v4-spec
+          path: sdk/openapi-v4.json
+
+  publish-csharp:
+    needs: generate-spec
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download V4 spec
+        uses: actions/download-artifact@v7
+        with:
+          name: openapi-v4-spec
+          path: sdk/
+
+      - name: Generate C# SDK
+        uses: docker://openapitools/openapi-generator-cli:v7.21.0
+        with:
+          args: >-
+            generate
+            -i sdk/openapi-v4.json
+            -c sdk/csharp/config.yaml
+            -o sdk/csharp/out
+            --additional-properties=packageVersion=${{ needs.generate-spec.outputs.sdk_version }}
+
+      - name: Fix file permissions
+        run: sudo chown -R "$USER:$USER" sdk/csharp/out
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          # 11.0 satisfies the repository's global.json, which applies to sdk/csharp/out.
+          dotnet-version: |
+            8.0.x
+            11.0.x
+
+      - name: Build and pack
+        working-directory: sdk/csharp/out
+        run: |
+          dotnet build -c Release
+          dotnet pack -c Release -o ../../../nupkg
+
+      - name: NuGet login (trusted publishing)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: rcgy
+
+      - name: Publish to NuGet
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: dotnet nuget push nupkg/*.nupkg --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+  # npm trusted publishing: the package's trusted publisher names this repository and this
+  # workflow, with no environment, so the job must not declare one. Provenance comes with it.
+  publish-typescript:
+    needs: generate-spec
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download V4 spec
+        uses: actions/download-artifact@v7
+        with:
+          name: openapi-v4-spec
+          path: sdk/
+
+      - name: Authenticate with the bearer scheme only
+        run: node sdk/typescript/bearer-only.js sdk/openapi-v4.json
+
+      - name: Name integer enum members in TypeScript style
+        run: node sdk/name-integer-enum-members.js sdk/openapi-v4.json typescript
+
+      - name: Generate TypeScript SDK
+        uses: docker://openapitools/openapi-generator-cli:v7.21.0
+        with:
+          args: >-
+            generate
+            -i sdk/openapi-v4.json
+            -c sdk/typescript/config.yaml
+            -o sdk/typescript/out
+            --additional-properties=npmVersion=${{ needs.generate-spec.outputs.sdk_version }}
+
+      - name: Fix file permissions
+        run: sudo chown -R "$USER:$USER" sdk/typescript/out
+
+      - name: Add the license text
+        run: cp sdk/LICENSE sdk/typescript/out/LICENSE
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          check-latest: true
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Ensure npm supports trusted publishing
+        run: |
+          if ! printf '%s\n' 11.5.1 "$(npm --version)" | sort -V -C; then
+            npm install -g npm@^11.5.1
+          fi
+          npm --version
+
+      - name: Build
+        working-directory: sdk/typescript/out
+        run: |
+          npm install
+          npm run build
+
+      # A dry run makes the same OIDC token exchange as a publish, so a branch run shows whether npm's
+      # trusted publisher accepts this workflow before a tag depends on it. npm logs the exchange
+      # only at verbose level.
+      - name: Check npm trusted publishing
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        working-directory: sdk/typescript/out
+        run: |
+          npm publish --dry-run --access public --tag dev --loglevel verbose > "$RUNNER_TEMP/npm-publish.log" 2>&1 || true
+          grep -E "oidc|ERR!|npm error" "$RUNNER_TEMP/npm-publish.log" || true
+          grep -q "oidc Successfully retrieved and set token" "$RUNNER_TEMP/npm-publish.log"
+
+      - name: Publish to npm
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: sdk/typescript/out
+        run: npm publish --access public --loglevel verbose
+
+  publish-kotlin:
+    needs: [generate-spec, secrets]
+    if: needs.secrets.outputs.kotlin == 'true' || !startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download V4 spec
+        uses: actions/download-artifact@v7
+        with:
+          name: openapi-v4-spec
+          path: sdk/
+
+      - name: Generate Kotlin SDK
+        uses: docker://openapitools/openapi-generator-cli:v7.21.0
+        with:
+          args: >-
+            generate
+            -i sdk/openapi-v4.json
+            -c sdk/kotlin/config.yaml
+            -o sdk/kotlin/out
+            --ignore-file-override sdk/kotlin/.openapi-generator-ignore
+            --additional-properties=artifactVersion=${{ needs.generate-spec.outputs.sdk_version }}
+
+      - name: Fix file permissions
+        run: |
+          sudo chown -R "$USER:$USER" sdk/kotlin/out
+          chmod +x sdk/kotlin/out/gradlew
+
+      - name: Verify no Apache Oltu in generated sources
+        run: |
+          if grep -rn "org.apache.oltu" sdk/kotlin/out; then
+            echo "Generated Kotlin SDK references Apache Oltu"
+            exit 1
+          fi
+
+      - name: Apply publish overlay
+        run: cat sdk/kotlin/publish.gradle >> sdk/kotlin/out/build.gradle
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and publish to local
+        working-directory: sdk/kotlin/out
+        # The generated sources outgrew the default Gradle and Kotlin daemon heaps.
+        run: ./gradlew build publishToMavenLocal -Dorg.gradle.jvmargs=-Xmx4g -Pkotlin.daemon.jvmargs=-Xmx4g
+        env:
+          SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+
+      - name: Upload to Maven Central
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cd ~/.m2/repository
+          # Generate MD5 and SHA1 checksums required by Maven Central
+          find org/nightscoutfoundation/nocturne -type f ! -name '*.md5' ! -name '*.sha1' ! -name 'maven-metadata-local.xml' ! -name '_remote.repositories' | while read -r f; do
+            md5sum "$f" | awk '{print $1}' > "$f.md5"
+            sha1sum "$f" | awk '{print $1}' > "$f.sha1"
+          done
+          zip -r "$GITHUB_WORKSPACE"/kotlin-bundle.zip org/nightscoutfoundation/nocturne/ -x '*/maven-metadata-local.xml' '*/_remote.repositories'
+          cd "$GITHUB_WORKSPACE"
+          UPLOAD_RESPONSE=$(curl -s -w "\n%{http_code}" \
+            -u "$MAVEN_USERNAME:$MAVEN_PASSWORD" \
+            -F "bundle=@kotlin-bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC")
+          HTTP_CODE=$(echo "$UPLOAD_RESPONSE" | tail -1)
+          BODY=$(echo "$UPLOAD_RESPONSE" | head -n -1)
+          echo "Response: $BODY (HTTP $HTTP_CODE)"
+          if [ "$HTTP_CODE" -ge 400 ]; then exit 1; fi
+        env:
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+
+  publish-swift:
+    needs: [generate-spec, secrets]
+    if: needs.secrets.outputs.swift == 'true' || !startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download V4 spec
+        uses: actions/download-artifact@v7
+        with:
+          name: openapi-v4-spec
+          path: sdk/
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # brew's openapi-generator formula always installs latest, unlike the
+      # pinned :v7.21.0 Docker image the other SDK targets use (Docker isn't
+      # available on GitHub-hosted macOS runners). Pin the same version here
+      # via the jar directly, so all seven targets generate from one
+      # reproducible generator version.
+      - name: Install OpenAPI Generator
+        run: curl -L -o openapi-generator-cli.jar https://repo1.maven.org/maven2/org/openapitools/openapi-generator-cli/7.21.0/openapi-generator-cli-7.21.0.jar
+
+      - name: Name integer enum members in Swift style
+        run: node sdk/name-integer-enum-members.js sdk/openapi-v4.json swift
+
+      - name: Generate Swift SDK
+        run: |
+          java -jar openapi-generator-cli.jar generate \
+            -i sdk/openapi-v4.json \
+            -c sdk/swift/config.yaml \
+            -o sdk/swift/out \
+            --ignore-file-override sdk/swift/.openapi-generator-ignore \
+            --additional-properties=podVersion=${{ needs.generate-spec.outputs.sdk_version }}
+
+      - name: Patch generated Swift code
+        run: |
+          python3 sdk/swift/fix-generated.py sdk/swift/out/Sources
+
+      - name: Build
+        working-directory: sdk/swift/out
+        run: swift build
+
+      - name: Publish to nocturne-swift repo
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SDK_DEPLOY_KEY: ${{ secrets.SWIFT_SDK_DEPLOY_KEY }}
+          SDK_VERSION: ${{ needs.generate-spec.outputs.sdk_version }}
+        run: |
+          # Configure SSH for the deploy key
+          mkdir -p ~/.ssh
+          echo "$SDK_DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=accept-new"
+
+          # Clone the target repo
+          git clone git@github.com:nightscout/nocturne-swift.git /tmp/nocturne-swift
+
+          # Replace contents with generated SDK (preserve .git)
+          find /tmp/nocturne-swift -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -r sdk/swift/out/Package.swift /tmp/nocturne-swift/
+          cp -r sdk/swift/out/Sources /tmp/nocturne-swift/
+          cp -r sdk/swift/out/README.md /tmp/nocturne-swift/
+          cp sdk/LICENSE /tmp/nocturne-swift/LICENSE
+
+          # Commit and tag
+          cd /tmp/nocturne-swift
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Update SDK to v${SDK_VERSION}"
+          fi
+          git tag -f "${SDK_VERSION}"
+          git push origin main
+          git push origin "${SDK_VERSION}"
+
+          # Cleanup
+          rm -f ~/.ssh/deploy_key
+
+  publish-python:
+    needs: generate-spec
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download V4 spec
+        uses: actions/download-artifact@v7
+        with:
+          name: openapi-v4-spec
+          path: sdk/
+
+      # PEP 440 has no "-dev.<sha>" pre-release, so an untagged build is a dev release that carries
+      # its commit as the local label.
+      - name: Determine Python package version
+        id: pyversion
+        env:
+          SDK_VERSION: ${{ needs.generate-spec.outputs.sdk_version }}
+        run: |
+          if [[ "$SDK_VERSION" =~ ^(.+)-dev\.([0-9a-f]+)$ ]]; then
+            echo "version=${BASH_REMATCH[1]}.dev0+g${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$SDK_VERSION" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Name integer enum members in Python style
+        run: node sdk/name-integer-enum-members.js sdk/openapi-v4.json python
+
+      - name: Generate Python SDK
+        uses: docker://openapitools/openapi-generator-cli:v7.21.0
+        with:
+          args: >-
+            generate
+            -i sdk/openapi-v4.json
+            -c sdk/python/config.yaml
+            -o sdk/python/out
+            --additional-properties=packageVersion=${{ steps.pyversion.outputs.version }}
+
+      - name: Fix file permissions
+        run: sudo chown -R "$USER:$USER" sdk/python/out
+
+      - name: Fix package name
+        run: sed -i 's/^name = "nocturne_sdk"/name = "nocturne-py"/' sdk/python/out/pyproject.toml
+
+      - name: Add the license text
+        run: cp sdk/LICENSE sdk/python/out/LICENSE
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install and build
+        working-directory: sdk/python/out
+        run: |
+          pip install build
+          python -m build
+
+      - name: Publish to PyPI
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: sdk/python/out/dist/
+          skip-existing: true
+
+  # Opens the nocturne-py bump PR in the Home Assistant integration (its sdk-bump.yml).
+  notify-home-assistant:
+    needs: [generate-spec, publish-python]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Get integration repo token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.HA_INTEGRATION_APP_ID }}
+          private-key: ${{ secrets.HA_INTEGRATION_APP_PRIVATE_KEY }}
+          owner: ryceg
+          repositories: nocturne-homeassistant
+
+      - name: Dispatch sdk-published
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SDK_VERSION: ${{ needs.generate-spec.outputs.sdk_version }}
+        run: |
+          gh api repos/ryceg/nocturne-homeassistant/dispatches \
+            -f event_type=sdk-published \
+            -f "client_payload[version]=$SDK_VERSION"
+
+  publish-java:
+    needs: [generate-spec, secrets]
+    if: needs.secrets.outputs.java == 'true' || !startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download V4 spec
+        uses: actions/download-artifact@v7
+        with:
+          name: openapi-v4-spec
+          path: sdk/
+
+      - name: Name integer enum members in Java style
+        run: node sdk/name-integer-enum-members.js sdk/openapi-v4.json java
+
+      - name: Generate Java SDK
+        uses: docker://openapitools/openapi-generator-cli:v7.21.0
+        with:
+          args: >-
+            generate
+            -i sdk/openapi-v4.json
+            -c sdk/java/config.yaml
+            -o sdk/java/out
+            --ignore-file-override sdk/java/.openapi-generator-ignore
+            --additional-properties=artifactVersion=${{ needs.generate-spec.outputs.sdk_version }}
+
+      - name: Fix file permissions
+        run: |
+          sudo chown -R "$USER:$USER" sdk/java/out
+          chmod +x sdk/java/out/gradlew
+
+      - name: Verify models tolerate unknown fields and enum values
+        run: bash sdk/verify-tolerant-java-models.sh sdk/java/out
+
+      - name: Verify models share one type adapter
+        run: bash sdk/verify-slim-java-models.sh sdk/java/out
+
+      # `./gradlew build` below runs it.
+      - name: Add the shared model adapter test
+        run: |
+          mkdir -p sdk/java/out/src/test/java/org/nightscoutfoundation/nocturne
+          cp sdk/java/tests/*.java sdk/java/out/src/test/java/org/nightscoutfoundation/nocturne/
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify OkHttp 3.12 floor compatibility
+        working-directory: sdk/java/out
+        run: ./gradlew compileOkhttp3Floor
+
+      - name: Build and publish to local
+        working-directory: sdk/java/out
+        run: ./gradlew build publishToMavenLocal
+        env:
+          SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+
+      - name: Check the jar ships its R8 rules
+        working-directory: sdk/java/out
+        run: |
+          jar="$(ls build/libs/nocturne-java-*.jar | grep -vE -- '-(sources|javadoc)\.jar$')"
+          unzip -l "$jar" | grep -q 'META-INF/proguard/nocturne-java.pro'
+          {
+            echo "### nocturne-java jar"
+            echo "- size: $(stat -c %s "$jar") bytes"
+            echo "- classes: $(unzip -Z1 "$jar" | grep -c '\.class$')"
+            echo "- model classes: $(unzip -Z1 "$jar" | grep -c '/model/.*\.class$')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to Maven Central
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cd ~/.m2/repository
+          # Generate MD5 and SHA1 checksums required by Maven Central
+          find org/nightscoutfoundation/nocturne-java -type f ! -name '*.md5' ! -name '*.sha1' ! -name 'maven-metadata-local.xml' ! -name '_remote.repositories' | while read -r f; do
+            md5sum "$f" | awk '{print $1}' > "$f.md5"
+            sha1sum "$f" | awk '{print $1}' > "$f.sha1"
+          done
+          zip -r "$GITHUB_WORKSPACE"/java-bundle.zip org/nightscoutfoundation/nocturne-java/ -x '*/maven-metadata-local.xml' '*/_remote.repositories'
+          cd "$GITHUB_WORKSPACE"
+          UPLOAD_RESPONSE=$(curl -s -w "\n%{http_code}" \
+            -u "$MAVEN_USERNAME:$MAVEN_PASSWORD" \
+            -F "bundle=@java-bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC")
+          HTTP_CODE=$(echo "$UPLOAD_RESPONSE" | tail -1)
+          BODY=$(echo "$UPLOAD_RESPONSE" | head -n -1)
+          echo "Response: $BODY (HTTP $HTTP_CODE)"
+          if [ "$HTTP_CODE" -ge 400 ]; then exit 1; fi
+        env:
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+
+  # crates.io trusted publishing: the crate's trusted publisher names this repository, this
+  # workflow and the crates-io environment. crates.io adds a trusted publisher only to a crate
+  # that exists, so a CARGO_REGISTRY_TOKEN secret, while set, publishes in its place.
+  publish-rust:
+    needs: generate-spec
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download V4 spec
+        uses: actions/download-artifact@v7
+        with:
+          name: openapi-v4-spec
+          path: sdk/
+
+      - name: Name integer enum members in Rust style
+        run: node sdk/name-integer-enum-members.js sdk/openapi-v4.json rust
+
+      - name: Generate Rust SDK
+        uses: docker://openapitools/openapi-generator-cli:v7.21.0
+        with:
+          args: >-
+            generate
+            -i sdk/openapi-v4.json
+            -c sdk/rust/config.yaml
+            -o sdk/rust/out
+            --additional-properties=packageVersion=${{ needs.generate-spec.outputs.sdk_version }}
+
+      - name: Fix file permissions
+        run: sudo chown -R "$USER:$USER" sdk/rust/out
+
+      - name: Fix crate metadata
+        run: |
+          sed -i 's/^authors = .*/authors = ["Nightscout Foundation"]/' sdk/rust/out/Cargo.toml
+          cp sdk/LICENSE sdk/rust/out/LICENSE
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        working-directory: sdk/rust/out
+        run: cargo build --release
+
+      - name: crates.io login (trusted publishing)
+        if: startsWith(github.ref, 'refs/tags/v') && env.HAS_CARGO_TOKEN != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+        id: crates-io-auth
+
+      - name: Publish to crates.io
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: sdk/rust/out
+        run: cargo publish --allow-dirty
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates-io-auth.outputs.token }}

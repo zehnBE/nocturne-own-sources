@@ -1,0 +1,109 @@
+# The builder output (SvelteKit/Vite build) is architecture-independent JS. No
+# $BUILDPLATFORM pin: it needs BuildKit, and this image is also built with the
+# legacy builder, natively for the runtime architecture.
+FROM node:24-alpine AS builder
+WORKDIR /app
+# Increase Node.js heap size to avoid "JavaScript heap out of memory" in CI
+ENV NODE_OPTIONS="--max-old-space-size=8192"
+
+# The pnpm that packageManager in src/Web/package.json declares (PnpmVersionPinTests pins it).
+# pnpm 10 cannot read this lockfile's patchedDependencies (`pnpm fetch` dies on an undefined patch
+# path).
+RUN npm install -g pnpm@11.5.0
+
+# Fetched from the lockfile alone, so a source change leaves the download layer cached.
+COPY src/Web/package.json src/Web/pnpm-lock.yaml src/Web/pnpm-workspace.yaml ./
+# patchedDependencies in pnpm-workspace.yaml: every install from the lockfile needs the patch files.
+COPY src/Web/patches ./patches
+RUN pnpm fetch
+
+COPY src/Web/wuchale.shared.js ./
+COPY src/Web/locales ./locales
+COPY src/Web/packages ./packages
+# The vendored water-ui library, with its wasm built in CI before the image build.
+COPY src/Web/vendor/water-ui/packages/water-ui ./vendor/water-ui/packages/water-ui
+
+RUN pnpm install --frozen-lockfile --offline
+
+# Build workspace packages required by app
+RUN pnpm --filter @nocturne/bridge run build
+RUN pnpm --filter @nocturne/bot run build
+
+# Set default build-time environment variables for SvelteKit
+ENV PUBLIC_API_URL=http://localhost:1612
+ENV PUBLIC_WEBSOCKET_RECONNECT_ATTEMPTS=5
+ENV PUBLIC_WEBSOCKET_RECONNECT_DELAY=1000
+ENV PUBLIC_WEBSOCKET_MAX_RECONNECT_DELAY=30000
+ENV PUBLIC_WEBSOCKET_PING_TIMEOUT=15000
+ENV PUBLIC_WEBSOCKET_PING_INTERVAL=20000
+
+# A vite build only reads the catalogues: a string they do not hold yet renders
+# empty. They are synced on main after each merge, so a commit can lag them.
+RUN pnpm run translations:sync
+
+# Build the app
+RUN pnpm --filter @nocturne/app run build
+
+# The production dependencies, installed for the target platform: the report image canvas is a
+# native addon. The runtime stage takes the result without pnpm or npm.
+FROM node:24-alpine AS dependencies
+WORKDIR /app
+
+RUN npm install -g pnpm@11.5.0
+
+COPY src/Web/package.json src/Web/pnpm-lock.yaml src/Web/pnpm-workspace.yaml ./
+COPY src/Web/patches ./patches
+COPY src/Web/packages/app/package.json ./packages/app/
+COPY src/Web/packages/bridge/package.json ./packages/bridge/
+
+# The store holds what node_modules links to, so it stays where the runtime stage keeps it. pnpm
+# defaults it under $HOME (/root, mode 0700), which the non-root runtime user (runAsUser 1000)
+# cannot traverse; /usr/local/share is world-traversable in the base image.
+RUN pnpm install --prod --frozen-lockfile --filter @nocturne/app... --store-dir /usr/local/share/pnpm
+
+FROM node:24-alpine
+WORKDIR /app
+
+RUN rm -rf /usr/local/lib/node_modules /opt/yarn-v* \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
+COPY --from=dependencies /usr/local/share/pnpm /usr/local/share/pnpm
+COPY --from=dependencies /app ./
+COPY --from=builder /app/packages/bridge/dist ./packages/bridge/dist
+
+# Run from the app package directory so Node resolves dependencies from
+# /app/packages/app/node_modules instead of relying on root hoisting.
+WORKDIR /app/packages/app
+
+# Copy built artifacts
+COPY --from=builder /app/packages/app/build ./build
+
+# Copy custom server that integrates WebSocket bridge, and the modules it imports
+COPY --from=builder /app/packages/app/server.js ./server.js
+COPY --from=builder /app/packages/app/server-compression.js ./server-compression.js
+COPY --from=builder /app/packages/app/server-origin-warning.js ./server-origin-warning.js
+COPY --from=builder /app/packages/app/server-imports.js ./server-imports.js
+
+# Smoke test the runtime imports: every bare module the server build and server.js import has to
+# resolve from the production install, the canvas the report image worker draws on (a native addon:
+# the musl build must load on alpine) has to load, and so does the worker bundle itself.
+RUN node -e "import('zod'); import('@nocturne/bridge'); import('./server-compression.js'); import('./server-origin-warning.js'); import('./server-imports.js').then((m) => m.assertServerImportsResolve()); import('@napi-rs/canvas').then((c) => c.createCanvas(2, 2).toBuffer('image/png')); import('./build/report-image-worker/worker.mjs')"
+
+ENV NODE_ENV=production
+ENV PORT=5173
+# adapter-node caps request bodies at 512K by default, which rejects support
+# issue screenshot uploads (up to 4 x 10 MB) before they reach the app.
+ENV BODY_SIZE_LIMIT=44M
+EXPOSE 5173
+
+# Compose NOCTURNE_POSTGRES_URI from the nocturne_web role pieces the chart sets;
+# entrypoint.sh honors a directly-provided URI (Aspire/compose) otherwise.
+# COPY + chmod run as root: the legacy builder has no COPY --chmod, and node cannot chmod a root-owned file.
+COPY --from=builder /app/packages/app/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# Runs as the built-in node user (UID 1000): the app files are world-readable, nothing but /tmp is written,
+# and the port is above 1024. USER comes after the chmod above.
+USER node
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["node", "server.js"]

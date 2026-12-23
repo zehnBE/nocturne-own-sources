@@ -1,0 +1,417 @@
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Nocturne.Core.Contracts.Audit;
+using Nocturne.Infrastructure.Data.Entities.V4;
+using Nocturne.Infrastructure.Data.Repositories.V4;
+using Nocturne.Tests.Shared.Infrastructure;
+using Xunit;
+
+namespace Nocturne.Infrastructure.Data.Tests.Repositories;
+
+[Trait("Category", "Unit")]
+[Trait("Category", "Repository")]
+public class PumpSnapshotRepositoryTests : IDisposable
+{
+    private static readonly Guid TenantA = Guid.Parse("00000000-0000-0000-0000-000000000001");
+    private static readonly Guid TenantB = Guid.Parse("00000000-0000-0000-0000-000000000002");
+
+    private readonly NocturneDbContext _context;
+    private readonly PumpSnapshotRepository _repository;
+
+    public PumpSnapshotRepositoryTests()
+    {
+        _context = TestDbContextFactory.CreateInMemoryContext();
+        _context.TenantId = TenantA;
+        _repository = new PumpSnapshotRepository(new TestNocturneDbContextFactory(_context), new SystemAuditContext(), NullLogger<PumpSnapshotRepository>.Instance);
+    }
+
+    public void Dispose()
+    {
+        _context.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    private async Task SeedAsync(Guid tenantId, params (DateTime ts, int? batteryPercent)[] rows)
+    {
+        foreach (var (ts, battery) in rows)
+        {
+            _context.PumpSnapshots.Add(new PumpSnapshotEntity
+            {
+                Id = Guid.CreateVersion7(),
+                TenantId = tenantId,
+                Timestamp = ts,
+                UtcOffset = 0,
+                BatteryPercent = battery,
+                SysCreatedAt = DateTime.UtcNow,
+                SysUpdatedAt = DateTime.UtcNow,
+            });
+        }
+        await _context.SaveChangesAsync();
+    }
+
+    private async Task SeedSourceAsync(Guid tenantId, params (DateTime ts, string? source)[] rows)
+    {
+        foreach (var (ts, source) in rows)
+        {
+            _context.PumpSnapshots.Add(new PumpSnapshotEntity
+            {
+                Id = Guid.CreateVersion7(),
+                TenantId = tenantId,
+                Timestamp = ts,
+                UtcOffset = 0,
+                DataSource = source,
+                SysCreatedAt = DateTime.UtcNow,
+                SysUpdatedAt = DateTime.UtcNow,
+            });
+        }
+        await _context.SaveChangesAsync();
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(null, false)]
+    public async Task GetArrivalsAsync_names_a_snapshot_delivering_only_when_it_says_so(bool? suspended, bool delivering)
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        _context.PumpSnapshots.Add(new PumpSnapshotEntity
+        {
+            Id = Guid.CreateVersion7(),
+            TenantId = TenantA,
+            Timestamp = t,
+            Suspended = suspended,
+            SysCreatedAt = t,
+            SysUpdatedAt = t,
+        });
+        await _context.SaveChangesAsync();
+
+        (await _repository.GetArrivalsAsync(t, null, 10)).Should().ContainSingle().Which.Delivering.Should().Be(delivering);
+    }
+
+    [Fact]
+    public async Task GetPageAfterAsync_reads_each_snapshot_once_by_date_then_id_through_the_bound()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        await SeedAsync(TenantA,
+            (t.AddHours(-1), 1), (t, 2), (t.AddMinutes(5), 3), (t.AddMinutes(5), 4), (t.AddMinutes(10), 5), (t.AddMinutes(15), 6));
+
+        var read = new List<(DateTime At, int? Battery)>();
+        var after = (At: t, Id: Guid.Empty);
+        while (await _repository.GetPageAfterAsync(after, t.AddMinutes(10), 2) is { Count: > 0 } page)
+        {
+            page.Count.Should().BeLessThanOrEqualTo(2);
+            read.AddRange(page.Select(p => (p.Timestamp, p.BatteryPercent)));
+            after = (page[^1].Timestamp, page[^1].Id);
+        }
+
+        read.Select(r => r.Battery).Should().BeEquivalentTo(new int?[] { 2, 3, 4, 5 });
+        read.Select(r => r.At).Should().BeInAscendingOrder();
+    }
+
+    [Fact]
+    public async Task GetPageAfterAsync_reads_only_the_snapshots_stored_by_the_bound()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync(
+            (t, t.AddMinutes(1)), (t.AddMinutes(5), t.AddMinutes(30)), (t.AddMinutes(10), t.AddMinutes(20)),
+            (t.AddMinutes(15), t.AddMinutes(21)));
+
+        var read = await _repository.GetPageAfterAsync((t, Guid.Empty), t.AddMinutes(15), 9, storedBy: t.AddMinutes(20));
+
+        read.Select(p => p.Id).Should().Equal(ids[0], ids[2]);
+    }
+
+    [Fact]
+    public async Task GetByIdsPastClampAsync_reads_only_the_snapshots_asked_for()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync((t, t), (t.AddMinutes(5), t), (t.AddMinutes(10), t));
+
+        var read = await _repository.GetByIdsPastClampAsync([ids[0], ids[2]]);
+
+        read.Select(p => p.Id).Should().BeEquivalentTo([ids[0], ids[2]]);
+    }
+
+    [Fact]
+    public async Task GetTimelineAsync_reads_the_window_with_the_newest_before_it_and_the_first_after_it()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        await SeedAsync(TenantA,
+            (t.AddHours(-3), null), (t.AddHours(-2), null), (t, null), (t.AddHours(1), null), (t.AddHours(2), null), (t.AddHours(3), null));
+
+        var timeline = await _repository.GetTimelineAsync(t, t.AddHours(1));
+
+        timeline.Select(p => p.Timestamp).Should().BeEquivalentTo([t.AddHours(-2), t, t.AddHours(1), t.AddHours(2)]);
+    }
+
+    [Fact]
+    public async Task GetTimelineAsync_given_storedBy_reads_only_the_snapshots_stored_by_then()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var storedBy = t.AddDays(1);
+        await SeedStoredAsync(
+            (t.AddHours(-2), storedBy), (t.AddHours(-1), storedBy.AddSeconds(1)),
+            (t, storedBy), (t.AddMinutes(30), storedBy.AddSeconds(1)),
+            (t.AddHours(1), storedBy.AddSeconds(1)), (t.AddHours(2), storedBy));
+
+        var timeline = await _repository.GetTimelineAsync(t, t.AddMinutes(30), storedBy);
+
+        timeline.Select(p => p.Timestamp).Should().BeEquivalentTo([t.AddHours(-2), t, t.AddHours(2)]);
+    }
+
+    [Fact]
+    public async Task GetTimelineAsync_reads_every_snapshot_at_the_latest_date_before_and_the_first_date_after()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync(
+            (t.AddHours(-2), t), (t.AddHours(-1), t), (t.AddHours(-1), t), (t, t), (t.AddHours(1), t),
+            (t.AddHours(1), t), (t.AddHours(2), t));
+
+        var timeline = await _repository.GetTimelineAsync(t, t);
+
+        timeline.Select(p => p.Id).Should().BeEquivalentTo([ids[1], ids[2], ids[3], ids[4], ids[5]]);
+    }
+
+    [Fact]
+    public async Task GetFirstDeliveringAfterAsync_reads_the_first_snapshot_that_says_delivering_after_each_time()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync(
+            (t, true, t), (t.AddMinutes(5), true, t), (t.AddMinutes(10), null, t), (t.AddMinutes(15), false, t),
+            (t.AddMinutes(20), true, t), (t.AddMinutes(30), false, t));
+
+        var read = await _repository.GetFirstDeliveringAfterAsync(
+            [t, t.AddMinutes(10), t.AddMinutes(10), t.AddMinutes(20), t.AddMinutes(40)], []);
+
+        read.Select(p => p.Id).Should().BeEquivalentTo([ids[3], ids[5]]);
+    }
+
+    [Fact]
+    public async Task GetFirstDeliveringAfterAsync_of_snapshots_dated_together_reads_the_lower_id()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync((t.AddMinutes(10), false, t), (t.AddMinutes(10), false, t));
+
+        var read = await _repository.GetFirstDeliveringAfterAsync([t], []);
+
+        read.Should().ContainSingle().Which.Id.Should().Be(ids.Min());
+    }
+
+    [Fact]
+    public async Task GetFirstDeliveringAfterAsync_reads_only_the_snapshots_stored_by_the_time_given()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync((t.AddMinutes(10), false, t.AddMinutes(30)), (t.AddMinutes(20), false, t.AddMinutes(20)));
+
+        var read = await _repository.GetFirstDeliveringAfterAsync([t], [], storedBy: t.AddMinutes(20));
+
+        read.Should().ContainSingle().Which.Id.Should().Be(ids[1]);
+    }
+
+    [Fact]
+    public async Task GetFirstDeliveringAfterAsync_asked_for_no_time_reads_nothing()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        await SeedStoredAsync((t, false, t));
+
+        (await _repository.GetFirstDeliveringAfterAsync([], [])).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task GetFirstDeliveringAfterAsync_reads_past_the_snapshots_it_is_told_to_leave_out()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync((t.AddMinutes(10), false, t), (t.AddMinutes(20), false, t));
+
+        var read = await _repository.GetFirstDeliveringAfterAsync([t], [ids[0]]);
+
+        read.Should().ContainSingle().Which.Id.Should().Be(ids[1]);
+    }
+
+    [Fact]
+    public async Task GetNearestReportingAsync_reads_past_the_snapshots_that_do_not_say()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync(
+            (t.AddHours(-3), false, t), (t.AddHours(-2), true, t), (t.AddHours(-2), false, t), (t.AddHours(-1), null, t),
+            (t, true, t), (t.AddHours(1), null, t), (t.AddHours(2), false, t.AddHours(9)), (t.AddHours(3), true, t),
+            (t.AddHours(4), false, t));
+
+        var both = await _repository.GetNearestReportingAsync(t, t, storedBy: t.AddHours(5));
+        var before = await _repository.GetNearestReportingAsync(t, null);
+        var after = await _repository.GetNearestReportingAsync(null, t);
+
+        both.Select(p => p.Id).Should().BeEquivalentTo([ids[1], ids[2], ids[7]]);
+        before.Select(p => p.Id).Should().BeEquivalentTo([ids[1], ids[2]]);
+        after.Select(p => p.Id).Should().BeEquivalentTo([ids[6]]);
+    }
+
+    /// <summary>
+    /// A suspended status, one five minutes later that does not say, and one more: only a later one dated and stored past
+    /// the expiry, with none before it that says, gives the first of the two.
+    /// </summary>
+    [Theory]
+    [InlineData(25, 25, null, true)]
+    [InlineData(24, 25, null, false)]
+    [InlineData(25, 1, null, false)]
+    [InlineData(25, 25, false, false)]
+    [InlineData(25, 25, true, false)]
+    public async Task GetFirstOfSilenceAsync_reads_the_first_snapshot_after_a_status_nothing_confirmed_in_time(
+        int dated, int stored, bool? suspended, bool found)
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync(
+            (t, true, t), (t.AddMinutes(5), null, t), (t.AddHours(dated), suspended, t.AddHours(stored)));
+
+        var first = await _repository.GetFirstOfSilenceAsync(t, t.AddHours(24));
+
+        first?.Id.Should().Be(ids[1]);
+        (first is not null).Should().Be(found);
+        (await _repository.GetFirstOfSilenceAsync(t, t.AddHours(24), storedBy: t.AddHours(2))).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetStateChangesAsync_compares_each_snapshot_with_the_newest_before_it_that_says()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        (int Hours, bool? Suspended, bool Changes)[] history =
+        [
+            (0, null, true), (1, false, false), (2, null, false), (3, false, false), (4, true, true), (5, null, true),
+            (6, null, false), (7, true, false), (8, null, true), (31, null, false), (32, null, true), (33, null, false),
+            (34, true, true), (35, false, true), (60, null, false), (61, false, false),
+        ];
+        var ids = await SeedStoredAsync([.. history.Select(h => (t.AddHours(h.Hours), h.Suspended, t.AddHours(h.Hours)))]);
+
+        var changes = await _repository.GetStateChangesAsync(t, null, t.AddHours(100), TimeSpan.FromHours(24));
+        var later = await _repository.GetStateChangesAsync(t.AddHours(20), t.AddHours(32), t.AddHours(34), TimeSpan.FromHours(24));
+
+        changes.Should().BeEquivalentTo(ids.Where((_, i) => history[i].Changes));
+        later.Should().BeEquivalentTo([ids[12]]);
+    }
+
+    [Fact]
+    public async Task GetStateChangesAsync_names_a_snapshot_whose_prior_was_stored_after_it()
+    {
+        var t = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        var ids = await SeedStoredAsync(
+            (t, false, t), (t.AddHours(1), false, t.AddHours(9)), (t.AddHours(2), null, t.AddHours(2)),
+            (t.AddHours(3), false, t.AddHours(3)), (t.AddHours(4), false, t.AddHours(4)));
+
+        var changes = await _repository.GetStateChangesAsync(t, null, t.AddHours(100), TimeSpan.FromHours(24));
+
+        changes.Should().BeEquivalentTo([ids[0], ids[2], ids[3]]);
+    }
+
+    /// <summary>Seeds snapshots dated and stored as given.</summary>
+    private Task<List<Guid>> SeedStoredAsync(params (DateTime At, DateTime StoredAt)[] rows) =>
+        SeedStoredAsync([.. rows.Select(row => (row.At, (bool?)null, row.StoredAt))]);
+
+    /// <summary>Seeds snapshots dated, read as suspended or not, and stored as given.</summary>
+    private async Task<List<Guid>> SeedStoredAsync(params (DateTime At, bool? Suspended, DateTime StoredAt)[] rows)
+    {
+        var ids = rows.Select(_ => Guid.CreateVersion7()).ToList();
+        var entities = rows.Zip(ids, (row, id) => new PumpSnapshotEntity
+        {
+            Id = id,
+            TenantId = TenantA,
+            Timestamp = row.At,
+            Suspended = row.Suspended,
+            UtcOffset = 0,
+        }).ToList();
+        _context.PumpSnapshots.AddRange(entities);
+        await _context.SaveChangesAsync();
+
+        // The save stamps when a row was added, so the stored times are set on a second save.
+        foreach (var (entity, (_, _, storedAt)) in entities.Zip(rows))
+            entity.SysCreatedAt = storedAt;
+        await _context.SaveChangesAsync();
+        return ids;
+    }
+
+    [Fact]
+    public async Task GetAsync_FiltersBySource()
+    {
+        // The list read advertises a source filter on GET /api/v4/device-status/pump; dropping the
+        // predicate returned every connector's snapshots under a single connector's name.
+        var t1 = new DateTime(2026, 4, 30, 10, 0, 0, DateTimeKind.Utc);
+        var t2 = new DateTime(2026, 4, 30, 12, 0, 0, DateTimeKind.Utc);
+        await SeedSourceAsync(TenantA,
+            (t1, "carelink"),
+            (t2, "nightscout"));
+
+        var carelink = await _repository.GetAsync(null, null, device: null, source: "carelink");
+        carelink.Should().ContainSingle().Which.Timestamp.Should().Be(t1);
+
+        var unfiltered = await _repository.GetAsync(null, null, device: null, source: null);
+        unfiltered.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task GetLatestTimestampAsync_FiltersBySource()
+    {
+        // Regression: the device-status resume watermark is source-scoped — a 2nd connector's first
+        // sync must not inherit a 1st connector's later timestamp (which would skip its backfill).
+        var t1 = new DateTime(2026, 4, 30, 10, 0, 0, DateTimeKind.Utc);
+        var t2 = new DateTime(2026, 4, 30, 12, 0, 0, DateTimeKind.Utc);
+        await SeedSourceAsync(TenantA,
+            (t1, "carelink"),
+            (t2, "nightscout"));
+
+        (await _repository.GetLatestTimestampAsync("carelink", DateTime.MaxValue)).Should().Be(t1);
+        (await _repository.GetLatestTimestampAsync("nightscout", DateTime.MaxValue)).Should().Be(t2);
+        (await _repository.GetLatestTimestampAsync("never-synced", DateTime.MaxValue)).Should().BeNull();
+        (await _repository.GetLatestTimestampAsync(null, DateTime.MaxValue)).Should().Be(t2);
+    }
+
+    [Fact]
+    public async Task GetLatestAsync_returns_null_when_no_rows()
+    {
+        var result = await _repository.GetLatestAsync(asOf: null, CancellationToken.None);
+
+        result.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetLatestAsync_returns_latest_when_asOf_null()
+    {
+        var t1 = new DateTime(2026, 4, 30, 10, 0, 0, DateTimeKind.Utc);
+        var t2 = new DateTime(2026, 4, 30, 12, 0, 0, DateTimeKind.Utc);
+        await SeedAsync(TenantA, (t1, 80), (t2, 70));
+
+        var result = await _repository.GetLatestAsync(asOf: null, CancellationToken.None);
+
+        result.Should().NotBeNull();
+        result!.Timestamp.Should().Be(t2);
+        result.BatteryPercent.Should().Be(70);
+    }
+
+    [Fact]
+    public async Task GetLatestAsync_filters_by_asOf_inclusive()
+    {
+        var t1 = new DateTime(2026, 4, 30, 10, 0, 0, DateTimeKind.Utc);
+        var t2 = new DateTime(2026, 4, 30, 12, 0, 0, DateTimeKind.Utc);
+        await SeedAsync(TenantA, (t1, 80), (t2, 70));
+
+        // asOf == t2 (boundary): should include t2 (inclusive <=)
+        var result = await _repository.GetLatestAsync(asOf: t2, CancellationToken.None);
+
+        result!.Timestamp.Should().Be(t2);
+
+        // asOf < t2: should return t1
+        var earlier = await _repository.GetLatestAsync(
+            asOf: new DateTime(2026, 4, 30, 11, 0, 0, DateTimeKind.Utc),
+            CancellationToken.None);
+        earlier!.Timestamp.Should().Be(t1);
+    }
+
+    [Fact]
+    public async Task GetLatestAsync_respects_tenant_isolation()
+    {
+        var theirRow = new DateTime(2026, 4, 30, 23, 0, 0, DateTimeKind.Utc);
+        await SeedAsync(TenantB, (theirRow, 5));
+
+        var result = await _repository.GetLatestAsync(asOf: null, CancellationToken.None);
+
+        result.Should().BeNull();
+    }
+}

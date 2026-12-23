@@ -1,0 +1,985 @@
+using System.Net;
+using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
+using Nocturne.Connectors.Core.Interfaces;
+using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Core.Services;
+using Nocturne.Connectors.NocturneRemote.Configurations;
+using Nocturne.Core.Constants;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.Connectors;
+using Nocturne.Core.Models.V4;
+
+namespace Nocturne.Connectors.NocturneRemote.Services;
+
+/// <summary>
+///     Connector service that pulls data from a remote Nocturne V4 instance.
+///     Uses direct grant bearer token authentication and the V4 paginated API.
+/// </summary>
+public class NocturneRemoteConnectorService : BaseConnectorService<NocturneRemoteConnectorConfiguration>
+{
+    private string? _resolvedBaseUrl;
+    private Dictionary<string, string>? _authHeaders;
+
+    public NocturneRemoteConnectorService(
+        HttpClient httpClient,
+        IConnectorServerResolver<NocturneRemoteConnectorConfiguration> serverResolver,
+        ILogger<NocturneRemoteConnectorService> logger,
+        IRetryDelayStrategy retryDelayStrategy,
+        TimeProvider timeProvider,
+        IConnectorPublisher? publisher = null
+    )
+        : base(httpClient, serverResolver, logger, retryDelayStrategy, timeProvider, publisher)
+    {
+    }
+
+    public override string ServiceName => "Nocturne Remote";
+
+    /// <summary>
+    ///     The remote is another Nocturne instance, so a type with nothing stored takes everything
+    ///     it holds.
+    /// </summary>
+    protected override DateTime? InitialSyncFloor => null;
+
+    /// <summary>
+    ///     Resolves the run's base URL and bearer header, then asks the remote whether it accepts the
+    ///     credential. Answers with the result that ends the run, or null for a run that may proceed.
+    /// </summary>
+    /// <remarks>
+    ///     The question is put to a data endpoint, so of the answers it can get only a 401 is this
+    ///     connector's to report: a 403 is a grant the tenant scoped deliberately, and any other
+    ///     status is that endpoint being unwell. Failing the run on either sends the tenant to
+    ///     re-authorize a credential that was never the problem and costs them every other type; both
+    ///     are left to the per-type crawls, which reach the same endpoint under the tenant's retry
+    ///     budget and scope the failure to the types that asked for it.
+    ///     <para>
+    ///     A remote that answers nothing at all is neither, and is not per-endpoint either: every
+    ///     enabled type reads the same silent host, so there is nothing for a crawl to scope and each
+    ///     of them would spend the client's whole timeout rediscovering it. That ends the run here
+    ///     instead, under its own message rather than the credential's.
+    ///     </para>
+    ///     <para>
+    ///     One attempt, not the tenant's budget: a 401 is terminal in
+    ///     <see cref="BaseConnectorService{TConfig}.ExecuteWithRetryAsync{T}"/> and never retried, and
+    ///     every other answer proceeds regardless, so a second attempt cannot change what this
+    ///     returns — it can only spend another request on a remote already known to be unwell.
+    ///     </para>
+    /// </remarks>
+    private async Task<SyncResult?> AuthenticateWithConfigAsync(
+        NocturneRemoteConnectorConfiguration config,
+        CancellationToken cancellationToken)
+    {
+        ResolveConfiguration(config);
+
+        // Captured as in FetchOrFailAsync, and for the same reason: the retry loop answers with
+        // nothing rather than with the status it ended on.
+        HttpStatusCode? answered = null;
+        string? transportFailure = null;
+
+        try
+        {
+            await ExecuteWithRetryAsync<HttpStatusCode>(
+                async () =>
+                {
+                    try
+                    {
+                        var response = await GetWithHeadersAsync(
+                            BuildAbsoluteUrl($"{NocturneRemoteConstants.SensorGlucose}?limit=1"),
+                            _authHeaders,
+                            cancellationToken);
+
+                        answered = response.StatusCode;
+
+                        if (!response.IsSuccessStatusCode)
+                            throw new HttpRequestException(
+                                $"HTTP {(int)response.StatusCode} {response.StatusCode}: " +
+                                await ReadFailureBodyAsync(response, config, cancellationToken),
+                                null,
+                                response.StatusCode);
+
+                        return response.StatusCode;
+                    }
+                    catch (Exception ex) when (IsTransportFailure(ex))
+                    {
+                        transportFailure = DescribeTransportFailure(ex);
+                        throw;
+                    }
+                },
+                maxRetries: 1,
+                operationName: "auth check",
+                cancellationToken: cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            // A status the retry loop re-threw; `answered` holds it.
+        }
+        // The retry loop re-throws every cancellation, and a client timeout reaches it as one. Only
+        // the caller's own token means the run was withdrawn and must travel; the rest is the remote
+        // falling silent.
+        catch (OperationCanceledException ex) when (CallerCancellation.IsTimeout(ex, cancellationToken))
+        {
+            return UnansweredResult(transportFailure);
+        }
+
+        // Every type reads the same host with the same header, so the refusal ends the run.
+        if (RefusedResult() is { } refused)
+            return refused;
+
+        if (answered is null && transportFailure is not null)
+            return UnansweredResult(transportFailure);
+
+        if (answered != HttpStatusCode.Unauthorized)
+            return null;
+
+        _logger.LogError(
+            "[{ConnectorSource}] The remote Nocturne instance at {Url} rejected the connector's credential",
+            ConnectorSource,
+            _resolvedBaseUrl);
+        TrackFailedAuthentication(ConnectorSyncReason.SignInSecretRefused);
+        return AuthenticationFailedResult();
+    }
+
+    /// <summary>
+    ///     The result of a run whose remote accepted the connection and then said nothing. Carries
+    ///     the same two fields as
+    ///     <see cref="BaseConnectorService{TConfig}.AuthenticationFailedResult"/> and for the same
+    ///     reasons, but must not borrow its wording: the credential is not what failed.
+    /// </summary>
+    private SyncResult UnansweredResult(string? detail = null)
+    {
+        var unanswered = $"The remote Nocturne instance at {_resolvedBaseUrl} did not answer" +
+                         (detail is null ? string.Empty : $": {detail}");
+
+        _logger.LogError("[{ConnectorSource}] {Detail}", ConnectorSource, unanswered);
+
+        return new SyncResult
+        {
+            Success = false,
+            Reason = ConnectorSyncReason.SourceUnreachable,
+            Message = unanswered,
+            Errors = { unanswered },
+        };
+    }
+
+    private static readonly HashSet<SyncDataType> PerTypeTreatments =
+    [
+        SyncDataType.ManualBG, SyncDataType.Boluses, SyncDataType.CarbIntake,
+        SyncDataType.BolusCalculations, SyncDataType.Notes, SyncDataType.DeviceEvents,
+        SyncDataType.TempBasals, SyncDataType.BasalInjections,
+    ];
+
+    /// <summary>
+    ///     The types that resume from a stored watermark, with the point each reads: its own
+    ///     (<see cref="PerTypeTreatments"/>) or its family's. <see cref="ResumesFrom"/> and the crawl
+    ///     read this table, so a type belongs to it only if its crawl starts at that point.
+    /// </summary>
+    internal static IReadOnlyDictionary<SyncDataType, ResumeKey> WatermarkResumed { get; } =
+        PerTypeTreatments
+            .ToDictionary(type => type, type => ResumeKey.Of(type))
+            .Concat(new Dictionary<SyncDataType, ResumeKey>
+            {
+                [SyncDataType.Glucose] = ResumeFamily.Glucose,
+                [SyncDataType.StateSpans] = ResumeFamily.StateSpans,
+                [SyncDataType.DeviceStatus] = ResumeFamily.DeviceStatus,
+                [SyncDataType.Activity] = ResumeFamily.Activity,
+            })
+            .ToDictionary();
+
+    /// <summary>
+    ///     The types with no watermark this connector can read, which resume from the crawl state of
+    ///     their own collection.
+    /// </summary>
+    internal static IReadOnlySet<SyncDataType> CrawlStateResumed { get; } = new HashSet<SyncDataType>
+    {
+        SyncDataType.HeartRate, SyncDataType.Sleep,
+    };
+
+    /// <summary>The types the remote serves whole on every run, so they resume from nothing.</summary>
+    internal static IReadOnlySet<SyncDataType> ReadWhole { get; } = new HashSet<SyncDataType>
+    {
+        SyncDataType.Profiles, SyncDataType.Food,
+    };
+
+    /// <summary>
+    ///     Each active type's point on an open-ended run, a treatment type's its own; an explicit range
+    ///     reads none. Glucose resumes from its point only on a scheduled run
+    ///     (<see cref="BaseConnectorService{TConfig}.GlucoseFromAsync"/>).
+    /// </summary>
+    protected override IEnumerable<ResumeKey> ResumesFrom(
+        SyncRequest request, NocturneRemoteConnectorConfiguration config)
+    {
+        if (request.To is not null)
+            yield break;
+
+        foreach (var type in ResolveActiveTypes(request, config))
+        {
+            if (!WatermarkResumed.TryGetValue(type, out var point))
+                continue;
+            if (type == SyncDataType.Glucose && !request.Resume.Scheduled)
+                continue;
+
+            yield return point;
+        }
+    }
+
+    protected override async Task<SyncResult> PerformSyncInternalAsync(
+        SyncRequest request,
+        NocturneRemoteConnectorConfiguration config,
+        CancellationToken cancellationToken)
+    {
+        // The credential check answers with its own result, which EnsureAuthenticatedAsync cannot
+        // carry, so it runs here, where both entry points converge.
+        if (await AuthenticateWithConfigAsync(config, cancellationToken) is { } refused)
+            return refused;
+
+        await SignedInAsync(config, cancellationToken);
+
+        var result = new SyncResult { Success = true };
+
+        var activeTypes = ResolveActiveTypes(request, config);
+
+        // Glucose resolves its bound through GlucoseFromAsync, and every other type through
+        // ResumeFrom from the request and its own resume point, because each is fetched from its
+        // own endpoint. An explicit range (request.To set, as a cursor reset sends) bypasses the
+        // catch-up bounds entirely.
+        Task<DateTime?> BoundAsync(SyncDataType type, Func<DateTime?> resumePoint) =>
+            ResumeFromAsync(request, () => ResumePointAsync(type.ToString(), resumePoint(), cancellationToken));
+
+        Task<DateTime?> ResumeBoundAsync(SyncDataType type) =>
+            BoundAsync(type, () => WatermarkResumed.TryGetValue(type, out var point)
+                ? point.TreatmentType is { } treatment
+                    ? request.Resume.Point(treatment)
+                    : request.Resume.Point(point.Family)
+                : null);
+
+        Task CrawlV4Async<T>(
+            SyncDataType type, string endpoint, DateTime? from)
+            where T : class, IV4Record =>
+            CrawlAsync(type, from, request.To,
+                (pageFrom, pageTo) => FetchPagesAsync<T>(endpoint, pageFrom, pageTo, config, cancellationToken),
+                r => r.Timestamp,
+                page => PublishByRouteAsync(ImportHelper.PrepareForImport(page), config, cancellationToken),
+                config, result, cancellationToken);
+
+        foreach (var type in activeTypes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                await (type switch
+                {
+                    SyncDataType.Glucose => CrawlV4Async<SensorGlucose>(type, NocturneRemoteConstants.SensorGlucose, await GlucoseFromAsync(request, type.ToString(), cancellationToken)),
+                    SyncDataType.ManualBG => CrawlV4Async<BGCheck>(type, NocturneRemoteConstants.BGChecks, await ResumeBoundAsync(type)),
+                    SyncDataType.Boluses => CrawlV4Async<Bolus>(type, NocturneRemoteConstants.Boluses, await ResumeBoundAsync(type)),
+                    SyncDataType.TempBasals => CrawlV4Async<TempBasal>(type, NocturneRemoteConstants.TempBasals, await ResumeBoundAsync(type)),
+                    SyncDataType.BasalInjections => CrawlV4Async<BasalInjection>(type, NocturneRemoteConstants.BasalInjections, await ResumeBoundAsync(type)),
+                    SyncDataType.CarbIntake => CrawlV4Async<CarbIntake>(type, NocturneRemoteConstants.CarbIntake, await ResumeBoundAsync(type)),
+                    SyncDataType.BolusCalculations => CrawlV4Async<BolusCalculation>(type, NocturneRemoteConstants.BolusCalculations, await ResumeBoundAsync(type)),
+                    SyncDataType.Notes => CrawlV4Async<Note>(type, NocturneRemoteConstants.Notes, await ResumeBoundAsync(type)),
+                    SyncDataType.DeviceEvents => CrawlV4Async<DeviceEvent>(type, NocturneRemoteConstants.DeviceEvents, await ResumeBoundAsync(type)),
+                    SyncDataType.StateSpans => SyncStateSpansAsync(await ResumeBoundAsync(type), request.To, config, result, activeTypes, cancellationToken),
+                    SyncDataType.Profiles => SyncProfilesAsync(config, result, activeTypes, cancellationToken),
+                    SyncDataType.DeviceStatus => SyncDeviceStatusAsync(await ResumeBoundAsync(type), request.To, config, result, cancellationToken),
+                    SyncDataType.Activity => SyncActivityAsync(await ResumeBoundAsync(type), request.To, config, result, activeTypes, cancellationToken),
+                    SyncDataType.HeartRate => SyncHeartRateAsync(await ResumeBoundAsync(type), request.To, config, result, cancellationToken),
+                    SyncDataType.Sleep => SyncSleepAsync(await ResumeBoundAsync(type), request.To, config, result, cancellationToken),
+                    SyncDataType.Food => SyncFoodAsync(config, result, activeTypes, cancellationToken),
+                    _ => throw new NotSupportedException($"{ServiceName} has no sync for {type}.")
+                });
+            }
+            catch (Exception ex) when (CallerCancellation.IsNot(ex, cancellationToken))
+            {
+                RecordTypeSyncError(result, type.ToString(), ex);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    ///     Crawls one type through <see cref="BaseConnectorService{TConfig}.CrawlAndPublishAsync{T}"/>,
+    ///     keyed by the type, and records its count.
+    /// </summary>
+    private async Task<PagedCrawlOutcome> CrawlAsync<T>(
+        SyncDataType type, DateTime? from, DateTime? to,
+        Func<DateTime?, DateTime?, IAsyncEnumerable<T[]>> pages,
+        Func<T, DateTime?> timeOf,
+        Func<List<T>, Task<bool>> publish,
+        NocturneRemoteConnectorConfiguration config,
+        SyncResult result,
+        CancellationToken cancellationToken,
+        int? pageSize = null)
+    {
+        var outcome = await CrawlAndPublishAsync(
+            type.ToString(), from, to, pages, timeOf, page => publish(page.ToList()),
+            pageSize ?? config.MaxCount, cancellationToken);
+
+        RecordPublishOutcome(result, type, outcome.Count, outcome.Success);
+        return outcome;
+    }
+
+    private async Task SyncStateSpansAsync(
+        DateTime? from, DateTime? to, NocturneRemoteConnectorConfiguration config, SyncResult result,
+        HashSet<SyncDataType> activeTypes, CancellationToken ct)
+    {
+        var spans = await CrawlAsync(SyncDataType.StateSpans, from, to,
+            (pageFrom, pageTo) => FetchPagesAsync<StateSpan>(NocturneRemoteConstants.StateSpans, pageFrom, pageTo, config, ct),
+            s => s.StartTimestamp,
+            async page => await PublishByRouteAsync(
+                await WithoutReopenedAsync(ImportHelper.PrepareStateSpansForImport(page), ct), config, ct),
+            config, result, ct);
+
+        // A crawl that resumed below its bound replayed spans there, so the activations reach as far.
+        var activationsFrom = spans.Oldest < from ? spans.Oldest : from;
+        if (await FetchAppliedProfileActivationsAsync(activationsFrom, to, config, ct) is { } activations)
+            await PublishRecordTypeAsync(result, activeTypes,
+                activations.Select(ToProfileActivation).ToList(), config, ct,
+                "profile activations");
+    }
+
+    /// <summary>
+    ///     <paramref name="page"/> less each span with no end whose original id names a stored live span of
+    ///     its category with the same start and an end. The store writes a span again with the end it is
+    ///     sent, so the remote's open copy of an exercise this instance has ended would reopen it. Ids and
+    ///     starts are compared as the store keeps them: an id in its stored case
+    ///     (<see cref="LegacyIdCase.Stored"/>) and a start at the millisecond (<see cref="RecordTime.AtMillisecond"/>).
+    ///     A key <see cref="ImportHelper.PrepareStateSpansForImport"/> gives carries the connector's prefix and is never
+    ///     uuid-shaped, so the case rule changes only an id that reaches here unprefixed.
+    /// </summary>
+    private async Task<List<StateSpan>> WithoutReopenedAsync(List<StateSpan> page, CancellationToken ct)
+    {
+        var open = page.Where(span => span is { EndTimestamp: null, OriginalId: not null }).ToList();
+        if (open.Count == 0 || Publisher is not { IsAvailable: true } publisher)
+            return page;
+
+        var ended = new HashSet<(string?, DateTime)>();
+        foreach (var category in open.GroupBy(span => span.Category))
+        {
+            var stored = await publisher.Metadata.GetStateSpansKeyedAsync(
+                category.Key, [.. category.Select(span => span.OriginalId!)], ct);
+            ended.UnionWith(stored.Where(span => span.EndTimestamp is not null).Select(AsStored));
+        }
+
+        return [.. page.Where(span => span.EndTimestamp is not null || !ended.Contains(AsStored(span)))];
+
+        static (string?, DateTime) AsStored(StateSpan span) =>
+            (LegacyIdCase.Stored(span.OriginalId), RecordTime.AtMillisecond(span.StartTimestamp));
+    }
+
+    /// <summary>
+    ///     The activations in force on the remote during the window, or null from a remote that predates
+    ///     them, whose profile switches arrive as the Profile spans <see cref="SyncStateSpansAsync"/>
+    ///     already replayed.
+    /// </summary>
+    private async Task<List<ProfileActivationDto>?> FetchAppliedProfileActivationsAsync(
+        DateTime? from, DateTime? to, NocturneRemoteConnectorConfiguration config, CancellationToken ct)
+    {
+        var url = $"{NocturneRemoteConstants.ProfileActivations}?applied=true";
+        if (from.HasValue)
+            url += $"&from={from.Value.ToUniversalTime():o}";
+        if (to.HasValue)
+            url += $"&to={to.Value.ToUniversalTime():o}";
+
+        try
+        {
+            using var response = await GetWithHeadersAsync(BuildAbsoluteUrl(url), _authHeaders, ct);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return null;
+            if (response.IsSuccessStatusCode
+                && await DeserializeResponseAsync<List<ProfileActivationDto>>(response, ct) is { } activations)
+                return activations;
+        }
+        catch (Exception ex) when (IsTransportFailure(ex))
+        {
+            _logger.LogDebug(ex, "[{ConnectorSource}] Retrying the profile activation fetch", ConnectorSource);
+        }
+
+        return await FetchOrFailAsync<List<ProfileActivationDto>>(
+            url, NocturneRemoteConstants.ProfileActivations, config, ct);
+    }
+
+    /// <summary>
+    ///     A remote activation as this instance stores it: keyed by the remote's id, with the end the
+    ///     remote settled it with, and a temporary one's length.
+    /// </summary>
+    private static ProfileActivation ToProfileActivation(ProfileActivationDto remote) => new()
+    {
+        StartTimestamp = remote.StartMills.ToUtcDateTime(),
+        EndTimestamp = remote.EndMills is { } end ? end.ToUtcDateTime() : null,
+        RequestedDurationMs = remote.IsTemporary && remote.EndMills is { } temporaryEnd
+            ? temporaryEnd - remote.StartMills
+            : null,
+        BaseProfileName = remote.BaseProfileName,
+        Percentage = remote.Percentage,
+        TimeshiftMs = (long)Math.Round(remote.TimeshiftHours * 3_600_000),
+        App = remote.App,
+        SyncIdentifier = remote.Id.ToString(),
+    };
+
+    private async Task SyncProfilesAsync(
+        NocturneRemoteConnectorConfiguration config, SyncResult result,
+        HashSet<SyncDataType> activeTypes, CancellationToken ct)
+    {
+        var records = await FetchAllAsync<Profile>(
+            NocturneRemoteConstants.ProfileRecords, null, null, config, ct);
+
+        await PublishRecordTypeAsync(result, activeTypes,
+            records, config, ct);
+    }
+
+    /// <remarks>
+    ///     DeviceStatus uses the v1 API because the publisher only supports the legacy model. The
+    ///     remote instance exposes v1 compatibility endpoints.
+    /// </remarks>
+    private Task SyncDeviceStatusAsync(
+        DateTime? from, DateTime? to, NocturneRemoteConnectorConfiguration config, SyncResult result,
+        CancellationToken ct) =>
+        CrawlAsync(SyncDataType.DeviceStatus, from, to,
+            (pageFrom, pageTo) => FetchV1DeviceStatusPagesAsync(pageFrom, pageTo, config, ct),
+            DeviceStatusTime,
+            page => PublishByRouteAsync(page, config, ct),
+            config, result, ct);
+
+    /// <remarks>
+    ///     A remote that predates the activity window ignores its bounds and answers newest first from
+    ///     its whole history. When the floor of the range lies within its newest
+    ///     <see cref="V4ApiLimits.MaxMergedPageWindow"/> records, the range is read in full. A capped
+    ///     remote serves nothing past those, so a deeper range fails and records only what it read.
+    /// </remarks>
+    private async Task SyncActivityAsync(
+        DateTime? from, DateTime? to, NocturneRemoteConnectorConfiguration config, SyncResult result,
+        HashSet<SyncDataType> activeTypes, CancellationToken ct)
+    {
+        var readElsewhere = 0;
+        await CrawlAsync(SyncDataType.Activity, from, to,
+            (pageFrom, pageTo) => FetchPagesAsync<Activity>(NocturneRemoteConstants.Activity, pageFrom, pageTo, config, ct, ActivityTime),
+            ActivityTime,
+            page =>
+            {
+                var kept = page.Where(activity => !IsReadFromItsOwnEndpoint(activity, activeTypes)).ToList();
+                readElsewhere += page.Count - kept.Count;
+                return PublishByRouteAsync(ImportHelper.PrepareActivitiesForImport(kept), config, ct);
+            },
+            config, result, ct);
+
+        result.ItemsSynced[SyncDataType.Activity] -= readElsewhere;
+    }
+
+    /// <summary>
+    ///     The remote's activity list carries its heart rates and sleep sessions as activities. When the
+    ///     run reads them from their own endpoints they are left out here, so each kind has one writer.
+    /// </summary>
+    private static bool IsReadFromItsOwnEndpoint(Activity activity, HashSet<SyncDataType> activeTypes) =>
+        ActivityRouting.Classify(activity) switch
+        {
+            ActivityDestination.HeartRate => activeTypes.Contains(SyncDataType.HeartRate),
+            ActivityDestination.SleepSession => activeTypes.Contains(SyncDataType.Sleep),
+            _ => false,
+        };
+
+    /// <remarks>
+    ///     A type with no watermark this connector can read resumes from the crawl state of its own
+    ///     collection.
+    /// </remarks>
+    private Task SyncHeartRateAsync(
+        DateTime? from, DateTime? to, NocturneRemoteConnectorConfiguration config, SyncResult result,
+        CancellationToken ct) =>
+        CrawlAsync(SyncDataType.HeartRate, from, to,
+            (pageFrom, pageTo) => FetchHeartRatePagesAsync(pageFrom, pageTo, config, ct),
+            heartRate => heartRate.Timestamp,
+            page => PublishByRouteAsync(page, config, ct),
+            config, result, ct);
+
+    /// <remarks>
+    ///     Resumes as described on <see cref="SyncHeartRateAsync"/>. The list omits each session's stages and
+    ///     biometric samples, which only the read by id returns, so a page of
+    ///     <see cref="SleepPageSize"/> sessions costs that many requests on top of the list request,
+    ///     and publishes before the next page is read.
+    /// </remarks>
+    private Task SyncSleepAsync(
+        DateTime? from, DateTime? to, NocturneRemoteConnectorConfiguration config, SyncResult result,
+        CancellationToken ct) =>
+        CrawlAsync(SyncDataType.Sleep, from, to,
+            (pageFrom, pageTo) => FetchSleepSessionPagesAsync(pageFrom, pageTo, config, ct),
+            session => session.StartTime,
+            page => PublishByRouteAsync(ImportHelper.PrepareSleepForImport(page), config, ct),
+            config, result, ct, SleepPageSize);
+
+    private const int SleepPageSize = 25;
+
+    private async IAsyncEnumerable<SleepSession[]> FetchSleepSessionPagesAsync(
+        DateTime? from, DateTime? to,
+        NocturneRemoteConnectorConfiguration config,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        await foreach (var page in FetchPagesAsync<SleepSession>(
+                           NocturneRemoteConstants.SleepSessions, from, to, config, ct, limit: SleepPageSize))
+        {
+            var sessions = new SleepSession[page.Length];
+            for (var i = 0; i < page.Length; i++)
+            {
+                sessions[i] = await FetchOrFailAsync<SleepSession>(
+                    $"{NocturneRemoteConstants.SleepSessions}/{page[i].Id}",
+                    NocturneRemoteConstants.SleepSessions, config, ct);
+            }
+
+            yield return sessions;
+        }
+    }
+
+    /// <summary>The narrowest window a heart rate read covers.</summary>
+    /// <remarks>
+    ///     A day of per-minute readings is 1,440 from one source, three pages at the default page
+    ///     size, so a window of this span is a few requests and is held in memory whole.
+    /// </remarks>
+    private static readonly TimeSpan HeartRateWindow = TimeSpan.FromDays(1);
+
+    /// <summary>
+    ///     Heart rate pages, newest first, from <paramref name="from"/> to <paramref name="to"/>, both
+    ///     inclusive. A missing <paramref name="to"/> is now, and a missing <paramref name="from"/> is
+    ///     the oldest reading the remote holds.
+    /// </summary>
+    /// <remarks>
+    ///     The remote answers a range oldest first and only when it has both bounds, the lower
+    ///     inclusive and the upper exclusive, so the range is read in windows stepping down from the
+    ///     top, and each window's readings are published newest first. A window starts at
+    ///     <see cref="HeartRateWindow"/>, doubles after a window with no reading, so a gap of N days
+    ///     costs O(log N) requests, and is narrowed toward <see cref="HeartRateWindow"/> while its
+    ///     first page is full, so no window holds more than a few pages. A window is never read from above the mark a crawl resumes from, and a window is
+    ///     read to its end before any of it is published.
+    ///     <para>
+    ///     The remote orders only by time, so skipping past a full page could pass over one of several
+    ///     readings sharing the time at its end. A window larger than a page is read from the time its
+    ///     last page ended, which returns the readings at that time again, and those already held are
+    ///     dropped. A single time holding more readings than a page fails the read, since no bound
+    ///     moves past it.
+    ///     </para>
+    /// </remarks>
+    private async IAsyncEnumerable<HeartRate[]> FetchHeartRatePagesAsync(
+        DateTime? from, DateTime? to,
+        NocturneRemoteConnectorConfiguration config,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var above = (to ?? Clock.GetUtcNow().UtcDateTime) + TimeSpan.FromMicroseconds(1);
+
+        var lowest = from ?? await OldestHeartRateAsync(above, config, ct);
+        if (lowest is null)
+            yield break;
+
+        var floor = lowest.Value;
+        var span = HeartRateWindow;
+        while (above > floor)
+        {
+            var below = above - floor > span ? above - span : floor;
+            var firstPage = await ReadHeartRateRangeAsync(below, above, config.MaxCount, config, ct);
+            while (firstPage.Count == config.MaxCount && above - below > HeartRateWindow)
+            {
+                var half = (above - below) / 2;
+                below = above - (half > HeartRateWindow ? half : HeartRateWindow);
+                firstPage = await ReadHeartRateRangeAsync(below, above, config.MaxCount, config, ct);
+            }
+
+            var window = await ReadHeartRateWindowAsync(below, above, firstPage, config, ct);
+            window.Reverse();
+            foreach (var page in window.Chunk(config.MaxCount))
+                yield return page;
+
+            span = window.Count > 0 ? HeartRateWindow : span * 2;
+            above = below;
+        }
+    }
+
+    private async Task<DateTime?> OldestHeartRateAsync(
+        DateTime to, NocturneRemoteConnectorConfiguration config, CancellationToken ct) =>
+        await ReadHeartRateRangeAsync(DateTime.UnixEpoch, to, 1, config, ct) is [var oldest] ? oldest.Timestamp : null;
+
+    private async Task<List<HeartRate>> ReadHeartRateWindowAsync(
+        DateTime from, DateTime to, List<HeartRate> firstPage, NocturneRemoteConnectorConfiguration config,
+        CancellationToken ct)
+    {
+        var window = new List<HeartRate>(firstPage);
+        var page = firstPage;
+        var cursor = from;
+
+        while (page.Count == config.MaxCount)
+        {
+            var last = page[^1].Timestamp;
+            if (last == cursor)
+                throw FetchFailed(
+                    NocturneRemoteConstants.HeartRate,
+                    $"more readings share one time than the page size of {config.MaxCount}",
+                    ConnectorSyncReason.FetchFailed);
+
+            cursor = last;
+            var heldAtCursor = window.Where(r => r.Timestamp == cursor).Select(r => r.Id).ToHashSet();
+            page = await ReadHeartRateRangeAsync(cursor, to, config.MaxCount, config, ct);
+            window.AddRange(page.Where(r => r.Timestamp != cursor || !heldAtCursor.Contains(r.Id)));
+        }
+
+        return window;
+    }
+
+    private async Task<List<HeartRate>> ReadHeartRateRangeAsync(
+        DateTime from, DateTime to, int count, NocturneRemoteConnectorConfiguration config, CancellationToken ct) =>
+        [.. await FetchOrFailAsync<HeartRate[]>(
+            $"{NocturneRemoteConstants.HeartRate}?from={from.ToUniversalTime():o}&to={to.ToUniversalTime():o}&count={count}&skip=0",
+            NocturneRemoteConstants.HeartRate, config, ct)];
+
+    private static DateTime? ActivityTime(Activity activity) =>
+        activity.Mills > 0 ? activity.Mills.ToUtcDateTime() : null;
+
+    private async Task SyncFoodAsync(
+        NocturneRemoteConnectorConfiguration config, SyncResult result,
+        HashSet<SyncDataType> activeTypes, CancellationToken ct)
+    {
+        // Foods endpoint returns a flat array, not PaginatedResponse
+        var foods = await FetchOrFailAsync<Food[]>(
+            $"{NocturneRemoteConstants.Foods}?count={config.MaxCount}",
+            NocturneRemoteConstants.Foods, config, ct);
+
+        // Food carries no per-record time, so no timestamp selector is supplied.
+        await PublishRecordTypeAsync(result, activeTypes,
+            foods.ToList(), config, ct);
+    }
+
+    /// <summary>
+    ///     One payload from the remote instance, fetched under the tenant's retry budget, raising
+    ///     <see cref="BaseConnectorService{TConfig}.FetchFailed"/> rather than answering with nothing.
+    /// </summary>
+    /// <remarks>
+    ///     Mirrors the Nightscout connector's fetch layer so both crawls give up on the same
+    ///     condition. A transient status is retried; a status the remote keeps returning and a body
+    ///     that will not parse are reported as no payload, which becomes the raised failure here. An
+    ///     exhausted budget does not reach that point — the retry loop re-throws the last transient
+    ///     exception, which already names the status.
+    /// </remarks>
+    private async Task<T> FetchOrFailAsync<T>(
+        string relativeUrl,
+        string operationName,
+        NocturneRemoteConnectorConfiguration config,
+        CancellationToken ct) where T : class
+    {
+        // Captured rather than logged alone, because the tenant reads the sync card and not the
+        // connector logs, and a refused scope is the failure they can actually act on.
+        string? refusal = null;
+        string? transportFailure = null;
+        string? failure = null;
+
+        var payload = await ExecuteWithRetryAsync(
+            async () =>
+            {
+                refusal = null;
+                transportFailure = null;
+                failure = null;
+                try
+                {
+                    var response = await GetWithHeadersAsync(BuildAbsoluteUrl(relativeUrl), _authHeaders, ct);
+
+                    if (response.IsSuccessStatusCode)
+                        return await DeserializeResponseAsync<T>(response, ct);
+
+                    refusal = $"HTTP {(int)response.StatusCode} {response.StatusCode}";
+                    if (response.StatusCode == HttpStatusCode.Forbidden && ReadScopeOf(operationName) is { } scope)
+                        refusal += $", the token needs the '{scope}' scope";
+                    throw new HttpRequestException(
+                        $"{refusal}: {await ReadFailureBodyAsync(response, config, ct)}",
+                        null,
+                        response.StatusCode);
+                }
+                catch (Exception ex) when (IsTransportFailure(ex))
+                {
+                    transportFailure = DescribeTransportFailure(ex);
+                    throw;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // ExecuteWithRetryAsync deliberately converts parse/unexpected failures to a
+                    // null payload. Preserve the cause here so a tenant does not have to inspect
+                    // connector logs to distinguish malformed responses from an empty page.
+                    failure = DescribeFailure(ex);
+                    throw;
+                }
+            },
+            maxRetries: config.MaxRetryAttempts,
+            operationName: operationName,
+            cancellationToken: ct);
+
+        return payload ?? throw FetchFailed(operationName, refusal ?? transportFailure ?? failure);
+    }
+
+    /// <summary>The scope the remote asks of a read of <paramref name="endpoint"/>, for the types whose scope a token may lack.</summary>
+    private static string? ReadScopeOf(string endpoint) => endpoint switch
+    {
+        NocturneRemoteConstants.HeartRate => Scope.HeartRateRead,
+        NocturneRemoteConstants.SleepSessions => Scope.SleepRead,
+        _ => null,
+    };
+
+    private static bool IsTransportFailure(Exception ex) =>
+        ex is HttpRequestException { StatusCode: null } or IOException or TimeoutException;
+
+    private static string DescribeTransportFailure(Exception ex)
+        => DescribeFailure(ex);
+
+    internal static string DescribeFailure(Exception ex)
+    {
+        var detail = ex.GetBaseException().Message.Trim();
+        return ColumnText.Cut(detail, 200);
+    }
+
+    /// <summary>
+    ///     As much of a failed response's body as is worth quoting back to the tenant.
+    /// </summary>
+    /// <remarks>
+    ///     The body ends up in the connector's last-error message and its logs, and the remote is the
+    ///     tenant's own instance behind their own proxy — an error page that echoes the request would
+    ///     otherwise put the bearer token there. The token is removed and the rest is clamped, since
+    ///     what identifies the failure is at the front of the body.
+    /// </remarks>
+    internal static async Task<string> ReadFailureBodyAsync(
+        HttpResponseMessage response,
+        NocturneRemoteConnectorConfiguration config,
+        CancellationToken ct)
+    {
+        const int maxQuotedBody = 200;
+
+        var body = await response.Content.ReadAsStringAsync(ct);
+
+        if (!string.IsNullOrEmpty(config.AccessToken))
+            body = body.Replace(config.AccessToken, "[redacted]", StringComparison.Ordinal);
+
+        return ColumnText.Cut(body, maxQuotedBody);
+    }
+
+    /// <summary>
+    ///     The pages of a V4 paginated endpoint, newest first. <typeparamref name="T"/> spans both the
+    ///     V4 records and the legacy models the publishers still take, which page identically.
+    /// </summary>
+    /// <remarks>
+    ///     Each page is fetched under the retry budget, so a raised failure means the page did not
+    ///     survive <see cref="BaseConnectorConfiguration.MaxRetryAttempts"/> attempts rather than one
+    ///     unlucky moment. See <see cref="BaseConnectorService{TConfig}.FetchFailed"/>. Offset paging over
+    ///     a newest-first list repeats a record for each one the remote stores in range mid-crawl, and
+    ///     skips one for each it deletes above the crawl's position; nothing re-reads a skipped record
+    ///     short of a cursor reset.
+    ///     <para>
+    ///     A V4 list refuses a range wider than <see cref="V4ApiLimits.MaxDateSpanDays"/>, so a wider
+    ///     one is read a window at a time, newest window first. Both bounds are inclusive, so each
+    ///     window ends a microsecond below the one above it: the remote stores times to the
+    ///     microsecond, and a record on the boundary is read once, in the newer window, whichever way
+    ///     its store rounds a bound finer than that.
+    ///     </para>
+    ///     <para>
+    ///     A list that merges sources (<paramref name="timeOf"/> given) answers an empty page past
+    ///     <see cref="V4ApiLimits.MaxMergedPageWindow"/> records on a remote that caps it, so a window
+    ///     that answers one there, with records left, is read again from its first page with its upper
+    ///     bound at the end of the millisecond of the oldest record served. A remote older than the cap
+    ///     serves past it and is paged on. A record's time comes to the millisecond and the remote compares the
+    ///     inclusive bound with the time it stores, so the bound covers every record of that
+    ///     millisecond, and those records arrive twice; the publish is idempotent by id, and the
+    ///     repeats are counted. A read that serves nothing older than the bound it asked under, or
+    ///     anything newer, is a remote that ignores the bound or holds more than a window in one
+    ///     millisecond, and fails rather than end as though the range were read.
+    ///     </para>
+    ///     <para>
+    ///     Served newest first, a record from a millisecond before the lower bound's means the remote
+    ///     ignores the bound and has already served everything above it, so the window ends there.
+    ///     A remote that takes the bound never serves one.
+    ///     </para>
+    /// </remarks>
+    private async IAsyncEnumerable<T[]> FetchPagesAsync<T>(
+        string endpoint, DateTime? from, DateTime? to,
+        NocturneRemoteConnectorConfiguration config,
+        [EnumeratorCancellation] CancellationToken ct,
+        Func<T, DateTime?>? timeOf = null,
+        int? limit = null) where T : class
+    {
+        var widest = TimeSpan.FromDays(V4ApiLimits.MaxDateSpanDays);
+        var top = to;
+        while (from is { } floor && top is { } windowTop && windowTop - floor > widest)
+        {
+            await foreach (var page in FetchWindowAsync<T>(endpoint, windowTop - widest, windowTop, config, ct, timeOf, limit))
+                yield return page;
+            top = windowTop - widest - TimeSpan.FromMicroseconds(1);
+        }
+
+        await foreach (var page in FetchWindowAsync<T>(endpoint, from, top, config, ct, timeOf, limit))
+            yield return page;
+    }
+
+    private async IAsyncEnumerable<T[]> FetchWindowAsync<T>(
+        string endpoint, DateTime? from, DateTime? to,
+        NocturneRemoteConnectorConfiguration config,
+        [EnumeratorCancellation] CancellationToken ct,
+        Func<T, DateTime?>? timeOf = null,
+        int? limit = null) where T : class
+    {
+        var pageSize = limit ?? config.MaxCount;
+        const int reachable = V4ApiLimits.MaxMergedPageWindow;
+        var floor = from is { } lower ? RecordTime.AtMillisecond(lower) : (DateTime?)null;
+        var offset = 0;
+        var stepped = false;
+        DateTime? oldest = null;
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var page = await FetchOrFailAsync<PaginatedResponse<T>>(
+                BuildPaginatedUrl(endpoint, from, to, pageSize, offset), endpoint, config, ct);
+
+            // An envelope that parses supplies an empty page rather than a null one, so this is a
+            // remote answering with the envelope and no page in it.
+            if (page.Data == null)
+                throw FetchFailed(endpoint, "response carried no page", ConnectorSyncReason.AnswerUnreadable);
+
+            var items = page.Data.ToArray();
+            if (items.Length == 0)
+            {
+                if (timeOf is null || offset < reachable)
+                    yield break;
+
+                var stepTo = oldest is { } served ? EndOfMillisecond(served) : (DateTime?)null;
+                if (stepTo is null || stepTo >= to)
+                    throw FetchFailed(endpoint, $"the remote serves no further than {reachable} records of a window and its window did not advance", ConnectorSyncReason.FetchFailed);
+
+                to = stepTo;
+                stepped = true;
+                offset = 0;
+                oldest = null;
+                continue;
+            }
+
+            if (stepped && timeOf is not null && items.Any(i => timeOf(i) > to))
+                throw FetchFailed(endpoint, $"the remote ignores the window, so records past the first {reachable} cannot be reached", ConnectorSyncReason.FetchFailed);
+
+            yield return items;
+
+            if (timeOf is not null)
+            {
+                oldest = items.Select(timeOf).OfType<DateTime>().Append(oldest ?? DateTime.MaxValue).Min();
+                if (oldest < floor)
+                    yield break;
+            }
+
+            var asked = timeOf is not null && offset < reachable
+                ? Math.Min(pageSize, reachable - offset)
+                : pageSize;
+            offset += items.Length;
+            if (offset >= page.Pagination.Total || items.Length < asked)
+                yield break;
+        }
+    }
+
+    private static DateTime EndOfMillisecond(DateTime at) =>
+        RecordTime.AtMillisecond(at) + TimeSpan.FromMilliseconds(1) - TimeSpan.FromMicroseconds(1);
+
+    private async Task<List<T>> FetchAllAsync<T>(
+        string endpoint, DateTime? from, DateTime? to,
+        NocturneRemoteConnectorConfiguration config, CancellationToken ct) where T : class
+    {
+        var all = new List<T>();
+        await foreach (var page in FetchPagesAsync<T>(endpoint, from, to, config, ct))
+            all.AddRange(page);
+        return all;
+    }
+
+    /// <summary>
+    ///     Legacy DeviceStatus pages from the v1 API of the remote instance through
+    ///     <see cref="BackwardTimePager.PageAsync{T}"/>. The remote parses the created_at bound into
+    ///     a time and compares it against each record's Mills, sorting newest-first by Mills, so a
+    ///     bound admits exactly its own instant and the crawl steps on Mills. The created_at a remote
+    ///     sends back is its save time on older servers, which on a bulk-loaded remote lies after
+    ///     every reading and would pin the bound in place; it is read only when no row has Mills.
+    /// </summary>
+    private async IAsyncEnumerable<DeviceStatus[]> FetchV1DeviceStatusPagesAsync(
+        DateTime? from, DateTime? to,
+        NocturneRemoteConnectorConfiguration config,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var pages = BackwardTimePager.PageAsync<DeviceStatus>(
+            from,
+            to,
+            config.MaxCount,
+            BackwardTimePager.WidestPageSize(config.MaxCount),
+            async (bound, count) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var statuses = await FetchOrFailAsync<DeviceStatus[]>(
+                    BuildV1DeviceStatusUrl(from, bound, count), V1DeviceStatusEndpoint, config, ct);
+                return new TimePage<DeviceStatus>(statuses, statuses.Length);
+            },
+            OldestDeviceStatusTime,
+            bound => bound,
+            _logger,
+            ConnectorSource,
+            "devicestatus");
+
+        await foreach (var page in pages)
+            if (page.Length > 0)
+                yield return page;
+    }
+
+    private static DateTime? DeviceStatusTime(DeviceStatus status) =>
+        status.Mills > 0
+            ? status.Mills.ToUtcDateTime()
+            : UploaderTimestamp.ParseUtcDateTime(status.CreatedAt);
+
+    private static DateTime? OldestDeviceStatusTime(DeviceStatus[] statuses)
+    {
+        var mills = statuses.Where(d => d.Mills > 0).Select(d => (long?)d.Mills).Min();
+        if (mills.HasValue)
+            return mills.Value.ToUtcDateTime();
+
+        return statuses
+            .Select(d => UploaderTimestamp.ParseUtcDateTime(d.CreatedAt))
+            .Where(dt => dt.HasValue)
+            .Min();
+    }
+
+    private static string BuildPaginatedUrl(
+        string endpoint, DateTime? from, DateTime? to, int limit, int offset)
+    {
+        // The crawl's low-water mark relies on newest first, so it is asked for by name.
+        var url = $"{endpoint}?limit={limit}&offset={offset}&sort=timestamp_desc";
+
+        if (from.HasValue)
+            url += $"&from={from.Value.ToUniversalTime():o}";
+
+        if (to.HasValue)
+            url += $"&to={to.Value.ToUniversalTime():o}";
+
+        return url;
+    }
+
+    private const string V1DeviceStatusEndpoint = "/api/v1/devicestatus.json";
+
+    private static string BuildV1DeviceStatusUrl(DateTime? from, DateTime? to, int count)
+    {
+        var url = $"{V1DeviceStatusEndpoint}?count={count}";
+
+        if (from.HasValue)
+            url += $"&find[created_at][$gte]={from.Value.ToUniversalTime():o}";
+
+        if (to.HasValue)
+            url += $"&find[created_at][$lte]={to.Value.ToUniversalTime():o}";
+
+        return url;
+    }
+
+    private void ResolveConfiguration(NocturneRemoteConnectorConfiguration config)
+    {
+        _resolvedBaseUrl = config.ResolveBaseUrl();
+
+        _authHeaders = !string.IsNullOrEmpty(config.AccessToken)
+            ? new Dictionary<string, string> { ["Authorization"] = $"Bearer {config.AccessToken}" }
+            : null;
+    }
+
+    private string BuildAbsoluteUrl(string relativePath)
+    {
+        return _resolvedBaseUrl != null ? $"{_resolvedBaseUrl}{relativePath}" : relativePath;
+    }
+}

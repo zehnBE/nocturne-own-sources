@@ -1,0 +1,114 @@
+namespace Nocturne.Connectors.Core.Extensions;
+
+/// <summary>
+/// Defines all connector configuration property keys.
+/// Used for type-safe property identification and frontend translation mapping.
+/// </summary>
+public enum ConnectorPropertyKey
+{
+    // Base configuration (BaseConnectorConfiguration)
+    TimezoneOffset,
+    Enabled,
+    MaxRetryAttempts,
+    BatchSize,
+    SyncIntervalMinutes,
+
+    // Glucose processing
+    GlucoseProcessing,
+
+    // Sync toggles
+    SyncGlucose,
+    SyncManualBG,
+    SyncBoluses,
+    SyncBasalInjections,
+    SyncCarbIntake,
+    SyncBolusCalculations,
+    SyncNotes,
+    SyncDeviceEvents,
+    SyncStateSpans,
+    SyncTempBasals,
+    SyncProfiles,
+    SyncDeviceStatus,
+    SyncActivity,
+    SyncFood,
+
+    // Status thresholds
+    ActiveThresholdMinutes,
+    StaleThresholdMinutes,
+
+    // Common credentials
+    Username,
+    Password,
+    Email,
+
+    // Common server/region
+    Server,
+    Region,
+
+    // Common connection
+    PatientId,
+    UserId,
+
+    // Nightscout-specific
+    Url,
+    RealtimeUrl,
+    ApiSecret,
+    MaxCount,
+    HistoryDays,
+
+    // Glooko-specific
+    UseV3Api,
+    V3IncludeCgmBackfill,
+    UseSsv2Sync,
+
+    // MyLife-specific
+    ServiceUrl,
+    EnableMealCarbConsolidation,
+    AppPlatform,
+    AppVersion,
+
+    // MyFitnessPal-specific
+    LookbackDays,
+
+    // Write-back
+    WriteBackEnabled,
+    WriteBackBatchSize,
+
+    // Home Assistant-specific
+    AccessToken,
+    WebhookEnabled,
+    WebhookSecret,
+
+    // Eversense-specific
+    PatientUsername,
+
+    RefreshToken,
+    RefreshTokenUsername,
+
+    // CareLink-specific
+    CountryCode,
+    LanguageCode,
+
+    // Tandem-specific
+    PumpSerialNumber,
+    FetchAllEventTypes,
+    IgnoreZeroUnitBasal,
+    TimeZoneId,
+
+    // Glooko-specific
+    AutoClockCorrection,
+
+    // Google Health-specific
+    ClientId,
+    ImportFrom,
+    PreviewOnly,
+    GrantedScopes,
+    SyncSteps,
+    SyncHeartRate,
+    SyncBodyWeight,
+    SyncSleep,
+    SyncHydration,
+    NutritionAsCarbs,
+    NutritionToLoops,
+
+}

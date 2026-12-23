@@ -1,0 +1,13 @@
+﻿{
+  StatusCode: 200,
+  ContentType: application/json; charset=utf-8,
+  Body: {
+    status: 200,
+    result: {
+      srvDate: {Scrubbed},
+      collections: {
+        entries: 1711458000000
+      }
+    }
+  }
+}

@@ -1,0 +1,495 @@
+import { render } from "vitest-browser-svelte";
+import { page } from "vitest/browser";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { page as pageState } from "$app/state";
+import type { AlertRuleResponse } from "@nocturne/api-client";
+import {
+  ALERT_SETTING_OPTIONS,
+  TIGHT_ALERT_SETTING_OPTIONS,
+} from "#lib/test-stubs/alert-setting-options.js";
+import { remoteCommand, remoteQuery } from "#lib/test-stubs/remote-resource.js";
+
+const RULE_ID = "11111111-1111-1111-1111-111111111111";
+const OTHER_RULE_ID = "22222222-2222-2222-2222-222222222222";
+
+// Module-level so every read hands back the same object; a fresh value per access
+// would re-run the effects that derive from it.
+let rule = {
+  id: RULE_ID,
+  name: "Nighttime low",
+  isEnabled: true,
+  severity: "warning",
+  conditionType: "threshold",
+  conditionParams: { operator: "<", value: 70 },
+  channels: [],
+} as unknown as AlertRuleResponse;
+let otherRule = {
+  ...rule,
+  id: OTHER_RULE_ID,
+  name: "Other rule",
+} as unknown as AlertRuleResponse;
+const lastCover = {
+  ...rule,
+  coversLow: true,
+  isLastLowCover: true,
+} as unknown as AlertRuleResponse;
+const rules = [rule];
+let settingOptions = ALERT_SETTING_OPTIONS;
+const history = { items: [], totalCount: 0 };
+
+const refusal = vi.hoisted(() => ({
+  error: new Error("network down") as unknown,
+  /** When set, the test alert is sent instead of refused. */
+  testSends: false,
+  /** The channels the answer says the test alert did not go to. */
+  notSent: [] as unknown[],
+  search: null as unknown,
+  update: (_input: unknown): Promise<unknown> => Promise.reject(refusal.error),
+  remove: (): Promise<unknown> => Promise.reject(refusal.error),
+}));
+
+vi.mock("#lib/api/generated/alertRules.generated.remote.js", () => ({
+  getRules: () => remoteQuery(() => rules),
+  getRule: (id: string) => remoteQuery(() => (id === OTHER_RULE_ID ? otherRule : rule)),
+  getSettingOptions: () => remoteQuery(() => settingOptions),
+  updateRule: remoteCommand((input) => refusal.update(input)),
+  deleteRule: remoteCommand(() => refusal.remove()),
+  testFire: remoteCommand(() =>
+    refusal.testSends
+      ? Promise.resolve({ notSent: refusal.notSent })
+      : Promise.reject(refusal.error)
+  ),
+  getInAppRecipients: () => remoteQuery(() => []),
+  keepChannel: remoteCommand(() => Promise.reject(new Error("not under test"))),
+  suggestAutoResolve: remoteCommand(() => Promise.resolve({ condition: null })),
+  classifyForecastUse: remoteCommand(() => Promise.resolve({ forecastUse: "none" })),
+  classifyRelayChannelRequirement: remoteCommand(() => Promise.resolve({ requirement: "none" })),
+}));
+
+vi.mock("#lib/api/generated/alerts.generated.remote.js", () => ({
+  getAlertHistory: () => remoteQuery(() => history),
+}));
+
+vi.mock("#lib/api/generated/alertReplays.generated.remote.js", () => ({
+  replay: remoteCommand(() => Promise.reject(refusal.error)),
+  replayDryRun: remoteCommand(() => Promise.reject(refusal.error)),
+  findFirings: remoteCommand(() =>
+    refusal.search ? Promise.resolve(refusal.search) : Promise.reject(refusal.error)
+  ),
+}));
+
+vi.mock("#lib/api/generated/linkedPlatforms.generated.remote.js", () => ({
+  getLinkedPlatforms: () => remoteQuery(() => ({ platforms: [] })),
+}));
+
+vi.mock("#lib/api/generated/systems.generated.remote.js", () => ({
+  getChannelStatuses: () => remoteQuery(() => ({ channels: [] })),
+}));
+
+vi.mock("#lib/api/generated/clientDevices.generated.remote.js", () => ({
+  getCapabilityCatalog: () => remoteQuery(() => ({ capabilities: [] })),
+}));
+
+vi.mock("#lib/api/generated/trackers.generated.remote.js", () => ({
+  getDefinitions: () => remoteQuery(() => []),
+}));
+
+vi.mock("$app/state", () => import("#lib/test-stubs/alert-editor-route.svelte.js"));
+
+import RuleEditorPage from "./+page.svelte";
+
+function openRule(id: string, effectivePermissions = ["alerts.readwrite"]) {
+  (pageState.params as Record<string, string>).id = id;
+  pageState.data = { effectivePermissions };
+}
+
+const original = rule;
+const originalOther = otherRule;
+
+describe("alert rule editor", () => {
+  beforeEach(async () => {
+    await page.viewport(1280, 900);
+    refusal.error = new Error("network down");
+    refusal.testSends = false;
+    refusal.notSent = [];
+    refusal.search = null;
+    refusal.update = () => Promise.reject(refusal.error);
+    refusal.remove = () => Promise.reject(refusal.error);
+    rule = original;
+    otherRule = originalOther;
+    settingOptions = ALERT_SETTING_OPTIONS;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("asks the user to try again when deleting the rule fails", async () => {
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    await expect.element(page.getByRole("heading", { name: "Nighttime low" })).toBeVisible();
+    await page.getByRole("button", { name: "Delete" }).click();
+    await page.getByRole("button", { name: "Delete", exact: true }).nth(1).click();
+
+    await expect
+      .element(page.getByText("Failed to delete the alert rule. Try again."))
+      .toBeVisible();
+  });
+
+  it("asks the user to try again when the test alert cannot be sent", async () => {
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    const fire = page.getByRole("button", { name: "Send a test alert" });
+    await expect.element(fire).toBeEnabled();
+    await fire.click();
+
+    await expect.element(page.getByText("Failed to send a test alert. Try again.")).toBeVisible();
+  });
+
+  it("does not show one rule's error on another rule", async () => {
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    const fire = page.getByRole("button", { name: "Send a test alert" });
+    await expect.element(fire).toBeEnabled();
+    await fire.click();
+    await expect.element(page.getByText("Failed to send a test alert. Try again.")).toBeVisible();
+
+    openRule(OTHER_RULE_ID);
+
+    await expect.element(page.getByLabelText("Name")).toHaveValue("Other rule");
+    await expect
+      .element(page.getByText("Failed to send a test alert. Try again."))
+      .not.toBeInTheDocument();
+  });
+
+  it("says that the test alert was sent", async () => {
+    refusal.testSends = true;
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    await page.getByRole("button", { name: "Send a test alert" }).click();
+
+    await expect
+      .element(page.getByText("Test alert sent. Make sure that it arrived."))
+      .toBeVisible();
+    expect(page.getByText("The test alert did not go to every channel.").elements()).toHaveLength(
+      0
+    );
+  });
+
+  it("lists each channel that did not get the test alert, with the reason", async () => {
+    refusal.testSends = true;
+    refusal.notSent = [{ index: 1, channelType: "webhook", state: "stopped" }];
+    rule = {
+      ...original,
+      channels: [
+        {
+          id: "c0",
+          channelType: "webhook",
+          destination: "https://example.test/a",
+          destinationLabel: "Site A",
+          sortOrder: 0,
+        },
+        {
+          id: "c1",
+          channelType: "webhook",
+          destination: "https://example.test/b",
+          destinationLabel: "Site B",
+          sortOrder: 1,
+        },
+      ],
+    } as unknown as AlertRuleResponse;
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    await page.getByRole("button", { name: "Send a test alert" }).click();
+
+    await expect
+      .element(page.getByText("The test alert did not go to every channel."))
+      .toBeVisible();
+    await expect
+      .element(page.getByText("Site B did not get the test alert. This channel has stopped."))
+      .toBeVisible();
+    expect(page.getByText(/Site A did not get the test alert/).elements()).toHaveLength(0);
+    expect(page.getByText("Test alert sent. Make sure that it arrived.").elements()).toHaveLength(
+      0
+    );
+  });
+
+  it("says how many times the alert would have started in the recent past", async () => {
+    refusal.search = {
+      searchedFrom: "2026-04-14T12:00:00Z",
+      searchedTo: "2026-04-28T12:00:00Z",
+      hasReadings: true,
+      total: 2,
+      firings: [
+        { at: "2026-04-28T03:20:00Z", kind: "fired" },
+        { at: "2026-04-26T02:05:00Z", kind: "fired" },
+      ],
+    };
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    await expect
+      .element(page.getByTestId("alert-history-count"))
+      .toMatchTextContent("This alert would have started 2 times in the last 14 days.");
+  });
+
+  // A seeded condition replaced the engine's own rule (extend only while glucose moves back
+  // toward range) with one the person did not choose: a low alert kept snoozing while falling.
+  it("switches smart snooze on with no condition of its own", async () => {
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    await page.getByRole("switch", { name: "Enable smart snooze" }).click();
+
+    const card = page.getByTestId("alert-smart-snooze-card");
+    await expect.element(card.getByTestId("smart-snooze-default")).toBeVisible();
+    await expect.element(card.getByTestId("alert-condition-row")).not.toBeInTheDocument();
+  });
+
+  it("names the comparison of a condition in words", async () => {
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    const row = page.getByTestId("alert-condition-card").getByTestId("alert-condition-row");
+    await expect
+      .element(row.getByRole("button", { name: "Comparison" }))
+      .toMatchTextContent("less than");
+  });
+
+  describe("a save refused over the repeat interval", () => {
+    const sentence = () => "The minutes between alerts must be a whole number from 3 to 30.";
+
+    it("shows the sentence beside the interval field until the interval changes", async () => {
+      settingOptions = TIGHT_ALERT_SETTING_OPTIONS;
+      rule = {
+        ...original,
+        renotify: { intervalMinutes: 10, steps: [] },
+      } as unknown as AlertRuleResponse;
+      refusal.update = () =>
+        Promise.reject({
+          status: 400,
+          body: {
+            message: "The rule cannot be saved.",
+            issues: [
+              {
+                scope: "renotify",
+                path: "renotify",
+                reason: "out_of_range",
+                field: "interval_minutes",
+              },
+            ],
+          },
+        });
+      openRule(RULE_ID);
+
+      await render(RuleEditorPage, {});
+
+      const interval = page.getByLabelText("Minutes between alerts");
+      await expect.element(interval).toBeVisible();
+      await expect.element(interval).not.toHaveAttribute("aria-invalid", "true");
+      await page.getByLabelText("Name").fill("Night low");
+      await page.getByRole("button", { name: "Save" }).click();
+
+      await expect.element(interval).toHaveAttribute("aria-invalid", "true");
+      await expect.element(interval).toHaveAccessibleDescription(sentence());
+
+      await interval.fill("11");
+      await expect.element(interval).toHaveAttribute("aria-invalid", "false");
+    });
+
+    it("is not shown beside another rule that has the same interval", async () => {
+      settingOptions = TIGHT_ALERT_SETTING_OPTIONS;
+      const renotify = { intervalMinutes: 10, steps: [] };
+      rule = { ...original, renotify } as unknown as AlertRuleResponse;
+      otherRule = {
+        ...originalOther,
+        renotify,
+      } as unknown as AlertRuleResponse;
+      refusal.update = () =>
+        Promise.reject({
+          status: 400,
+          body: {
+            message: "The rule cannot be saved.",
+            issues: [
+              {
+                scope: "renotify",
+                path: "renotify",
+                reason: "out_of_range",
+                field: "interval_minutes",
+              },
+            ],
+          },
+        });
+      openRule(RULE_ID);
+
+      await render(RuleEditorPage, {});
+
+      const interval = page.getByLabelText("Minutes between alerts");
+      await expect.element(interval).toBeVisible();
+      await page.getByLabelText("Name").fill("Night low");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect.element(interval).toHaveAttribute("aria-invalid", "true");
+
+      openRule(OTHER_RULE_ID);
+
+      await expect.element(page.getByLabelText("Name")).toHaveValue("Other rule");
+      await expect.element(interval).toHaveAttribute("aria-invalid", "false");
+    });
+  });
+
+  describe("for a reader who cannot change the rule", () => {
+    it("shows the rule, says why it cannot be changed, and offers no change", async () => {
+      openRule(RULE_ID, ["alerts.read"]);
+
+      await render(RuleEditorPage, {});
+
+      await expect.element(page.getByLabelText("Name")).toHaveValue("Nighttime low");
+      await expect.element(page.getByLabelText("Name")).toBeDisabled();
+      await expect.element(page.getByTestId("alert-enabled")).toBeDisabled();
+      await expect.element(page.getByRole("button", { name: "Add channel" })).toBeDisabled();
+      await expect
+        .element(page.getByTestId("rule-read-only"))
+        .toMatchTextContent("You can see this alert but you cannot change it.");
+      await expect
+        .element(page.getByTestId("alert-rule-fields"))
+        .toHaveAccessibleDescription(/^You can see this alert but you cannot change it\./);
+      for (const name of ["Save", "Delete", "Send a test alert"])
+        expect(page.getByRole("button", { name, exact: true }).elements()).toHaveLength(0);
+    });
+
+    it("leaves the replay usable and the Advanced section open to read", async () => {
+      openRule(RULE_ID, ["alerts.read"]);
+
+      await render(RuleEditorPage, {});
+
+      await expect.element(page.getByRole("button", { name: "Replay a past day" })).toBeEnabled();
+      await expect
+        .element(page.getByLabelText("Minutes until a glucose reading counts as missing"))
+        .toBeVisible();
+      expect(page.getByText(/Leave the field empty/).elements()).toHaveLength(0);
+    });
+
+    it("shows no channel for a rule that has none", async () => {
+      openRule(RULE_ID, ["alerts.read"]);
+
+      await render(RuleEditorPage, {});
+
+      await expect.element(page.getByText("No channels configured")).toBeVisible();
+      expect(page.getByTestId("in-app-recipient-trigger").elements()).toHaveLength(0);
+    });
+
+    it("does not restrict a reader who can change it", async () => {
+      openRule(RULE_ID);
+
+      await render(RuleEditorPage, {});
+
+      await expect.element(page.getByLabelText("Name")).toBeEnabled();
+      await expect.element(page.getByRole("button", { name: "Delete" })).toBeVisible();
+      expect(page.getByTestId("rule-read-only").elements()).toHaveLength(0);
+    });
+  });
+
+  it("adds no channel to a rule that has none when another field is saved", async () => {
+    const update = vi.fn((_input: unknown) => Promise.resolve());
+    refusal.update = update;
+    openRule(RULE_ID);
+
+    await render(RuleEditorPage, {});
+
+    await expect.element(page.getByText("Add at least one to receive this alert.")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Save" })).toBeDisabled();
+    await page.getByLabelText("Name").fill("Night low");
+    await page.getByRole("button", { name: "Save" }).click();
+
+    await vi.waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][0]).toMatchObject({ request: { channels: [] } });
+  });
+
+  describe("the last rule that covers low glucose", () => {
+    const warning = () => page.getByText(/No alert for low glucose will remain/);
+
+    it("asks before deleting it", async () => {
+      rule = lastCover;
+      const removed = vi.fn(() => Promise.resolve());
+      refusal.remove = removed;
+      openRule(RULE_ID);
+
+      await render(RuleEditorPage, {});
+
+      await expect.element(page.getByRole("heading", { name: "Nighttime low" })).toBeVisible();
+      await page.getByRole("button", { name: "Delete" }).click();
+
+      await expect.element(warning()).toBeVisible();
+      expect(removed).not.toHaveBeenCalled();
+
+      await page.getByRole("button", { name: "Delete", exact: true }).nth(1).click();
+      await vi.waitFor(() => expect(removed).toHaveBeenCalledOnce());
+    });
+
+    it("asks before saving it turned off", async () => {
+      rule = lastCover;
+      const saved = vi.fn(() => Promise.resolve());
+      refusal.update = saved;
+      openRule(RULE_ID);
+
+      await render(RuleEditorPage, {});
+
+      const enabled = page.getByTestId("alert-enabled");
+      await expect.element(enabled).toBeVisible();
+      await enabled.click();
+      await page.getByRole("button", { name: "Save" }).click();
+
+      await expect.element(warning()).toBeVisible();
+      expect(saved).not.toHaveBeenCalled();
+
+      await page.getByRole("button", { name: "Disable", exact: true }).click();
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledOnce());
+    });
+
+    it("saves other changes to it without asking", async () => {
+      rule = lastCover;
+      const saved = vi.fn(() => Promise.resolve());
+      refusal.update = saved;
+      openRule(RULE_ID);
+
+      await render(RuleEditorPage, {});
+
+      const name = page.getByLabelText("Name");
+      await expect.element(name).toBeVisible();
+      await name.fill("Night low");
+      await page.getByRole("button", { name: "Save" }).click();
+
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledOnce());
+      await expect.element(warning()).not.toBeInTheDocument();
+    });
+
+    it("turns off a rule that is not the last cover without asking", async () => {
+      const saved = vi.fn(() => Promise.resolve());
+      refusal.update = saved;
+      openRule(RULE_ID);
+
+      await render(RuleEditorPage, {});
+
+      const enabled = page.getByTestId("alert-enabled");
+      await expect.element(enabled).toBeVisible();
+      await enabled.click();
+      await page.getByRole("button", { name: "Save" }).click();
+
+      await vi.waitFor(() => expect(saved).toHaveBeenCalledOnce());
+      await expect.element(warning()).not.toBeInTheDocument();
+    });
+  });
+});

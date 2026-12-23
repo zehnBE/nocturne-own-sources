@@ -1,0 +1,460 @@
+using Nocturne.Core.Models.Connectors;
+using System.Net;
+using System.Text;
+using FluentAssertions;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
+using Nocturne.Connectors.Core.Interfaces;
+using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Core.Services;
+using Nocturne.Connectors.FreeStyle.Configurations;
+using Nocturne.Connectors.FreeStyle.Services;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+using Nocturne.Infrastructure.Outbound;
+using Nocturne.Tests.Shared.Connectors;
+using Xunit;
+
+namespace Nocturne.Connectors.FreeStyle.Tests.Services;
+
+public class LibreConnectorServiceTests
+{
+    [Fact]
+    public async Task SyncDataAsync_ReauthenticationFails_ReportsAFailedSyncRatherThanAnEmptyOne()
+    {
+        var fixture = new ServiceFixture(tokenToReturn: null);
+
+        var result = await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose] }, fixture.Config, CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.Errors.Should().NotBeEmpty();
+        fixture.Publisher.Verify(p => p.Glucose.PublishSensorGlucoseAsync(
+            It.IsAny<IEnumerable<SensorGlucose>>(),
+            It.IsAny<string>(),
+            It.IsAny<WriteOrigin>(),
+            It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_ReauthenticationSucceedsWithNoNewReadings_ReportsSuccess()
+    {
+        var fixture = new ServiceFixture(
+            tokenToReturn: "valid-token",
+            connectionsJson: "{\"data\":[{\"patientId\":\"p1\",\"firstName\":\"A\",\"lastName\":\"B\"}]}",
+            graphJson: "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+                       + "{\"factoryTimestamp\":\"2024-01-01T00:00:00.000Z\",\"valueInMgPerDl\":0,\"trendArrow\":0}},"
+                       + "\"graphData\":[]}}");
+
+        var result = await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose] }, fixture.Config, CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        result.ItemsSynced[SyncDataType.Glucose].Should().Be(0);
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_WhenTheConnectionsLookupIsFinallyRefused_FailsAndNamesTheRefusal()
+    {
+        const string reason = "Nocturne will not send requests to that address.";
+        var logger = new Mock<ILogger<LibreConnectorService>>();
+        var fixture = new ServiceFixture(
+            connectionsFault: new OutboundRefusedException(reason, isFinal: true),
+            graphJson: "{\"data\":{\"graphData\":[]}}",
+            logger: logger.Object);
+
+        var result = await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose] }, fixture.Config, CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.Errors.Should().Contain(reason);
+        logger.Invocations.Select(i => i.Arguments[2]!.ToString())
+            .Should().Contain(m => m!.Contains("The connections lookup was not sent"));
+        logger.Invocations.Any(i => i.Arguments[0] is LogLevel.Error && i.Arguments[3] is Exception)
+            .Should().BeFalse("a refusal is not logged with a stack trace");
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests, ConnectorSyncReason.RateLimited)]
+    [InlineData(HttpStatusCode.NotFound, ConnectorSyncReason.FetchFailed)]
+    public async Task SyncDataAsync_WhenTheConnectionsLookupFails_NamesItsCause(
+        HttpStatusCode status, ConnectorSyncReason expected)
+    {
+        var fixture = new ServiceFixture(connectionsStatus: status);
+
+        var result = await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose] }, fixture.Config, CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.Reason.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_WhenTheConnectionsLookupGetsNoAnswer_SaysSo()
+    {
+        var fixture = new ServiceFixture(
+            connectionsFault: new HttpRequestException(HttpRequestError.ConnectionError));
+
+        var result = await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose] }, fixture.Config, CancellationToken.None);
+
+        result.Reason.Should().Be(ConnectorSyncReason.SourceUnreachable);
+    }
+
+    /// <summary>
+    /// A scheduled run with glucose and device events switched off has nothing to fetch, so it
+    /// succeeds, publishes nothing and reads no resume point.
+    /// </summary>
+    [Fact]
+    public async Task ScheduledSync_GlucoseAndDeviceEventsOff_SucceedsWithoutAResumePoint()
+    {
+        var fixture = new ServiceFixture();
+        fixture.Config.SyncGlucose = false;
+        fixture.Config.SyncDeviceEvents = false;
+
+        var result = await fixture.Service.SyncDataAsync(fixture.Config, CancellationToken.None);
+
+        result.Success.Should().BeTrue(string.Join("; ", result.Errors));
+        fixture.Glucose.Verify(
+            g => g.GetLatestEntryTimestampAsync(It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+        fixture.Glucose.Verify(
+            g => g.PublishSensorGlucoseAsync(
+                It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<string>(),
+                It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    /// <summary>
+    /// A null in the vendor's array is one malformed record. It is dropped before mapping, so the
+    /// readings beside it still publish and the run stays green.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_NullMeasurementInGraphData_PublishesItsSiblings()
+    {
+        var fixture = new ServiceFixture(
+            connectionsJson: "{\"data\":[null,{\"patientId\":\"p1\",\"firstName\":\"A\",\"lastName\":\"B\"}]}",
+            graphJson: "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+                       + "{\"factoryTimestamp\":\"1/1/2024 12:10:00 AM\",\"valueInMgPerDl\":110,\"trendArrow\":3}},"
+                       + "\"graphData\":[null,{\"factoryTimestamp\":\"1/1/2024 12:05:00 AM\",\"valueInMgPerDl\":105,\"trendArrow\":3}]}}",
+            clock: new FakeTimeProvider(new DateTimeOffset(2024, 1, 1, 1, 0, 0, TimeSpan.Zero)));
+        IEnumerable<SensorGlucose>? published = null;
+        fixture.Glucose
+            .Setup(g => g.PublishSensorGlucoseAsync(
+                It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<string>(),
+                It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<SensorGlucose>, string, WriteOrigin, CancellationToken>(
+                (records, _, _, _) => published = records.ToList())
+            .ReturnsAsync(true);
+
+        var result = await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose] }, fixture.Config, CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        published.Should().NotBeNull().And.HaveCount(2, "the graph reading and the latest one both survive");
+        published!.Select(sg => sg.Mgdl).Should().BeEquivalentTo([105.0, 110.0]);
+    }
+
+    /// <summary>
+    /// A caller who cancels has to stop the request in flight and see the cancellation, rather than
+    /// wait out LibreLinkUp's answer and have the run reported as failed.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_CallerCancelsDuringTheFetch_AbortsTheRequest()
+    {
+        using var caller = new CancellationTokenSource();
+        var requestAborted = false;
+        var fixture = new ServiceFixture(
+            connectionsJson: "{\"data\":[{\"patientId\":\"p1\",\"firstName\":\"A\",\"lastName\":\"B\"}]}",
+            graphJson: "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+                       + "{\"factoryTimestamp\":\"1/1/2024 12:10:00 AM\",\"valueInMgPerDl\":110,\"trendArrow\":3}},"
+                       + "\"graphData\":[]}}",
+            onGraph: async requestToken =>
+            {
+                await caller.CancelAsync();
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), requestToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    requestAborted = true;
+                    throw;
+                }
+            });
+
+        await FluentActions.Awaiting(() => fixture.Service.SyncDataAsync(
+                new SyncRequest { DataTypes = [SyncDataType.Glucose] }, fixture.Config, caller.Token))
+            .Should().ThrowAsync<OperationCanceledException>();
+        requestAborted.Should().BeTrue("the caller's token has to reach the graph request");
+    }
+
+    private const string Connections = "{\"data\":[{\"patientId\":\"p1\",\"firstName\":\"A\",\"lastName\":\"B\"}]}";
+
+    private static string GraphWithSensor(string sensorJson) =>
+        "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+        + "{\"factoryTimestamp\":\"2024-01-01T00:00:00.000Z\",\"valueInMgPerDl\":0,\"trendArrow\":0},"
+        + "\"sensor\":" + sensorJson + "},\"graphData\":[]}}";
+
+    /// <summary>
+    /// LibreLinkUp names the sensor it is reading and when it was activated, so its start is
+    /// recorded rather than left to inference, even on a sync with no new readings.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_PublishesTheCurrentSensorsStart()
+    {
+        var fixture = new ServiceFixture(
+            connectionsJson: Connections,
+            graphJson: GraphWithSensor("{\"deviceId\":\"d1\",\"sn\":\"0M0001ABCD\",\"a\":1760000000,\"w\":60,\"pt\":4}"));
+        List<DeviceEvent> published = [];
+        fixture.Publisher
+            .Setup(p => p.Treatments.GetLatestTreatmentTimestampAsync(It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(DateTime.UtcNow.AddDays(-1));
+        fixture.Publisher
+            .Setup(p => p.Device.PublishDeviceEventsAsync(
+                It.IsAny<IEnumerable<DeviceEvent>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback((IEnumerable<DeviceEvent> records, string _, WriteOrigin _, CancellationToken _) => published.AddRange(records))
+            .ReturnsAsync(true);
+
+        var result = await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose, SyncDataType.DeviceEvents] }, fixture.Config, CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        published.Should().ContainSingle().Which.Should().Match<DeviceEvent>(e =>
+            e.EventType == DeviceEventType.SensorStart
+            && e.Timestamp == DateTimeOffset.FromUnixTimeSeconds(1760000000).UtcDateTime
+            && e.SyncIdentifier == "libre_sensor_0M0001ABCD"
+            && e.Device!.Contains("0M0001ABCD"));
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_SecondSyncOfTheSameGraph_StoresNoNewRow()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
+        var store = new StoringConnectorPublisher();
+        var fixture = new ServiceFixture(
+            connectionsJson: Connections,
+            graphJson: "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+                       + "{\"factoryTimestamp\":\"3/1/2026 11:55:00 AM\",\"valueInMgPerDl\":110,\"trendArrow\":3},"
+                       + "\"sensor\":{\"deviceId\":\"d1\",\"sn\":\"0M0001ABCD\",\"a\":1772359200,\"w\":60,\"pt\":4}},"
+                       + "\"graphData\":[{\"factoryTimestamp\":\"3/1/2026 11:50:00 AM\",\"valueInMgPerDl\":105,\"trendArrow\":3}]}}",
+            publisher: store,
+            clock: clock);
+        var request = new SyncRequest { DataTypes = [SyncDataType.Glucose, SyncDataType.DeviceEvents] };
+
+        await fixture.Service.SyncDataAsync(request, fixture.Config, CancellationToken.None);
+        var stored = store.Stored.Keys.ToList();
+        var offered = store.Offered;
+        await fixture.Service.SyncDataAsync(request, fixture.Config, CancellationToken.None);
+
+        stored.Select(k => k.Type).Should().Contain(nameof(SensorGlucose)).And.Contain(nameof(DeviceEvent));
+        store.Offered.Should().BeEquivalentTo(offered.ToDictionary(o => o.Key, o => o.Value * 2));
+        store.Unkeyed.Should().BeEmpty();
+        store.Stored.Keys.Should().BeEquivalentTo(stored);
+    }
+
+    /// <summary>The readings and the sensor start are stamped with the service clock.</summary>
+    [Fact]
+    public async Task SyncDataAsync_StampsReadingsAndSensorStartWithTheClock()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
+        var fixture = new ServiceFixture(
+            connectionsJson: Connections,
+            graphJson: "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+                       + "{\"factoryTimestamp\":\"3/1/2026 11:55:00 AM\",\"valueInMgPerDl\":110,\"trendArrow\":3},"
+                       + "\"sensor\":{\"deviceId\":\"d1\",\"sn\":\"0M0001ABCD\",\"a\":1760000000,\"w\":60,\"pt\":4}},"
+                       + "\"graphData\":[{\"factoryTimestamp\":\"3/1/2026 11:50:00 AM\",\"valueInMgPerDl\":105,\"trendArrow\":3}]}}",
+            clock: clock);
+        List<SensorGlucose> glucose = [];
+        List<DeviceEvent> starts = [];
+        fixture.Glucose
+            .Setup(g => g.PublishSensorGlucoseAsync(
+                It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<string>(),
+                It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<SensorGlucose>, string, WriteOrigin, CancellationToken>(
+                (records, _, _, _) => glucose.AddRange(records))
+            .ReturnsAsync(true);
+        fixture.Publisher
+            .Setup(p => p.Treatments.GetLatestTreatmentTimestampAsync(It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(clock.GetUtcNow().UtcDateTime.AddDays(-1));
+        fixture.Publisher
+            .Setup(p => p.Device.PublishDeviceEventsAsync(
+                It.IsAny<IEnumerable<DeviceEvent>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback((IEnumerable<DeviceEvent> records, string _, WriteOrigin _, CancellationToken _) => starts.AddRange(records))
+            .ReturnsAsync(true);
+
+        await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose, SyncDataType.DeviceEvents] }, fixture.Config, CancellationToken.None);
+
+        var now = clock.GetUtcNow().UtcDateTime;
+        glucose.Should().HaveCount(2).And.OnlyContain(sg => sg.CreatedAt == now && sg.ModifiedAt == now);
+        starts.Should().ContainSingle().Which.CreatedAt.Should().Be(now);
+    }
+
+    /// <summary>The graph is all LibreLinkUp serves, so a window naming no lower bound publishes all of it.</summary>
+    [Theory]
+    [MemberData(nameof(NoLowerBound.Shapes), MemberType = typeof(NoLowerBound))]
+    public async Task SyncDataAsync_AWindowWithNoLowerBound_PublishesTheWholeGraph(string shape)
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
+        var fixture = new ServiceFixture(
+            connectionsJson: Connections,
+            graphJson: "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+                       + "{\"factoryTimestamp\":\"3/1/2026 11:55:00 AM\",\"valueInMgPerDl\":110,\"trendArrow\":3},"
+                       + "\"sensor\":null},"
+                       + "\"graphData\":[{\"factoryTimestamp\":\"2/28/2026 11:40:00 PM\",\"valueInMgPerDl\":100,\"trendArrow\":3},"
+                       + "{\"factoryTimestamp\":\"3/1/2026 11:52:00 AM\",\"valueInMgPerDl\":105,\"trendArrow\":3}]}}",
+            clock: clock);
+        fixture.Glucose.Setup(g => g.GetLatestEntryTimestampAsync(It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DateTime(2026, 3, 1, 11, 50, 0, DateTimeKind.Utc));
+        IEnumerable<SensorGlucose>? published = null;
+        fixture.Glucose
+            .Setup(g => g.PublishSensorGlucoseAsync(
+                It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<string>(),
+                It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<SensorGlucose>, string, WriteOrigin, CancellationToken>(
+                (records, _, _, _) => published = records.ToList())
+            .ReturnsAsync(true);
+
+        await fixture.Service.SyncDataAsync(
+            NoLowerBound.Request(shape, clock.GetUtcNow().UtcDateTime, [SyncDataType.Glucose]),
+            fixture.Config, CancellationToken.None);
+
+        published!.Select(sg => sg.Mgdl).Should().BeEquivalentTo([100d, 105d, 110d]);
+    }
+
+    /// <summary>
+    /// LibreLinkUp always answers with its whole graph, so a second scheduled run publishes only the
+    /// readings after the first run's newest one, less the catch-up overlap.
+    /// </summary>
+    [Fact]
+    public async Task ScheduledSyncTwice_SecondRunPublishesOnlyFromTheFirstRunsNewestReading()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
+        var fixture = new ServiceFixture(
+            connectionsJson: Connections,
+            graphJson: "{\"data\":{\"connection\":{\"glucoseMeasurement\":"
+                       + "{\"factoryTimestamp\":\"3/1/2026 11:55:00 AM\",\"valueInMgPerDl\":110,\"trendArrow\":3},"
+                       + "\"sensor\":null},"
+                       + "\"graphData\":[{\"factoryTimestamp\":\"3/1/2026 11:40:00 AM\",\"valueInMgPerDl\":100,\"trendArrow\":3},"
+                       + "{\"factoryTimestamp\":\"3/1/2026 11:52:00 AM\",\"valueInMgPerDl\":105,\"trendArrow\":3}]}}",
+            clock: clock);
+        DateTime? newest = null;
+        var runs = new List<List<SensorGlucose>>();
+        fixture.Glucose.Setup(g => g.GetLatestEntryTimestampAsync(It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => newest);
+        fixture.Glucose
+            .Setup(g => g.PublishSensorGlucoseAsync(
+                It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<string>(),
+                It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<SensorGlucose>, string, WriteOrigin, CancellationToken>((records, _, _, _) =>
+            {
+                runs.Add(records.ToList());
+                newest = DateTimeOffset.FromUnixTimeMilliseconds(records.Max(r => r.Mills)).UtcDateTime;
+            })
+            .ReturnsAsync(true);
+
+        await fixture.Service.SyncDataAsync(fixture.Config, CancellationToken.None);
+        await fixture.Service.SyncDataAsync(fixture.Config, CancellationToken.None);
+
+        runs.Should().HaveCount(2);
+        runs[0].Should().HaveCount(3);
+        runs[1].Select(sg => sg.Mgdl).Should().BeEquivalentTo([105d, 110d],
+            "the 11:40 reading is older than the first run's newest less five minutes");
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{\"sn\":\"\",\"a\":1760000000}")]
+    [InlineData("{\"sn\":\"0M0001ABCD\",\"a\":0}")]
+    public async Task SyncDataAsync_WithNoActivatedSensor_PublishesNoStart(string sensorJson)
+    {
+        var fixture = new ServiceFixture(connectionsJson: Connections, graphJson: GraphWithSensor(sensorJson));
+
+        await fixture.Service.SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.Glucose, SyncDataType.DeviceEvents] }, fixture.Config, CancellationToken.None);
+
+        fixture.Publisher.Verify(p => p.Device.PublishDeviceEventsAsync(
+            It.IsAny<IEnumerable<DeviceEvent>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private sealed class FakeLibreAuthTokenProvider(string? tokenToReturn) : LibreLinkAuthTokenProvider(
+        new HttpClient(),
+        new ConnectorTokenCache(TimeProvider.System),
+        new ConnectorServerResolver<LibreLinkUpConnectorConfiguration>(null, null, null),
+        ResolvedTenant.Accessor(),
+        NullLogger<LibreLinkAuthTokenProvider>.Instance,
+        Mock.Of<IRetryDelayStrategy>(), timeProvider: TimeProvider.System)
+    {
+        protected override Task<(string? Token, DateTime ExpiresAt, IReadOnlyDictionary<string, string>? Metadata)> AcquireTokenAsync(
+            LibreLinkUpConnectorConfiguration config, CancellationToken cancellationToken) =>
+            Task.FromResult<(string?, DateTime, IReadOnlyDictionary<string, string>?)>(
+                tokenToReturn is null ? (null, DateTime.MinValue, null) : (tokenToReturn, DateTime.UtcNow.AddHours(1), null));
+    }
+
+    private sealed class ServiceFixture
+    {
+        public LibreConnectorService Service { get; }
+        public LibreLinkUpConnectorConfiguration Config { get; }
+        public Mock<IConnectorPublisher> Publisher { get; }
+        public Mock<IGlucosePublisher> Glucose { get; } = new();
+
+        public ServiceFixture(
+            string? tokenToReturn = "valid-token",
+            string? connectionsJson = null,
+            string? graphJson = null,
+            Exception? connectionsFault = null,
+            HttpStatusCode? connectionsStatus = null,
+            Func<CancellationToken, Task>? onGraph = null,
+            TimeProvider? clock = null,
+            IConnectorPublisher? publisher = null,
+            ILogger<LibreConnectorService>? logger = null)
+        {
+            Config = new LibreLinkUpConnectorConfiguration
+            {
+                Username = "test@example.com",
+                Password = "test-password",
+            };
+
+            var handler = new FakeHttpHandler();
+            if (graphJson != null || onGraph != null)
+                handler.OnAsync("/graph", async (_, cancellationToken) =>
+                {
+                    if (onGraph != null)
+                        await onGraph(cancellationToken);
+                    return graphJson != null
+                        ? FakeHttpHandler.Json(graphJson)
+                        : new HttpResponseMessage(HttpStatusCode.NotFound);
+                });
+            if (connectionsJson != null)
+                handler.On(LibreLinkUpConstants.ApiPaths.Connections, FakeHttpHandler.Json(connectionsJson));
+            if (connectionsStatus is { } status)
+                handler.On(LibreLinkUpConstants.ApiPaths.Connections, _ => FakeHttpHandler.Status(status));
+            if (connectionsFault != null)
+                handler.On(LibreLinkUpConstants.ApiPaths.Connections, _ => throw connectionsFault);
+
+            var httpClient = new HttpClient(handler)
+            {
+                BaseAddress = new Uri("https://api-eu.libreview.io")
+            };
+
+            Publisher = new Mock<IConnectorPublisher>();
+            Publisher.Setup(p => p.IsAvailable).Returns(true);
+            Publisher.Setup(p => p.Glucose).Returns(Glucose.Object);
+
+            var tokenProvider = new FakeLibreAuthTokenProvider(tokenToReturn);
+
+            Service = new LibreConnectorService(
+                httpClient,
+                new ConnectorServerResolver<LibreLinkUpConnectorConfiguration>(null, null, null),
+                logger ?? NullLogger<LibreConnectorService>.Instance,
+                Mock.Of<IRetryDelayStrategy>(),
+                tokenProvider,
+                clock ?? TimeProvider.System,
+                publisher ?? Publisher.Object);
+        }
+    }
+}

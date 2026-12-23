@@ -1,0 +1,9 @@
+﻿{
+  StatusCode: 201,
+  ContentType: application/json; charset=utf-8,
+  Body: {
+    status: 201,
+    identifier: {Scrubbed},
+    lastModified: {Scrubbed}
+  }
+}

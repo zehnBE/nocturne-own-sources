@@ -1,0 +1,93 @@
+<script lang="ts">
+  import type { AvailableConnector, ServicesOverview } from "@nocturne/api-client";
+  import { Card, CardContent } from "#lib/components/ui/card/index.js";
+  import { Button } from "#lib/components/ui/button/index.js";
+  import { Badge } from "#lib/components/ui/badge/index.js";
+  import { Item } from "#lib/components/ui/item/index.js";
+  import AlertCircle from "@lucide/svelte/icons/circle-alert";
+  import CheckCircle from "@lucide/svelte/icons/circle-check-big";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import { EmptyState } from "#lib/components/shared/index.js";
+  import AppLogo from "#lib/components/ui/AppLogo.svelte";
+  import SettingsPageSkeleton from "#lib/components/settings/SettingsPageSkeleton.svelte";
+
+  interface Props {
+    servicesOverview: ServicesOverview | null;
+    isLoading: boolean;
+    error: string | null;
+    onSelect: (connector: AvailableConnector) => void;
+    onCancel?: () => void;
+  }
+
+  const { servicesOverview, isLoading, error, onSelect, onCancel }: Props = $props();
+</script>
+
+{#if isLoading}
+  <SettingsPageSkeleton cardCount={2} />
+{:else if error}
+  <Card variant="destructive">
+    <CardContent class="flex items-center gap-3 pt-6">
+      <AlertCircle class="h-5 w-5 text-destructive" />
+      <div>
+        <p class="font-medium">Error</p>
+        <p class="text-sm text-muted-foreground">{error}</p>
+      </div>
+    </CardContent>
+  </Card>
+{:else if servicesOverview?.availableConnectors}
+  <div class="@container space-y-4">
+    <div>
+      <h3 class="text-lg font-semibold">Choose a connector</h3>
+      <p class="text-sm text-muted-foreground">Select a data source to configure</p>
+    </div>
+    <div class="grid gap-3 @xl:grid-cols-2">
+      {#each servicesOverview.availableConnectors as connector (connector.id)}
+        <Item
+          variant={connector.isConfigured ? "success" : "outline"}
+          size="lg"
+          onclick={() => onSelect(connector)}
+        >
+          <div
+            class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg {connector.isConfigured
+              ? 'bg-success/10'
+              : 'bg-primary/10'}"
+          >
+            <AppLogo icon={connector.icon} invertMode />
+          </div>
+          <div class="flex-1 min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-medium">{connector.name}</span>
+              {#if connector.isConfigured}
+                <Badge variant="success">
+                  <CheckCircle class="h-3 w-3 mr-1" />
+                  Configured
+                </Badge>
+              {/if}
+            </div>
+            {#if connector.description}
+              <p class="text-sm text-muted-foreground truncate">
+                {connector.description}
+              </p>
+            {/if}
+          </div>
+          <ChevronRight
+            class="h-4 w-4 text-muted-foreground group-hover:text-foreground transition-colors"
+          />
+        </Item>
+      {/each}
+    </div>
+  </div>
+{:else}
+  <EmptyState
+    art="plug"
+    variant="card"
+    title="No connectors available"
+    body="No server-side connectors are registered in this installation."
+  />
+{/if}
+
+{#if onCancel}
+  <div class="flex justify-start pt-2">
+    <Button variant="ghost" onclick={onCancel}>Cancel</Button>
+  </div>
+{/if}

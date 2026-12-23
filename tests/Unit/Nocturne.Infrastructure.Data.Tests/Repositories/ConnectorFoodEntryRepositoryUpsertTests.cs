@@ -1,0 +1,311 @@
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Logging.Abstractions;
+using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Models;
+using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Repositories;
+using Nocturne.Tests.Shared.Infrastructure;
+using Nocturne.Tests.Shared.Mocks;
+using Xunit;
+
+namespace Nocturne.Infrastructure.Data.Tests.Repositories;
+
+/// <summary>
+/// An import writes foods and the entries that reference them together, and a legacy treatment is
+/// served with the name of its food, so a change to an existing food is reported once the commit
+/// holds.
+/// </summary>
+[Trait("Category", "Unit")]
+public class ConnectorFoodEntryRepositoryUpsertTests : IDisposable
+{
+    private const string Source = "myfitnesspal-connector";
+    private static readonly Guid TenantId = Guid.Parse("00000000-0000-0000-0000-000000000001");
+
+    private readonly SqliteTestDatabase _db;
+    private readonly NocturneDbContext _context;
+    private readonly RecordingRecordChanges _changes = new();
+    private readonly FailingSaveInterceptor _failingSave = new();
+    private readonly ConnectorFoodEntryRepository _repository;
+
+    public ConnectorFoodEntryRepositoryUpsertTests()
+    {
+        _db = TestDbContextFactory.CreateSqliteWithTenant(TenantId, "test", _failingSave);
+        _context = _db.CreateContext();
+        _repository = new ConnectorFoodEntryRepository(
+            _context.AsFactory(), NullLogger<ConnectorFoodEntryRepository>.Instance, TimeProvider.System, _changes);
+    }
+
+    private IEnumerable<Type> WrittenTypes => _changes.Changes.Select(change => change.RecordType);
+
+    public void Dispose()
+    {
+        _context.Dispose();
+        _db.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    private static ConnectorFoodEntryImport Import(string foodName = "apple", string entryId = "entry-1") => new()
+    {
+        ConnectorSource = Source,
+        ExternalEntryId = entryId,
+        ExternalFoodId = "food-1",
+        ConsumedAt = new DateTimeOffset(2026, 7, 20, 8, 0, 0, TimeSpan.Zero),
+        Carbs = 10,
+        Food = new ConnectorFoodImport { ExternalId = "food-1", Name = foodName, Carbs = 10 },
+    };
+
+    private async Task SoftDeleteFoodAsync(bool byUser)
+    {
+        var food = await _context.Foods.SingleAsync();
+        food.DeletedAt = DateTime.UtcNow;
+        _context.Entry(food).Property("DeletedByUser").CurrentValue = byUser;
+        await _context.SaveChangesAsync();
+        _context.ChangeTracker.Clear();
+    }
+
+    [Fact]
+    public async Task AFoodUnitIsGramsWhenBlankAndKeptWhenAnImportLeavesItBlank()
+    {
+        await _repository.UpsertAsync([Import(entryId: "entry-1")]);
+        (await _context.Foods.AsNoTracking().SingleAsync()).Unit.Should().Be("g");
+
+        await _repository.UpsertAsync([ImportWithUnit("entry-2", "ml")]);
+        await _repository.UpsertAsync([ImportWithUnit("entry-3", "  ")]);
+
+        (await _context.Foods.AsNoTracking().SingleAsync()).Unit.Should().Be("ml");
+    }
+
+    [Fact]
+    public async Task AFoodUnitCutToTheColumnNeverEndsOnHalfASurrogatePair()
+    {
+        var kept = new string('a', ColumnLengths.Food.Unit - 1);
+        var cut = kept + "\U0001F600";
+        await _repository.UpsertAsync([ImportWithUnit("entry-1", cut)]);
+        (await _context.Foods.AsNoTracking().SingleAsync()).Unit.Should().Be(kept);
+
+        await _repository.UpsertAsync([ImportWithUnit("entry-2", "g")]);
+        await _repository.UpsertAsync([ImportWithUnit("entry-3", cut)]);
+
+        (await _context.Foods.AsNoTracking().SingleAsync()).Unit.Should().Be(kept);
+    }
+
+    private static ConnectorFoodEntryImport ImportWithUnit(string entryId, string unit)
+    {
+        var import = Import(entryId: entryId);
+        import.Food!.Unit = unit;
+        return import;
+    }
+
+    [Fact]
+    public async Task AnImport_WritesTheFoodAndTheEntryLinkedToIt()
+    {
+        var upsert = await _repository.UpsertAsync([Import()]);
+
+        var food = await _context.Foods.AsNoTracking().SingleAsync();
+        var entry = await _context.ConnectorFoodEntries.AsNoTracking().SingleAsync();
+        entry.FoodId.Should().Be(food.Id);
+        upsert.Entries.Should().ContainSingle().Which.Id.Should().Be(entry.Id);
+        upsert.EntriesToMatch.Should().Equal(entry.Id);
+    }
+
+    [Fact]
+    public async Task AFoodRepeatedInOneBatch_IsWrittenOnce()
+    {
+        await _repository.UpsertAsync([Import(entryId: "entry-1"), Import(entryId: "entry-2")]);
+
+        (await _context.Foods.AsNoTracking().CountAsync()).Should().Be(1);
+        (await _context.ConnectorFoodEntries.CountAsync()).Should().Be(2);
+    }
+
+    [Fact]
+    public async Task AnEntryThatCannotBeSaved_LeavesNoFoodBehind()
+    {
+        _failingSave.Armed = true;
+
+        var import = () => _repository.UpsertAsync([Import()]);
+
+        await import.Should().ThrowAsync<InvalidOperationException>();
+        _failingSave.Armed = false;
+        (await _context.Foods.IgnoreQueryFilters().CountAsync()).Should().Be(0);
+        (await _context.ConnectorFoodEntries.IgnoreQueryFilters().CountAsync()).Should().Be(0);
+        WrittenTypes.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ARenameThatCannotBeSaved_ReportsNothingAndKeepsTheName()
+    {
+        await _repository.UpsertAsync([Import("apple")]);
+        _failingSave.Armed = true;
+
+        var import = () => _repository.UpsertAsync([Import("pear", entryId: "entry-2")]);
+
+        await import.Should().ThrowAsync<InvalidOperationException>();
+        _failingSave.Armed = false;
+        (await _context.Foods.AsNoTracking().SingleAsync()).Name.Should().Be("apple");
+        WrittenTypes.Should().BeEmpty("the rename never committed");
+    }
+
+    [Fact]
+    public async Task ANewFood_ReportsNothing()
+    {
+        await _repository.UpsertAsync([Import()]);
+
+        WrittenTypes.Should().BeEmpty("no treatment points at a food that did not exist");
+    }
+
+    [Fact]
+    public async Task ARenamedFood_RenamesTheRowAndReportsFoodsAfterTheCommit()
+    {
+        await _repository.UpsertAsync([Import("apple")]);
+
+        await _repository.UpsertAsync([Import("pear")]);
+
+        (await _context.Foods.AsNoTracking().SingleAsync()).Name.Should().Be("pear");
+        WrittenTypes.Should().Equal(typeof(Food));
+    }
+
+    [Fact]
+    public async Task AFoodASystemSweepDeleted_IsRestoredOnItsOwnRowAndReportsFoods()
+    {
+        await _repository.UpsertAsync([Import()]);
+        var id = (await _context.Foods.AsNoTracking().SingleAsync()).Id;
+        await SoftDeleteFoodAsync(byUser: false);
+
+        await _repository.UpsertAsync([Import()]);
+
+        var food = await _context.Foods.IgnoreQueryFilters().AsNoTracking().SingleAsync();
+        food.Id.Should().Be(id);
+        food.DeletedAt.Should().BeNull();
+        WrittenTypes.Should().Equal(typeof(Food));
+    }
+
+    private async Task BlockFoodAsync(string externalKey)
+    {
+        _context.RecreationBlocks.Add(new RecreationBlockEntity
+        {
+            TenantId = TenantId,
+            RecordTable = _context.Model.FindEntityType(typeof(FoodEntity))!.GetTableName()!,
+            KeyKind = RecreationBlockKind.ExternalKey,
+            Key = externalKey,
+            DeletedAt = DateTime.UtcNow,
+        });
+        await _context.SaveChangesAsync();
+        _context.ChangeTracker.Clear();
+    }
+
+    [Fact]
+    public async Task AFoodWhoseRowWasErased_IsNotWrittenAgainAndTheEntryIsNotLinkedToIt()
+    {
+        await BlockFoodAsync($"{Source}|food-1");
+
+        await _repository.UpsertAsync([Import()]);
+
+        (await _context.Foods.IgnoreQueryFilters().AnyAsync()).Should().BeFalse();
+        (await _context.ConnectorFoodEntries.AsNoTracking().SingleAsync()).FoodId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ABlockOfAnotherSourcesFood_HoldsNothing()
+    {
+        await BlockFoodAsync("cronometer-connector|food-1");
+
+        await _repository.UpsertAsync([Import()]);
+
+        (await _context.ConnectorFoodEntries.AsNoTracking().SingleAsync()).FoodId
+            .Should().Be((await _context.Foods.AsNoTracking().SingleAsync()).Id);
+    }
+
+    [Fact]
+    public async Task ASweptFoodThatABlockHolds_StaysDeletedAndTheEntryIsNotLinkedToIt()
+    {
+        await _repository.UpsertAsync([Import()]);
+        await SoftDeleteFoodAsync(byUser: false);
+        await BlockFoodAsync($"{Source}|food-1");
+
+        await _repository.UpsertAsync([Import("pear", entryId: "entry-2")]);
+
+        (await _context.Foods.IgnoreQueryFilters().AsNoTracking().SingleAsync()).DeletedAt.Should().NotBeNull();
+        (await _context.ConnectorFoodEntries.AsNoTracking().SingleAsync(e => e.ExternalEntryId == "entry-2"))
+            .FoodId.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnImportThatOnlyNamesItsFood_IsLinkedToItOnlyWhileTheFoodIsLive(bool? deletedByUser)
+    {
+        await _repository.UpsertAsync([Import()]);
+        var food = await _context.Foods.AsNoTracking().SingleAsync();
+        if (deletedByUser is { } byUser)
+            await SoftDeleteFoodAsync(byUser);
+        var named = Import(entryId: "entry-2");
+        named.Food = null;
+
+        await _repository.UpsertAsync([named]);
+
+        (await _context.ConnectorFoodEntries.AsNoTracking().SingleAsync(e => e.ExternalEntryId == "entry-2"))
+            .FoodId.Should().Be(deletedByUser is null ? food.Id : null);
+        (await _context.Foods.IgnoreQueryFilters().AsNoTracking().SingleAsync()).DeletedAt.HasValue
+            .Should().Be(deletedByUser is not null);
+    }
+
+    [Fact]
+    public async Task AFoodTheUserDeleted_StaysDeletedAndTheEntryIsNotLinkedToIt()
+    {
+        await _repository.UpsertAsync([Import()]);
+        await SoftDeleteFoodAsync(byUser: true);
+        (await _context.ConnectorFoodEntries.SingleAsync()).FoodId = null;
+        await _context.SaveChangesAsync();
+        _context.ChangeTracker.Clear();
+
+        await _repository.UpsertAsync([Import("pear")]);
+
+        var food = await _context.Foods.IgnoreQueryFilters().AsNoTracking().SingleAsync();
+        food.DeletedAt.Should().NotBeNull();
+        food.Name.Should().Be("apple");
+        (await _context.ConnectorFoodEntries.AsNoTracking().SingleAsync()).FoodId.Should().BeNull();
+        WrittenTypes.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task AReimportThatChangesNoFood_ReportsNothing()
+    {
+        await _repository.UpsertAsync([Import()]);
+
+        var upsert = await _repository.UpsertAsync([Import()]);
+
+        WrittenTypes.Should().BeEmpty();
+        upsert.EntriesToMatch.Should().BeEmpty("the entry is already pending and its time did not move");
+    }
+
+    [Fact]
+    public async Task ImportsNamingNoSourceOrNoEntryId_AreSkipped()
+    {
+        var noSource = Import();
+        noSource.ConnectorSource = " ";
+        var noEntryId = Import();
+        noEntryId.ExternalEntryId = "";
+
+        var upsert = await _repository.UpsertAsync([noSource, noEntryId]);
+
+        upsert.Entries.Should().BeEmpty();
+        (await _context.Foods.AsNoTracking().CountAsync()).Should().Be(0);
+        (await _context.ConnectorFoodEntries.CountAsync()).Should().Be(0);
+    }
+
+    private sealed class FailingSaveInterceptor : SaveChangesInterceptor
+    {
+        /// <summary>Refuses a save that inserts an entry, so a food saved before it would survive.</summary>
+        public bool Armed { get; set; }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            Armed && eventData.Context!.ChangeTracker.Entries<ConnectorFoodEntryEntity>().Any(e => e.State == EntityState.Added)
+                ? throw new InvalidOperationException("save refused")
+                : base.SavingChangesAsync(eventData, result, cancellationToken);
+    }
+}

@@ -1,0 +1,290 @@
+using Nocturne.Core.Contracts;
+using Nocturne.Core.Contracts.DeviceStatuses;
+using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Queries;
+using Nocturne.Core.Models.V4;
+
+namespace Nocturne.API.Services.DeviceStatuses;
+
+/// <summary>
+/// <see cref="IDeviceStatusService"/> over <see cref="IDeviceStatusStore"/> for reads and
+/// <see cref="IDeviceStatusDecomposer"/> for writes.
+/// </summary>
+internal sealed class DeviceStatusService(
+    IDeviceStatusStore store,
+    IDeviceStatusDecomposer decomposer,
+    IRecordChangePublisher changes,
+    IDataEventSink<DeviceStatus> events,
+    IDocumentProcessingService processing,
+    ILogger<DeviceStatusService> logger) : IDeviceStatusService
+{
+    private const int BulkDeleteLimit = 10_000;
+
+    public Task<IReadOnlyList<DeviceStatus>> GetDeviceStatusesAsync(
+        FindQuery find, int count, int skip, CancellationToken cancellationToken,
+        bool descending = true, ReadSortField sort = ReadSortField.Time) =>
+        store.GetMatchingAsync(find, count, skip, cancellationToken, descending, sort);
+
+    public Task<long> CountDeviceStatusesAsync(FindQuery find, CancellationToken cancellationToken) =>
+        store.CountMatchingAsync(find, cancellationToken);
+
+    public Task<DeviceStatus?> GetDeviceStatusByIdAsync(string id, CancellationToken cancellationToken) =>
+        store.GetByIdAsync(id, cancellationToken);
+
+    public Task<IReadOnlyList<StoredTombstone>> GetDeviceStatusTombstonesAsync(
+        string id, CancellationToken cancellationToken = default) =>
+        store.GetTombstonesAsync(id, cancellationToken);
+
+    public Task<IEnumerable<DeviceStatus>> GetDeviceStatusesModifiedSinceAsync(
+        long lastModified, int limit, CancellationToken cancellationToken) =>
+        store.GetModifiedSinceAsync(lastModified, limit, cancellationToken);
+
+    public bool HasLegacyKeyedSnapshot(DeviceStatus status) => decomposer.HasLegacyKeyedSnapshot(status);
+
+    /// <remarks>
+    /// The announcement runs whatever ends the batch, and not on the request's token: a status that was
+    /// written stays written when the request is cancelled or the batch fails part-way, and a client that
+    /// missed its broadcast, or an upstream that missed its write-back, would never learn of it.
+    /// </remarks>
+    public async Task<BulkWrite<DeviceStatus>> CreateDeviceStatusesAsync(
+        IReadOnlyList<DeviceStatus> statuses, string? source = null, WriteOrigin origin = WriteOrigin.Live,
+        CancellationToken cancellationToken = default)
+    {
+        processing.PurifyDocuments(statuses);
+
+        var announce = origin == WriteOrigin.Live;
+        var result = new DeviceStatusDecomposition();
+        var named = announce ? await ReadInvalidatedAsync(statuses, cancellationToken) : null;
+        IReadOnlyList<DeviceStatus> served = [];
+        try
+        {
+            await decomposer.DecomposeBatchAsync(statuses, source, origin, cancellationToken, result);
+        }
+        finally
+        {
+            if (announce)
+            {
+                served = await AnnounceWrittenAsync(statuses, result);
+                await AnnounceInvalidatedAsync(result.Invalidated, named!);
+            }
+        }
+
+        return new BulkWrite<DeviceStatus>(announce ? served : statuses, result.SkippedDeleted)
+        {
+            Invalidated = [.. statuses.Where(result.Invalidated.Contains)],
+        };
+    }
+
+    public async Task<DecompositionResult> ImportDeviceStatusesAsync(
+        IReadOnlyList<DeviceStatus> statuses, string? source, CancellationToken cancellationToken = default)
+    {
+        processing.PurifyDocuments(statuses);
+
+        return await decomposer.DecomposeBatchAsync(statuses, source, WriteOrigin.Backfill, cancellationToken);
+    }
+
+    public Task<IReadOnlyList<(DateTime At, Guid Id)>> ImportSeededDeviceStatusesAsync(
+        IReadOnlyList<DeviceStatus> statuses, string? source, CancellationToken cancellationToken = default)
+    {
+        processing.PurifyDocuments(statuses);
+
+        return decomposer.ImportSeededAsync(statuses, source, cancellationToken);
+    }
+
+    public Task<DateTime> PumpSuspensionWindowStartAsync(
+        DateTime from, DateTime through, CancellationToken cancellationToken = default) =>
+        decomposer.PumpSuspensionWindowStartAsync(from, through, cancellationToken);
+
+    public Task<IReadOnlyList<StoredArrival>> GetPumpSuspensionInputsAsync(
+        DateTime from, DateTime? storedAfter, int count, CancellationToken cancellationToken = default) =>
+        decomposer.GetPumpSuspensionInputsAsync(from, storedAfter, count, cancellationToken);
+
+    public Task<IReadOnlyDictionary<string, DateTime>> ReplayPumpModesAsync(
+        IReadOnlyCollection<Guid> snapshotIds, WriteOrigin origin,
+        bool moveEndsWithStarts = false, CancellationToken cancellationToken = default) =>
+        decomposer.ReplayPumpModesAsync(snapshotIds, origin, moveEndsWithStarts, cancellationToken);
+
+    public Task<IReadOnlySet<Guid>> GetPumpModeTransitionsAsync(
+        DateTime from, DateTime? storedAfter, DateTime storedThrough, CancellationToken cancellationToken = default) =>
+        decomposer.GetPumpModeTransitionsAsync(from, storedAfter, storedThrough, cancellationToken);
+
+    public Task<(DateTime At, TimeSpan Offset)?> FindFirstMisdatedCareLinkClockAsync(
+        CancellationToken cancellationToken = default) =>
+        decomposer.FindFirstMisdatedCareLinkClockAsync(cancellationToken);
+
+    public Task<(Guid? LastId, int Written)> CorrectCareLinkClocksAsync(
+        Guid afterId, int count, CancellationToken cancellationToken = default) =>
+        decomposer.CorrectCareLinkClocksAsync(afterId, count, cancellationToken);
+
+    /// <remarks>
+    /// The id may be only the wire form of the stored one, and the stored snapshots are found by the
+    /// stored id.
+    /// </remarks>
+    public async Task<DeviceStatus?> ReplaceDeviceStatusAsync(
+        string id, DeviceStatus status, CancellationToken cancellationToken = default)
+    {
+        if (await store.GetByIdAsync(id, cancellationToken) is not { Id: { } storedId }
+            || await decomposer.ReplaceAsync(storedId, status, WriteOrigin.Live, cancellationToken) is null)
+            return null;
+
+        var updated = await store.GetByIdAsync(status.Id!, cancellationToken) ?? status;
+
+        await PublishAsync(updated: [updated]);
+        await events.OnUpdatedAsync(updated, cancellationToken);
+
+        return updated;
+    }
+
+    /// <remarks>
+    /// The id may be only the wire form of the stored one; the status read under it is also what the
+    /// delete announces.
+    /// </remarks>
+    public async Task<bool> DeleteDeviceStatusAsync(string id, CancellationToken cancellationToken = default)
+    {
+        if (await store.GetByIdAsync(id, cancellationToken) is not { Id: { } storedId } deleted
+            || await decomposer.DeleteStoredAsync(storedId, WriteOrigin.Live, cancellationToken) == 0)
+            return false;
+
+        await PublishAsync(deleted: [deleted]);
+        await events.OnDeletedAsync(deleted, cancellationToken);
+
+        return true;
+    }
+
+    public async Task<IReadOnlyList<StoredTombstone>> GetErasableRowsAsync(string id, CancellationToken cancellationToken = default)
+    {
+        var status = await store.GetTombstonesAsync(id, cancellationToken);
+        return [.. status, .. await decomposer.GetErasableOverridesAsync(status, cancellationToken)];
+    }
+
+    public async Task<long> DeleteDeviceStatusesAsync(FindQuery find, CancellationToken cancellationToken = default)
+    {
+        var matching = await store.GetMatchingAsync(find, BulkDeleteLimit, skip: 0, cancellationToken);
+        if (matching.Count == BulkDeleteLimit)
+            logger.LogWarning(
+                "Bulk delete matched the maximum of {Limit} records — results may be truncated", BulkDeleteLimit);
+
+        var deleted = new List<DeviceStatus>();
+        foreach (var status in matching.Where(s => s.IsValid != false))
+        {
+            if (!string.IsNullOrEmpty(status.Id)
+                && await decomposer.DeleteStoredAsync(status.Id, WriteOrigin.Live, cancellationToken) > 0)
+                deleted.Add(status);
+        }
+
+        long deletedCount = deleted.Count;
+        await PublishAsync(deleted: deleted);
+        await events.OnBulkDeletedAsync(deletedCount, cancellationToken);
+
+        return deletedCount;
+    }
+
+    /// <summary>
+    /// Reads each status back as reads serve it, and announces those that wrote a record, which before
+    /// the batch resolved its groups is none.
+    /// </summary>
+    /// <remarks>
+    /// Clients hear every one as created. The sinks hear a change to a stored status as an update, since
+    /// Nightscout refuses a second create under the same id.
+    /// </remarks>
+    /// <returns>Every status, as read back or else as given.</returns>
+    private async Task<IReadOnlyList<DeviceStatus>> AnnounceWrittenAsync(
+        IReadOnlyList<DeviceStatus> statuses, DeviceStatusDecomposition result)
+    {
+        var served = new List<DeviceStatus>(statuses.Count);
+        var announced = new List<DeviceStatus>(statuses.Count);
+        var created = new List<DeviceStatus>(statuses.Count);
+        var changed = new List<DeviceStatus>();
+        var wrote = result.Wrote;
+        for (var i = 0; i < statuses.Count; i++)
+        {
+            var read = await ReadBackAsync(statuses[i]) ?? statuses[i];
+            served.Add(read);
+            if (wrote.Count != statuses.Count || !wrote[i])
+                continue;
+
+            announced.Add(read);
+            (result.Stored.Contains(statuses[i]) ? changed : created).Add(read);
+        }
+
+        await PublishAsync(created: announced);
+        if (created.Count > 0)
+            await events.OnCreatedAsync(created, CancellationToken.None);
+        foreach (var status in changed)
+            await events.OnUpdatedAsync(status, CancellationToken.None);
+
+        return served;
+    }
+
+    /// <summary>
+    /// The stored status each status sent with <c>isValid: false</c> names, read before the batch
+    /// deletes it, as its delete announces it.
+    /// </summary>
+    private async Task<Dictionary<DeviceStatus, DeviceStatus>> ReadInvalidatedAsync(
+        IReadOnlyList<DeviceStatus> statuses, CancellationToken cancellationToken)
+    {
+        var named = new Dictionary<DeviceStatus, DeviceStatus>(ReferenceEqualityComparer.Instance);
+        foreach (var status in statuses.Where(s => s.IsValid == false && !string.IsNullOrEmpty(s.Id)))
+        {
+            if (await store.GetByIdAsync(status.Id!, cancellationToken) is { } stored)
+                named[status] = stored;
+        }
+
+        return named;
+    }
+
+    private async Task AnnounceInvalidatedAsync(
+        IReadOnlySet<DeviceStatus> invalidated, Dictionary<DeviceStatus, DeviceStatus> named)
+    {
+        var deleted = new List<DeviceStatus>();
+        foreach (var status in invalidated)
+        {
+            if (!named.TryGetValue(status, out var stored))
+                continue;
+            stored.IsValid = false;
+            deleted.Add(stored);
+        }
+
+        await PublishAsync(deleted: deleted);
+        foreach (var stored in deleted)
+            await events.OnDeletedAsync(stored, CancellationToken.None);
+    }
+
+    /// <summary>Publishes the statuses a committed write created, updated or deleted, as reads serve them.</summary>
+    /// <remarks>Uncancellable, as <see cref="RecordChangePublisherExtensions.PublishWrittenAsync"/>.</remarks>
+    private Task PublishAsync(
+        IReadOnlyList<DeviceStatus>? created = null,
+        IReadOnlyList<DeviceStatus>? updated = null,
+        IReadOnlyList<DeviceStatus>? deleted = null)
+    {
+        if ((created?.Count ?? 0) + (updated?.Count ?? 0) + (deleted?.Count ?? 0) == 0)
+            return Task.CompletedTask;
+
+        return changes.PublishAsync(
+            RecordsChanged.Of(WriteOrigin.Live, created, updated, deleted), CancellationToken.None);
+    }
+
+    /// <returns>
+    /// The status as stored, or <see langword="null"/> when it has no id or could not be read back; the
+    /// caller then serves it as given.
+    /// </returns>
+    private async Task<DeviceStatus?> ReadBackAsync(DeviceStatus status)
+    {
+        if (string.IsNullOrEmpty(status.Id))
+            return null;
+
+        try
+        {
+            return await store.GetByIdAsync(status.Id, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Created device status {Id} could not be read back", status.Id);
+            return null;
+        }
+    }
+}

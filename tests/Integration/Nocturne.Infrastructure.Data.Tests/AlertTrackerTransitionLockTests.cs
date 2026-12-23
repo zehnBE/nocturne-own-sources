@@ -1,0 +1,158 @@
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Alerts;
+using Nocturne.Infrastructure.Data;
+using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Extensions;
+using Nocturne.Infrastructure.Data.Repositories;
+using Nocturne.Infrastructure.Data.Tests.Rls;
+using Nocturne.Tests.Shared.Infrastructure;
+using Xunit;
+
+namespace Nocturne.Infrastructure.Data.Tests;
+
+/// <summary>
+/// <see cref="AlertTrackerRepository.LockRuleAsync"/> against real Postgres, under the runtime
+/// role and Row Level Security: two contexts stand in for two replicas sharing the database.
+/// </summary>
+[Trait("Category", "Integration")]
+[Collection("RLS completeness")]
+public class AlertTrackerTransitionLockTests
+{
+    // A lock on another rule must not wait on a held one; this is how long it has, part of the assertion, not a hang guard.
+    private static readonly TimeSpan MustNotWaitLongerThan = TimeSpan.FromSeconds(10);
+
+    private readonly RlsCompletenessFixture _fx;
+
+    public AlertTrackerTransitionLockTests(RlsCompletenessFixture fx) => _fx = fx;
+
+    [Fact]
+    public async Task A_rule_lock_excludes_another_transaction_until_the_holder_commits()
+    {
+        var tenant = Guid.NewGuid();
+        await SeedTenantAsync(tenant);
+        await using var provider = TestContexts.BuildProvider(_fx.AppConnectionString);
+        var ruleId = await SeedRuleAsync(provider, tenant);
+
+        await using var first = await ContextAsync(provider, tenant);
+        await using var second = await ContextAsync(provider, tenant);
+        var firstRepo = new AlertTrackerRepository(DbUnitOfWork.Own(first));
+        var secondRepo = new AlertTrackerRepository(DbUnitOfWork.Own(second));
+        var locked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var holder = firstRepo.ExecuteInTransactionAsync(async (tx, ct) =>
+        {
+            await tx.LockRuleAsync(ruleId, ct);
+            await tx.UpsertTrackerStateAsync(State(ruleId, "active"), ct);
+            locked.SetResult();
+            await release.Task;
+            return true;
+        });
+        await locked.Task.WaitAsync(Eventually.DefaultPatience);
+
+        var contender = secondRepo.ExecuteInTransactionAsync(async (tx, ct) =>
+        {
+            await tx.LockRuleAsync(ruleId, ct);
+            return (await tx.GetTrackerStateAsync(ruleId, ct))?.State;
+        });
+        await PostgresLockWaits.UntilBlockedAsync(_fx.AppConnectionString, contender);
+        contender.IsCompleted.Should().BeFalse("the first transaction holds the rule's lock");
+
+        release.SetResult();
+        await holder.WaitAsync(Eventually.DefaultPatience);
+        (await contender.WaitAsync(Eventually.DefaultPatience)).Should().Be("active",
+            "the lock is granted after the holder's commit, so the contender reads what it wrote");
+    }
+
+    [Fact]
+    public async Task Different_rules_do_not_wait_for_each_other()
+    {
+        var tenant = Guid.NewGuid();
+        await SeedTenantAsync(tenant);
+        await using var provider = TestContexts.BuildProvider(_fx.AppConnectionString);
+        var ruleA = await SeedRuleAsync(provider, tenant);
+        var ruleB = await SeedRuleAsync(provider, tenant);
+
+        await using var first = await ContextAsync(provider, tenant);
+        await using var second = await ContextAsync(provider, tenant);
+        var firstRepo = new AlertTrackerRepository(DbUnitOfWork.Own(first));
+        var secondRepo = new AlertTrackerRepository(DbUnitOfWork.Own(second));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var locked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var holder = firstRepo.ExecuteInTransactionAsync(async (tx, ct) =>
+        {
+            await tx.LockRuleAsync(ruleA, ct);
+            locked.SetResult();
+            await release.Task;
+            return true;
+        });
+        await locked.Task.WaitAsync(Eventually.DefaultPatience);
+
+        await secondRepo.ExecuteInTransactionAsync(async (tx, ct) =>
+        {
+            await tx.LockRuleAsync(ruleB, ct);
+            return true;
+        }).WaitAsync(MustNotWaitLongerThan);
+
+        release.SetResult();
+        await holder;
+    }
+
+    [Fact]
+    public async Task Locking_outside_a_transaction_is_refused()
+    {
+        var tenant = Guid.NewGuid();
+        await SeedTenantAsync(tenant);
+        await using var provider = TestContexts.BuildProvider(_fx.AppConnectionString);
+        await using var context = await ContextAsync(provider, tenant);
+
+        var act = () => new AlertTrackerRepository(DbUnitOfWork.Own(context)).LockRuleAsync(Guid.NewGuid());
+
+        await act.Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    private static AlertTrackerState State(Guid ruleId, string state) => new()
+    {
+        AlertRuleId = ruleId,
+        State = state,
+        UpdatedAt = DateTime.UtcNow,
+    };
+
+    private static async Task<NocturneDbContext> ContextAsync(ServiceProvider provider, Guid tenantId)
+    {
+        var context = await provider.GetRequiredService<IDbContextFactory<NocturneDbContext>>().CreateDbContextAsync();
+        context.TenantId = tenantId;
+        return context;
+    }
+
+    private static async Task<Guid> SeedRuleAsync(ServiceProvider provider, Guid tenantId)
+    {
+        await using var context = await ContextAsync(provider, tenantId);
+        var rule = new AlertRuleEntity
+        {
+            Id = Guid.CreateVersion7(),
+            TenantId = tenantId,
+            Name = "transition-lock-test",
+            ConditionType = AlertConditionType.Threshold,
+            ConditionParams = """{"schema_version":2,"operator":"<","value":70}""",
+            ClientConfiguration = "{}",
+            Severity = AlertRuleSeverity.Warning,
+            IsEnabled = true,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow,
+        };
+        context.AlertRules.Add(rule);
+        await context.SaveChangesAsync();
+        return rule.Id;
+    }
+
+    private async Task SeedTenantAsync(Guid tenantId)
+    {
+        await using var conn = await _fx.OpenMigratorConnectionAsync();
+        await conn.SeedTenantAsync(tenantId, $"lock-{tenantId:N}", "transition-lock-test");
+    }
+}

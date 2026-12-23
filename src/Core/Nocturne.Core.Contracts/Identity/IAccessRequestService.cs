@@ -1,0 +1,59 @@
+using Nocturne.Core.Contracts.Multitenancy;
+
+namespace Nocturne.Core.Contracts.Identity;
+
+/// <summary>Why <see cref="IAccessRequestService.ApproveAsync"/> did or did not approve.</summary>
+public enum ApproveAccessRequestOutcome
+{
+    Approved,
+    NotFound,
+    NothingGranted,
+    GrantRefused,
+
+    /// <summary>The 24-hour limit was asked for with access it does not apply to.</summary>
+    ExemptFromHistoryClamp,
+
+    /// <summary>The access would end on a date and gives the owner role.</summary>
+    OwnerAccessEnds,
+    AlreadyMember,
+}
+
+/// <param name="Outcome">What happened; only <see cref="ApproveAccessRequestOutcome.Approved"/> wrote anything.</param>
+/// <param name="Refusal">Why the roles or direct permissions were refused, set with <see cref="ApproveAccessRequestOutcome.GrantRefused"/>.</param>
+public record ApproveAccessRequestResult(ApproveAccessRequestOutcome Outcome, RoleGrantRefusal? Refusal = null);
+
+/// <summary>
+/// Actions the access requests a person leaves by signing up on a tenant host: a subject held
+/// pending until a platform admin approves it.
+/// </summary>
+public interface IAccessRequestService
+{
+    /// <summary>
+    /// Approves the pending subject and adds it to the tenant, in one commit: a membership that
+    /// cannot be written leaves the subject pending. The subject's pending membership request on
+    /// that tenant is decided as approved in the same commit. The owners' notifications for the
+    /// request are archived after the commit. With no tenant the subject is approved and joins
+    /// none; a request it filed stays pending for that tenant's owner to decide.
+    /// </summary>
+    /// <param name="accessEndsAt">When the membership ends, in UTC; null when it does not.</param>
+    /// <param name="granterScopes">
+    /// The scopes the approving caller may give: the grant ceiling the requested roles and direct permissions are checked against.
+    /// </param>
+    /// <param name="decidedBySubjectId">
+    /// The approving caller, recorded on the membership request it decides; null for a platform
+    /// administrator credential that names no subject.
+    /// </param>
+    /// <param name="caller">The member who approves; null for a caller held to no membership.</param>
+    /// <exception cref="CallerAccessLoweredException"><paramref name="caller"/> holds less than the approval was judged on.</exception>
+    Task<ApproveAccessRequestResult> ApproveAsync(
+        Guid subjectId,
+        Guid? tenantId,
+        List<Guid> roleIds,
+        List<string>? directPermissions,
+        bool limitTo24Hours,
+        DateTime? accessEndsAt,
+        IReadOnlyCollection<string> granterScopes,
+        Guid? decidedBySubjectId,
+        CallerStanding? caller,
+        CancellationToken ct = default);
+}

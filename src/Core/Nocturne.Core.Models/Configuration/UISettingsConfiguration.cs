@@ -1,0 +1,745 @@
+using System.Text.Json.Serialization;
+
+namespace Nocturne.Core.Models.Configuration;
+
+/// <summary>
+/// Complete UI settings configuration that can be served to frontend clients. It aggregates the
+/// settings pages listed in <see cref="UISettingsSections"/>, each of which is separately
+/// addressable and separately persisted.
+/// In demo mode, these are generated from demo configuration; in production, they come from the database.
+/// Note: Therapy settings are managed via Nightscout Profiles (/api/v1/profile).
+/// <para>
+/// A section is null when it was withheld or not sent: a read omits each section whose
+/// <see cref="UISettingsSection.ReadScope"/> the caller does not hold, and a save leaves a null
+/// section's stored value untouched, so the read-modify-write a section save performs cannot
+/// overwrite a section its caller never saw.
+/// </para>
+/// </summary>
+public class UISettingsConfiguration
+{
+    /// <summary>
+    /// Device settings including connected devices and device preferences
+    /// </summary>
+    [JsonPropertyName("devices")]
+    public DeviceSettings? Devices { get; set; } = new();
+
+    /// <summary>
+    /// Algorithm settings including prediction, autosens, and loop configuration
+    /// </summary>
+    [JsonPropertyName("algorithm")]
+    public AlgorithmSettings Algorithm { get; set; } = new();
+
+    /// <summary>
+    /// Feature settings including display preferences, plugins, and dashboard widgets
+    /// </summary>
+    [JsonPropertyName("features")]
+    public FeatureSettings Features { get; set; } = new();
+
+    /// <summary>
+    /// Notification settings including alarms, quiet hours, and notification channels
+    /// </summary>
+    [JsonPropertyName("notifications")]
+    public NotificationSettings? Notifications { get; set; } = new();
+
+    /// <summary>
+    /// Services settings including connected services/connectors and sync preferences
+    /// </summary>
+    [JsonPropertyName("services")]
+    public ServicesSettings? Services { get; set; } = new();
+
+    /// <summary>
+    /// Data quality settings including sleep schedule and compression low detection
+    /// </summary>
+    [JsonPropertyName("dataQuality")]
+    public DataQualitySettings DataQuality { get; set; } = new();
+}
+
+public class DeviceSettings
+{
+    [JsonPropertyName("connectedDevices")]
+    public List<ConnectedDevice> ConnectedDevices { get; set; } = new();
+
+    [JsonPropertyName("autoConnect")]
+    public bool AutoConnect { get; set; } = true;
+
+    [JsonPropertyName("showRawData")]
+    public bool ShowRawData { get; set; }
+
+    [JsonPropertyName("uploadEnabled")]
+    public bool UploadEnabled { get; set; } = true;
+
+    [JsonPropertyName("cgmConfiguration")]
+    public CgmConfiguration CgmConfiguration { get; set; } = new();
+}
+
+/// <summary>
+/// Device connected to the user's diabetes management system.
+/// </summary>
+public class ConnectedDevice
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = string.Empty; // "cgm", "pump", "meter"
+
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = "disconnected"; // "connected", "disconnected", "error"
+
+    [JsonPropertyName("battery")]
+    public int? Battery { get; set; }
+
+    [JsonPropertyName("lastSync")]
+    public DateTimeOffset? LastSync { get; set; }
+
+    [JsonPropertyName("serialNumber")]
+    public string? SerialNumber { get; set; }
+}
+
+/// <summary>
+/// Configuration for CGM (Continuous Glucose Monitor) data handling preferences.
+/// </summary>
+public class CgmConfiguration
+{
+    [JsonPropertyName("dataSourcePriority")]
+    public string DataSourcePriority { get; set; } = "cgm"; // "cgm", "meter", "average"
+}
+
+/// <summary>
+/// Algorithm settings for predictions, autosens, and closed loop
+/// </summary>
+public class AlgorithmSettings
+{
+    [JsonPropertyName("prediction")]
+    public PredictionSettings Prediction { get; set; } = new();
+
+    [JsonPropertyName("autosens")]
+    public AutosensSettings Autosens { get; set; } = new();
+
+    [JsonPropertyName("carbAbsorption")]
+    public CarbAbsorptionSettings CarbAbsorption { get; set; } = new();
+
+    [JsonPropertyName("loop")]
+    public LoopSettings Loop { get; set; } = new();
+
+    [JsonPropertyName("safetyLimits")]
+    public SafetyLimits SafetyLimits { get; set; } = new();
+}
+
+public class PredictionSettings
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    [JsonPropertyName("minutes")]
+    public int Minutes { get; set; } = 30;
+
+    [JsonPropertyName("model")]
+    public string Model { get; set; } = "ar2"; // "ar2", "linear", "iob", "cob", "uam"
+}
+
+/// <summary>
+/// Autosensitivity detection settings controlling the allowed adjustment range.
+/// </summary>
+public class AutosensSettings
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    [JsonPropertyName("min")]
+    public double Min { get; set; } = 0.7;
+
+    [JsonPropertyName("max")]
+    public double Max { get; set; } = 1.2;
+}
+
+public class CarbAbsorptionSettings
+{
+    [JsonPropertyName("defaultMinutes")]
+    public int DefaultMinutes { get; set; } = 30;
+
+    [JsonPropertyName("minRateGramsPerHour")]
+    public int MinRateGramsPerHour { get; set; } = 4;
+}
+
+/// <summary>
+/// Closed-loop / automated insulin delivery settings.
+/// </summary>
+public class LoopSettings
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("mode")]
+    public string Mode { get; set; } = "open"; // "open", "closed"
+
+    [JsonPropertyName("maxBasalRate")]
+    public double MaxBasalRate { get; set; } = 4.0;
+
+    [JsonPropertyName("maxBolus")]
+    public double MaxBolus { get; set; } = 10.0;
+
+    [JsonPropertyName("smbEnabled")]
+    public bool SmbEnabled { get; set; }
+
+    [JsonPropertyName("uamEnabled")]
+    public bool UamEnabled { get; set; }
+}
+
+/// <summary>
+/// Safety limit settings for automated insulin delivery.
+/// </summary>
+public class SafetyLimits
+{
+    [JsonPropertyName("maxIOB")]
+    public double MaxIOB { get; set; } = 10.0;
+
+    [JsonPropertyName("maxDailyBasalMultiplier")]
+    public double MaxDailyBasalMultiplier { get; set; } = 3.0;
+}
+
+/// <summary>
+/// Feature settings including display preferences and plugins
+/// </summary>
+public class FeatureSettings
+{
+    [JsonPropertyName("display")]
+    public DisplaySettings Display { get; set; } = new();
+
+    /// <summary>
+    /// Which main dashboard sections this tenant shows. Array position determines display order.
+    /// Top-grid widgets are not here: which of them a viewer sees, and in what order, is a per-user
+    /// preference (<c>UserDisplayPreferences.DashboardTopWidgets</c>) the client owns, so a row for
+    /// one here would gate nothing.
+    /// </summary>
+    [JsonPropertyName("widgets")]
+    public List<WidgetConfig> Widgets { get; set; } = WidgetCatalog.Defaults();
+
+    /// <summary>
+    /// Legacy Nightscout plugin toggles, carried for schema compatibility and empty by default.
+    /// Unlike <see cref="Widgets"/> this gates nothing: the dashboard's status pills appear when the
+    /// data behind them arrives, and the tracker pill row is gated by
+    /// <see cref="TrackerPillsSettings.Enabled"/>. Defaults here would ship every tenant a stored
+    /// list nothing reads.
+    /// </summary>
+    [JsonPropertyName("plugins")]
+    public Dictionary<string, PluginSettings> Plugins { get; set; } = new();
+
+    [JsonPropertyName("battery")]
+    public BatteryDisplaySettings Battery { get; set; } = new();
+
+    /// <summary>
+    /// Settings for displaying tracker age pills on the dashboard
+    /// </summary>
+    [JsonPropertyName("trackerPills")]
+    public TrackerPillsSettings TrackerPills { get; set; } = new();
+}
+
+/// <summary>
+/// Display preferences for the dashboard UI including theme, units, and time format.
+/// </summary>
+public class DisplaySettings
+{
+    [JsonPropertyName("nightMode")]
+    public bool NightMode { get; set; }
+
+    [JsonPropertyName("theme")]
+    public string Theme { get; set; } = "system";
+
+    [JsonPropertyName("timeFormat")]
+    public string TimeFormat { get; set; } = "12";
+
+    [JsonPropertyName("units")]
+    public string Units { get; set; } = GlucoseUnitDefaults.MgDl;
+
+    [JsonPropertyName("showRawBG")]
+    public bool ShowRawBG { get; set; }
+
+    [JsonPropertyName("focusHours")]
+    public int FocusHours { get; set; } = 3;
+}
+
+/// <summary>
+/// Available widget types for the dashboard.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum WidgetId
+{
+    // Top widgets (widget grid)
+    BgDelta,
+    LastUpdated,
+    ConnectionStatus,
+    Meals,
+    Trackers,
+    TirChart,
+    DailySummary,
+    Clock,
+    Tdd,
+
+    // Main sections
+    GlucoseChart,
+    Statistics,
+    Treatments,
+    Predictions,
+    DailyStats,
+    Agp,
+    BatteryStatus,
+
+    // Top widgets added after the main sections: appended, so a stored number keeps its widget
+    Goals,
+}
+
+/// <summary>
+/// The one description of every dashboard widget: what it is called, where it sits, and — for a main
+/// section — whether a fresh tenant gets it. <see cref="FeatureSettings.Widgets"/> and the widget
+/// metadata endpoint both read from here, so adding a widget means adding a <see cref="WidgetId"/>
+/// and a row below.
+/// </summary>
+public static class WidgetCatalog
+{
+    /// <summary>
+    /// Every <see cref="WidgetId"/>, including the ones nothing renders — stored settings still
+    /// carry them, and <see cref="WidgetDefinition.Renderable"/> is what tells them apart.
+    /// </summary>
+    public static IReadOnlyList<WidgetDefinition> All { get; } =
+    [
+        Top(WidgetId.BgDelta, "Current Glucose",
+            "The live reading with its trend, change and age",
+            "TrendingUp"),
+        Top(WidgetId.LastUpdated, "Last Updated",
+            "Time since last glucose reading with device info",
+            "Clock"),
+        Top(WidgetId.ConnectionStatus, "Connection Status",
+            "Real-time data connection status",
+            "Wifi"),
+        Top(WidgetId.Meals, "Recent Meals",
+            "Recent meal entries and carb intake",
+            "UtensilsCrossed"),
+        Top(WidgetId.Trackers, "Trackers",
+            "Active tracker status and progress",
+            "ListChecks"),
+        Top(WidgetId.TirChart, "Time in Range",
+            "Stacked chart showing time in glucose ranges",
+            "BarChart3"),
+        Top(WidgetId.DailySummary, "Daily Summary",
+            "Last 24 hours of glucose statistics",
+            "CalendarDays"),
+        Top(WidgetId.Clock, "Clock",
+            "Current time and date display",
+            "Clock"),
+        Top(WidgetId.Tdd, "Total Daily Dose",
+            "Last 24 hours of insulin with basal/bolus breakdown",
+            "PieChart"),
+        Top(WidgetId.Goals, "Goals",
+            "Each goal in force, one at a time",
+            "Target"),
+        Main(WidgetId.GlucoseChart, "Glucose Chart",
+            "Main glucose trend chart with treatments",
+            "LineChart", on: true),
+        Main(WidgetId.Statistics, "Statistics",
+            "BG statistics cards",
+            "BarChart2", renderable: false),
+        Main(WidgetId.Predictions, "Predictions",
+            "Glucose prediction lines on chart",
+            "TrendingUp", on: true),
+        Main(WidgetId.DailyStats, "Daily Stats",
+            "Recent entries card",
+            "CalendarDays", on: true),
+        Main(WidgetId.Treatments, "Treatments",
+            "Recent treatments card",
+            "Syringe", on: true),
+        Main(WidgetId.Agp, "AGP",
+            "Ambulatory glucose profile",
+            "Activity", renderable: false),
+        Main(WidgetId.BatteryStatus, "Battery Status",
+            "Device battery status",
+            "Battery", renderable: false),
+    ];
+
+    private static WidgetDefinition Top(
+        WidgetId id,
+        string name,
+        string description,
+        string icon,
+        bool renderable = true
+    ) => Row(id, WidgetPlacement.Top, name, description, icon, null, renderable);
+
+    private static WidgetDefinition Main(
+        WidgetId id,
+        string name,
+        string description,
+        string icon,
+        bool on = false,
+        bool renderable = true
+    ) => Row(id, WidgetPlacement.Main, name, description, icon, on, renderable);
+
+    private static WidgetDefinition Row(
+        WidgetId id,
+        WidgetPlacement placement,
+        string name,
+        string description,
+        string icon,
+        bool? on,
+        bool renderable
+    ) =>
+        new()
+        {
+            Id = id,
+            Placement = placement,
+            Name = name,
+            Description = description,
+            Icon = icon,
+            DefaultEnabled = on,
+            Renderable = renderable,
+        };
+
+    /// <summary>
+    /// The widget configuration a tenant starts with: one entry per renderable widget the catalogue
+    /// gives a default, which is every main section and no top-grid widget.
+    /// </summary>
+    public static List<WidgetConfig> Defaults() =>
+        [
+            .. All.Where(d => d.Renderable && d.DefaultEnabled.HasValue)
+                .Select(d => new WidgetConfig
+                {
+                    Id = d.Id,
+                    Enabled = d.DefaultEnabled!.Value,
+                    Placement = d.Placement,
+                }),
+        ];
+
+    /// <summary>
+    /// <paramref name="stored"/> narrowed to the rows that still gate something. Settings written
+    /// before the top grid became a per-user preference carry top rows nothing reads, and serving
+    /// them invites a reader to act on them.
+    /// </summary>
+    public static List<WidgetConfig> MainSectionsOf(IEnumerable<WidgetConfig>? stored) =>
+        [.. (stored ?? []).Where(w => w is { Placement: WidgetPlacement.Main })];
+}
+
+/// <summary>
+/// Widget placement determines where the widget is displayed.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum WidgetPlacement
+{
+    /// <summary>
+    /// Top widget grid (small cards above the main chart)
+    /// </summary>
+    Top,
+
+    /// <summary>
+    /// Main dashboard sections (larger components)
+    /// </summary>
+    Main
+}
+
+/// <summary>
+/// Widget definition with metadata for UI display.
+/// Served from the API so frontend doesn't need to maintain widget definitions.
+/// </summary>
+public class WidgetDefinition
+{
+    [JsonPropertyName("id")]
+    public WidgetId Id { get; init; }
+
+    [JsonPropertyName("name")]
+    public string Name { get; init; } = string.Empty;
+
+    [JsonPropertyName("description")]
+    public string Description { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Whether a fresh tenant's <see cref="FeatureSettings.Widgets"/> enables this. Null on a
+    /// top-grid widget: the top grid is a per-user preference, so no tenant default exists to
+    /// report, and reporting <c>false</c> would read as "off by default".
+    /// </summary>
+    [JsonPropertyName("defaultEnabled")]
+    public bool? DefaultEnabled { get; init; }
+
+    /// <summary>
+    /// Whether a dashboard surface exists for this widget. Ids kept only so that stored settings
+    /// naming them still deserialise are catalogued with <c>false</c>: they get no default and are
+    /// not offered.
+    /// </summary>
+    [JsonPropertyName("renderable")]
+    public bool Renderable { get; init; } = true;
+
+    /// <summary>
+    /// Icon name (e.g., "TrendingUp", "Clock") - frontend maps to actual icon component
+    /// </summary>
+    [JsonPropertyName("icon")]
+    public string Icon { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Where the widget is displayed (top grid or main section)
+    /// </summary>
+    [JsonPropertyName("placement")]
+    public WidgetPlacement Placement { get; init; }
+}
+
+/// <summary>
+/// Configuration for a single dashboard widget.
+/// Array position determines display order within each placement.
+/// </summary>
+public class WidgetConfig
+{
+    [JsonPropertyName("id")]
+    public WidgetId Id { get; set; }
+
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    [JsonPropertyName("placement")]
+    public WidgetPlacement Placement { get; set; } = WidgetPlacement.Main;
+}
+
+/// <summary>
+/// Battery display settings for controlling how battery information is shown
+/// </summary>
+public class BatteryDisplaySettings
+{
+    /// <summary>
+    /// Battery level at which to show a warning (yellow indicator)
+    /// </summary>
+    [JsonPropertyName("warnThreshold")]
+    public int WarnThreshold { get; set; } = 30;
+
+    /// <summary>
+    /// Battery level at which to show urgent warning (red indicator)
+    /// </summary>
+    [JsonPropertyName("urgentThreshold")]
+    public int UrgentThreshold { get; set; } = 20;
+
+    [JsonPropertyName("enableAlerts")]
+    public bool EnableAlerts { get; set; } = true;
+
+    /// <summary>
+    /// How many minutes of battery history to consider when determining status
+    /// </summary>
+    [JsonPropertyName("recentMinutes")]
+    public int RecentMinutes { get; set; } = 30;
+
+    /// <summary>
+    /// Whether to show voltage in addition to percentage (when available)
+    /// </summary>
+    [JsonPropertyName("showVoltage")]
+    public bool ShowVoltage { get; set; } = false;
+
+    /// <summary>
+    /// Whether to show statistics in the battery card (charge duration, etc.)
+    /// </summary>
+    [JsonPropertyName("showStatistics")]
+    public bool ShowStatistics { get; set; } = true;
+}
+
+/// <summary>
+/// Configuration for a Nightscout-compatible plugin.
+/// </summary>
+public class PluginSettings
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+
+    [JsonPropertyName("description")]
+    public string Description { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Settings for displaying tracker age pills on the dashboard
+/// </summary>
+public class TrackerPillsSettings
+{
+    /// <summary>
+    /// Whether to show tracker pills on the dashboard
+    /// </summary>
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Visibility threshold for tracker pills: "always", "info", "warn", "hazard", "urgent"
+    /// Only shows pills at or above the specified notification level
+    /// </summary>
+    [JsonPropertyName("visibility")]
+    public string Visibility { get; set; } = "always";
+}
+
+/// <summary>
+/// Notification settings using the modern xDrip+-style alarm profile configuration.
+/// This class now directly wraps UserAlarmConfiguration for full customization.
+/// </summary>
+public class NotificationSettings
+{
+    /// <summary>
+    /// xDrip+-style alarm configuration stored as JSONB.
+    /// Contains all alarm profiles, channels, and emergency contacts.
+    /// </summary>
+    [JsonPropertyName("alarmConfiguration")]
+    public UserAlarmConfiguration AlarmConfiguration { get; set; } = new();
+}
+
+/// <summary>
+/// Services settings including connected services/connectors
+/// </summary>
+public class ServicesSettings
+{
+    [JsonPropertyName("connectedServices")]
+    public List<ConnectedService> ConnectedServices { get; set; } = new();
+
+    /// <summary>
+    /// The connector catalog, served from <c>ConnectorMetadataService</c> on every read. It is
+    /// build-time metadata rather than tenant state, so the services row omits it — see
+    /// <see cref="UISettingsSection.OmittedProperties"/>.
+    /// </summary>
+    [JsonPropertyName("availableServices")]
+    public List<AvailableService> AvailableServices { get; set; } = new();
+
+    [JsonPropertyName("syncSettings")]
+    public SyncSettings SyncSettings { get; set; } = new();
+}
+
+/// <summary>
+/// Service currently connected to the user's Nocturne instance.
+/// </summary>
+public class ConnectedService
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = string.Empty; // "cgm", "pump", "data", "food"
+
+    [JsonPropertyName("description")]
+    public string Description { get; set; } = string.Empty;
+
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = "disconnected"; // "connected", "disconnected", "error", "syncing"
+
+    [JsonPropertyName("lastSync")]
+    public DateTimeOffset? LastSync { get; set; }
+
+    [JsonPropertyName("icon")]
+    public string Icon { get; set; } = string.Empty;
+
+    [JsonPropertyName("configured")]
+    public bool Configured { get; set; }
+
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; }
+}
+
+/// <summary>
+/// Service that can be connected to Nocturne but is not yet configured.
+/// </summary>
+public class AvailableService
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = string.Empty;
+
+    [JsonPropertyName("description")]
+    public string Description { get; set; } = string.Empty;
+
+    [JsonPropertyName("icon")]
+    public string Icon { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Synchronization preferences for data fetching and background refresh.
+/// </summary>
+public class SyncSettings
+{
+    [JsonPropertyName("autoSync")]
+    public bool AutoSync { get; set; } = true;
+
+    [JsonPropertyName("syncOnAppOpen")]
+    public bool SyncOnAppOpen { get; set; } = true;
+
+    [JsonPropertyName("backgroundRefresh")]
+    public bool BackgroundRefresh { get; set; } = true;
+}
+
+/// <summary>
+/// Data quality settings including sleep schedule and compression low detection
+/// </summary>
+public class DataQualitySettings
+{
+    /// <summary>
+    /// User's typical sleep schedule (used by compression low detection, overnight reports, etc.)
+    /// </summary>
+    [JsonPropertyName("sleepSchedule")]
+    public SleepScheduleSettings SleepSchedule { get; set; } = new();
+
+    [JsonPropertyName("compressionLowDetection")]
+    public CompressionLowDetectionSettings CompressionLowDetection { get; set; } = new();
+
+    /// <summary>The detection settings; null reads as the defaults.</summary>
+    [JsonPropertyName("sensorChangeDetection")]
+    public SensorChangeDetectionSettings SensorChangeDetection { get; set => field = value ?? new(); } = new();
+}
+
+/// <summary>
+/// Whether Nocturne reads sensor changes off gaps in a CGM's readings.
+/// </summary>
+public class SensorChangeDetectionSettings
+{
+    /// <summary>
+    /// Off stops the detection and hides the sensor changes it stored, without deleting them, so
+    /// turning it on again shows them.
+    /// </summary>
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+}
+
+/// <summary>
+/// User's typical sleep schedule
+/// </summary>
+public class SleepScheduleSettings
+{
+    /// <summary>
+    /// Typical bedtime hour (0-23), e.g., 23 for 11 PM
+    /// </summary>
+    [JsonPropertyName("bedtimeHour")]
+    public int BedtimeHour { get; set; } = 23;
+
+    /// <summary>
+    /// Typical wake time hour (0-23), e.g., 7 for 7 AM
+    /// </summary>
+    [JsonPropertyName("wakeTimeHour")]
+    public int WakeTimeHour { get; set; } = 7;
+
+    /// <summary>
+    /// IANA timezone identifier (e.g., "America/New_York", "Europe/London").
+    /// Used for interpreting bedtime/wake hours and calculating overnight windows.
+    /// Falls back to Nightscout profile timezone, then UTC if not set.
+    /// </summary>
+    [JsonPropertyName("timezone")]
+    public string? Timezone { get; set; }
+}
+
+public class CompressionLowDetectionSettings
+{
+    /// <summary>
+    /// Whether automatic overnight detection is enabled
+    /// </summary>
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Kept only so stored settings that carry it still deserialize. It has no effect: nothing
+    /// excludes accepted compression lows from the statistics.
+    /// </summary>
+    [JsonPropertyName("excludeFromStatistics")]
+    public bool ExcludeFromStatistics { get; set; } = true;
+}

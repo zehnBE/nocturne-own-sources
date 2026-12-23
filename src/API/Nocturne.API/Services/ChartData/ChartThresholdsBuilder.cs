@@ -1,0 +1,42 @@
+using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
+using Nocturne.Core.Models;
+
+namespace Nocturne.API.Services.ChartData;
+
+/// <summary>
+/// Builds the <see cref="ChartThresholdsDto"/> shipped with chart data and with the current
+/// therapy state.
+/// </summary>
+/// <remarks>
+/// The coloring thresholds (very-low 54, low 70, high 180, very-high 250 mg/dL) are a fixed clinical
+/// glycemic band, not the patient's personal target, so a narrow target (e.g. 95-95) does not
+/// collapse the "In Range" band onto a single value. The personal target is read from the active
+/// profile at the requested time and carried separately as <see cref="ChartThresholdsDto.TargetLow"/>/
+/// <see cref="ChartThresholdsDto.TargetHigh"/> for a distinct reference line; they are null when no
+/// target range schedule gives a range, never a default.
+/// </remarks>
+internal static class ChartThresholdsBuilder
+{
+    private const double VeryLow = 54;
+    private const double Low = GlucoseConstants.TargetBottomMgdl;
+    private const double High = GlucoseConstants.TargetTopMgdl;
+    private const double VeryHigh = 250;
+
+    public static async Task<ChartThresholdsDto> BuildAsync(
+        ITargetRangeResolver targetRangeResolver,
+        long atMills,
+        CancellationToken cancellationToken)
+    {
+        var thresholds = new ChartThresholdsDto
+        {
+            VeryLow = VeryLow,
+            Low = Low,
+            High = High,
+            VeryHigh = VeryHigh,
+        };
+
+        var target = await targetRangeResolver.FindBGTargetRangeAsync(atMills, ct: cancellationToken);
+        return thresholds with { TargetLow = target?.Low, TargetHigh = target?.High };
+    }
+}

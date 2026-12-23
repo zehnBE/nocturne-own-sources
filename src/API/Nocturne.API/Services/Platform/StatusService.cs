@@ -1,0 +1,820 @@
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+using Nocturne.API.Authorization;
+using Nocturne.API.Extensions;
+using Nocturne.API.Services.Caching;
+using Nocturne.API.Services.Auth;
+using Nocturne.API.Services.Glucose;
+using Nocturne.API.Services.Identity;
+using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.Alerts;
+using Nocturne.Core.Contracts.Platform;
+using Nocturne.Core.Contracts.Auth;
+using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Configuration;
+using Nocturne.Infrastructure.Cache.Abstractions;
+using Nocturne.Infrastructure.Data;
+using Nocturne.Infrastructure.Data.Services;
+
+namespace Nocturne.API.Services.Platform;
+
+/// <summary>
+/// Service implementation for status operations with 1:1 Nightscout compatibility.
+/// Returns <see cref="StatusResponse"/> and <see cref="V3StatusResponse"/> payloads
+/// with system information, enabled features, alarm thresholds, and extended settings.
+/// Responses are cached via <see cref="ICacheService"/> for 2 minutes.
+/// </summary>
+/// <seealso cref="IStatusService"/>
+/// <seealso cref="StatusResponse"/>
+/// <seealso cref="V3StatusResponse"/>
+/// <seealso cref="LastModifiedResponse"/>
+/// <seealso cref="IDemoModeService"/>
+public class StatusService : IStatusService
+{
+    /// <summary>Process start time, captured once, used to report real server uptime.</summary>
+    private static readonly DateTime ProcessStartUtc = Process.GetCurrentProcess().StartTime.ToUniversalTime();
+
+    private static string? _postgresVersion;
+
+    private readonly IConfiguration _configuration;
+    private readonly ICacheService _cacheService;
+    private readonly CacheFlights _flights;
+    private readonly IDemoModeService _demoModeService;
+    private readonly INocturneDbContextFactory _dbContextFactory;
+    private readonly ICollectionLastModifiedReader _collections;
+    private readonly ITenantRepository _tenantRepository;
+    private readonly ISubjectRepository _subjects;
+    private readonly IRoleRepository _roles;
+    private readonly IOidcProviderRepository _oidcProviders;
+    private readonly IHttpContextAccessor _httpContextAccessor;
+    private readonly ITenantAccessor _tenantAccessor;
+    private readonly PublicAccessCacheService _publicAccessCacheService;
+    private readonly ITenantGlucoseUnits _glucoseUnits;
+    private readonly IGlucoseStatusClassifier _thresholdClassifier;
+    private readonly IAlertRepository _alertRepository;
+    private readonly ICategoryReadContext _categoryReadContext;
+    private readonly TimeProvider _time;
+    private readonly ILogger<StatusService> _logger;
+
+    /// <summary>The cache key of a tenant's system status, before its demo-mode and rules suffixes.</summary>
+    public static string SystemStatusCacheKey(string tenantId) => $"status:system:{tenantId}";
+
+    /// <summary>
+    /// Whether the caller may see thresholds derived from the tenant's alert rules. A share,
+    /// whatever its scopes, and an anonymous caller resolve the configured defaults. Also the
+    /// cache's one caller-dependent dimension.
+    /// </summary>
+    private bool ReadsAlertRules =>
+        !_categoryReadContext.IsShare && _httpContextAccessor.HttpContext?.IsAuthenticated() == true;
+
+    private string TenantCacheId => _tenantAccessor.Context?.TenantId.ToString()
+        ?? throw new InvalidOperationException("Tenant context is not resolved");
+
+    public StatusService(
+        IConfiguration configuration,
+        ICacheService cacheService,
+        CacheFlights flights,
+        IDemoModeService demoModeService,
+        INocturneDbContextFactory dbContextFactory,
+        ICollectionLastModifiedReader collections,
+        ITenantRepository tenantRepository,
+        ISubjectRepository subjects,
+        IRoleRepository roles,
+        IOidcProviderRepository oidcProviders,
+        IHttpContextAccessor httpContextAccessor,
+        ITenantAccessor tenantAccessor,
+        PublicAccessCacheService publicAccessCacheService,
+        ITenantGlucoseUnits glucoseUnits,
+        IGlucoseStatusClassifier thresholdClassifier,
+        IAlertRepository alertRepository,
+        ICategoryReadContext categoryReadContext,
+        TimeProvider timeProvider,
+        ILogger<StatusService> logger
+    )
+    {
+        _configuration = configuration;
+        _cacheService = cacheService;
+        _flights = flights;
+        _demoModeService = demoModeService;
+        _dbContextFactory = dbContextFactory;
+        _collections = collections;
+        _tenantRepository = tenantRepository;
+        _subjects = subjects;
+        _roles = roles;
+        _oidcProviders = oidcProviders;
+        _httpContextAccessor = httpContextAccessor;
+        _tenantAccessor = tenantAccessor;
+        _publicAccessCacheService = publicAccessCacheService;
+        _glucoseUnits = glucoseUnits;
+        _thresholdClassifier = thresholdClassifier;
+        _alertRepository = alertRepository;
+        _categoryReadContext = categoryReadContext;
+        _time = timeProvider;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Get the current system status with Nightscout-compatible response
+    /// </summary>
+    public async Task<StatusResponse> GetSystemStatusAsync()
+    {
+        if (!_tenantAccessor.IsResolved)
+        {
+            return new StatusResponse
+            {
+                Status = "setup_required",
+                Name = "Nocturne",
+                Version = ApplicationConstants.NightscoutApi.CompatibleVersion,
+                NocturneVersion = AppVersion.Current,
+                ServerTime = _time.GetUtcNow().UtcDateTime,
+                ApiEnabled = false,
+            };
+        }
+
+        // Not an ITenantCache key, for the reason its remarks give.
+        var demoSuffix = _demoModeService.IsEnabled ? ":demo" : "";
+        var rulesSuffix = ReadsAlertRules ? "" : ":defaults";
+        var cacheKey = SystemStatusCacheKey(TenantCacheId) + demoSuffix + rulesSuffix;
+        var cacheTtl = TimeSpan.FromMinutes(2);
+
+        var ct = _httpContextAccessor.HttpContext?.RequestAborted ?? CancellationToken.None;
+        return await _flights.GetOrSetAsync(
+                _cacheService, cacheKey, () => GenerateSystemStatusAsync(cacheTtl), ct)
+            ?? throw new InvalidOperationException("The system status was not generated.");
+    }
+
+    /// <summary>
+    /// Generates the system status, cached for <paramref name="ttl"/> unless its thresholds fell back
+    /// to the defaults because <c>alert_rules</c> could not be read, so the next request tries again.
+    /// </summary>
+    private async Task<CacheResult<StatusResponse>> GenerateSystemStatusAsync(TimeSpan ttl)
+    {
+        _logger.LogDebug("Generating system status response");
+
+        var serverTime = _time.GetUtcNow().UtcDateTime;
+        var (settings, thresholdsDegraded) = await GetPublicSettingsAsync();
+
+        // Add demo mode settings if enabled
+        if (_demoModeService.IsEnabled)
+        {
+            settings["demoMode"] = new Dictionary<string, object>
+            {
+                ["enabled"] = true,
+                ["realTimeUpdates"] = true,
+                ["showDemoIndicators"] = true,
+            };
+            settings["runtimeState"] = "demo";
+        }
+
+        // Populate demo fields if this tenant is a demo instance. Demo-ness is a property of
+        // the tenant, carried on the resolved tenant context, rather than of _demoModeService,
+        // which is a server-wide toggle for the bundled generator: a deployment that runs the
+        // generator as a separate service leaves the API's toggle off. The web app keys the
+        // demo banner and demo sign-in off these fields. Only a demo tenant pays for the
+        // reset-time lookup; every other tenant answers from the context alone.
+        bool? isDemo = null;
+        DateTime? nextResetAt = null;
+        DateTime? nextVisitorResetAt = null;
+        string? demoKind = null;
+
+        var tenantContext = _tenantAccessor.Context;
+        if (tenantContext is { IsDemo: true })
+        {
+            isDemo = true;
+
+            var demoConfig = (await _tenantRepository.GetAsync(tenantContext.TenantId, CancellationToken.None))?.DemoConfig;
+            nextResetAt = demoConfig?.NextResetAt;
+            demoKind = demoConfig?.Kind;
+            // Nothing clears the recorded time when visitor resets stop, so a past one would be a countdown to nothing.
+            nextVisitorResetAt = demoConfig?.NextVisitorResetAt is { } visitorReset && visitorReset > serverTime ? visitorReset : null;
+        }
+
+        // Tenant-level and caller-independent, so safe to include in the cached per-tenant response;
+        // the web app uses it to gate anonymous dashboard access.
+        var anonymousReadAccess = false;
+        var publicTenantId = _tenantAccessor.Context?.TenantId;
+        if (publicTenantId.HasValue)
+        {
+            try
+            {
+                var publicAccess = await _publicAccessCacheService.GetPublicAccessAsync(publicTenantId.Value);
+                anonymousReadAccess = publicAccess is { SharedCategories.Count: > 0 };
+            }
+            catch (Exception ex) when (StoreFailure.Is(ex))
+            {
+                // Resolving public access must not break the status endpoint. Fail safe: report no
+                // anonymous access so the web app requires sign-in rather than over-exposing.
+                _logger.LogWarning(ex, "Failed to resolve anonymous read access for tenant {TenantId}", publicTenantId.Value);
+            }
+        }
+
+        var response = new StatusResponse
+        {
+            Status = "ok",
+            Name = _configuration[ServiceNames.ConfigKeys.NightscoutSiteName] ?? "nightscout",
+            Version = ApplicationConstants.NightscoutApi.CompatibleVersion,
+            NocturneVersion = AppVersion.Current,
+            ServerTime = serverTime,
+            ApiEnabled = true,
+            CareportalEnabled = _configuration.GetValue<bool>("Features:CareportalEnabled", true),
+            BoluscalcEnabled = _configuration.GetValue<bool>("Features:BoluscalcEnabled", false),
+            Head = GetGitCommitHash(),
+            Build = GetBuildDate(),
+            Settings = settings,
+            ExtendedSettings = GetExtendedSettings(),
+            RuntimeState = _demoModeService.IsEnabled ? "demo" : "loaded",
+            IsDemo = isDemo,
+            NextResetAt = nextResetAt,
+            NextVisitorResetAt = nextVisitorResetAt,
+            DemoKind = demoKind,
+            AnonymousReadAccess = anonymousReadAccess,
+        };
+
+        _logger.LogDebug(
+            "Status response generated for site: {SiteName}, version: {Version}, demoMode: {DemoMode}",
+            response.Name,
+            response.NocturneVersion,
+            _demoModeService.IsEnabled
+        );
+
+        return new CacheResult<StatusResponse>(response, thresholdsDegraded ? null : ttl);
+    }
+
+    /// <summary>
+    /// Get the build timestamp stamped into the image at build time, or null if unstamped
+    /// (e.g. local dev runs from source). Surfaced as the <c>build</c> status field.
+    /// </summary>
+    private static string? GetBuildDate()
+    {
+        var buildDate = Environment.GetEnvironmentVariable("BUILD_DATE");
+        return string.IsNullOrWhiteSpace(buildDate) ? null : buildDate;
+    }
+
+    /// <summary>
+    /// Get the Git commit hash for the head property
+    /// </summary>
+    private static string GetGitCommitHash()
+    {
+        var envCommit = Environment.GetEnvironmentVariable("GIT_COMMIT");
+        if (!string.IsNullOrWhiteSpace(envCommit))
+        {
+            return envCommit;
+        }
+
+        try
+        {
+            var gitDirectory = FindGitDirectory(AppContext.BaseDirectory);
+            if (gitDirectory == null)
+            {
+                return "nocturne-dev";
+            }
+
+            var commitHash = ReadCommitFromGitDirectory(gitDirectory);
+            return string.IsNullOrWhiteSpace(commitHash) ? "nocturne-dev" : commitHash;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return "nocturne-dev";
+        }
+    }
+
+    /// <summary>
+    /// Locate the nearest .git directory starting from a base path.
+    /// </summary>
+    private static string? FindGitDirectory(string? startDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(startDirectory))
+        {
+            return null;
+        }
+
+        var directoryInfo = new DirectoryInfo(startDirectory);
+
+        while (directoryInfo != null)
+        {
+            var gitPath = Path.Combine(directoryInfo.FullName, ".git");
+
+            if (Directory.Exists(gitPath))
+            {
+                return gitPath;
+            }
+
+            if (File.Exists(gitPath))
+            {
+                var pointerLine = File.ReadLines(gitPath).FirstOrDefault()?.Trim();
+                const string gitDirPrefix = "gitdir:";
+
+                if (
+                    !string.IsNullOrWhiteSpace(pointerLine)
+                    && pointerLine.StartsWith(gitDirPrefix, StringComparison.OrdinalIgnoreCase)
+                )
+                {
+                    var gitDir = pointerLine.Substring(gitDirPrefix.Length).Trim();
+                    var resolvedPath = Path.IsPathRooted(gitDir)
+                        ? gitDir
+                        : Path.GetFullPath(Path.Combine(directoryInfo.FullName, gitDir));
+
+                    if (Directory.Exists(resolvedPath))
+                    {
+                        return resolvedPath;
+                    }
+                }
+            }
+
+            directoryInfo = directoryInfo.Parent;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Read the commit hash referenced by the HEAD file.
+    /// </summary>
+    private static string? ReadCommitFromGitDirectory(string gitDirectory)
+    {
+        var headPath = Path.Combine(gitDirectory, "HEAD");
+        if (!File.Exists(headPath))
+        {
+            return null;
+        }
+
+        var headContent = File.ReadAllText(headPath).Trim();
+        if (string.IsNullOrWhiteSpace(headContent))
+        {
+            return null;
+        }
+
+        if (headContent.StartsWith("ref:", StringComparison.OrdinalIgnoreCase))
+        {
+            var reference = headContent["ref:".Length..].Trim();
+            var refPath = Path.Combine(
+                gitDirectory,
+                reference.Replace('/', Path.DirectorySeparatorChar)
+            );
+
+            if (File.Exists(refPath))
+            {
+                var commitFromRef = File.ReadAllText(refPath).Trim();
+                return string.IsNullOrWhiteSpace(commitFromRef) ? null : commitFromRef;
+            }
+
+            var packedRefsPath = Path.Combine(gitDirectory, "packed-refs");
+            if (File.Exists(packedRefsPath))
+            {
+                foreach (var line in File.ReadLines(packedRefsPath))
+                {
+                    if (string.IsNullOrWhiteSpace(line) || line.StartsWith("#"))
+                    {
+                        continue;
+                    }
+
+                    var parts = line.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+                    if (
+                        parts.Length == 2
+                        && string.Equals(parts[1].Trim(), reference, StringComparison.Ordinal)
+                    )
+                    {
+                        return parts[0].Trim();
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        return headContent;
+    }
+
+    /// <summary>
+    /// Get public settings that are safe to expose to clients, and whether their thresholds are the
+    /// degraded defaults (<see cref="ResolveThresholdsAsync"/>).
+    /// </summary>
+    private async Task<(Dictionary<string, object> Settings, bool ThresholdsDegraded)> GetPublicSettingsAsync()
+    {
+        var settings = new Dictionary<string, object>();
+
+        // Core display settings. Units are what a Nightscout client reads as DISPLAY_UNITS.
+        settings["units"] = await _glucoseUnits.ResolveAsync();
+        settings["timeFormat"] = _configuration.GetValue<int>("Display:TimeFormat", 12);
+        settings["dayStart"] = _configuration.GetValue<int>("Display:DayStart", 7);
+        settings["dayEnd"] = _configuration.GetValue<int>("Display:DayEnd", 21);
+        settings["nightMode"] = _configuration.GetValue<bool>("Display:NightMode", false);
+        settings["editMode"] = _configuration.GetValue<bool>("Display:EditMode", true);
+        settings["showRawbg"] = _configuration[ServiceNames.ConfigKeys.DisplayShowRawBG] ?? "never";
+        settings["customTitle"] = _configuration[ServiceNames.ConfigKeys.DisplayCustomTitle] ?? "Nightscout";
+        settings["theme"] = _configuration[ServiceNames.ConfigKeys.DisplayTheme] ?? "default";
+
+        // Alarm boolean settings
+        settings["alarmUrgentHigh"] = _configuration.GetValue<bool>("Alarms:UrgentHigh:Enabled", true);
+        settings["alarmHigh"] = _configuration.GetValue<bool>("Alarms:High:Enabled", true);
+        settings["alarmLow"] = _configuration.GetValue<bool>("Alarms:Low:Enabled", true);
+        settings["alarmUrgentLow"] = _configuration.GetValue<bool>("Alarms:UrgentLow:Enabled", true);
+        settings["alarmTimeagoWarn"] = _configuration.GetValue<bool>("Alarms:TimeAgoWarn:Enabled", true);
+        settings["alarmTimeagoUrgent"] = _configuration.GetValue<bool>("Alarms:TimeAgoUrgent:Enabled", true);
+        settings["alarmPumpBatteryLow"] = _configuration.GetValue<bool>("Alarms:PumpBatteryLow", false);
+
+        // Alarm minute arrays - Nightscout defaults
+        settings["alarmUrgentHighMins"] = _configuration.GetSection("Alarms:UrgentHighMins").Get<int[]>() ?? new[] { 30, 60, 90, 120 };
+        settings["alarmHighMins"] = _configuration.GetSection("Alarms:HighMins").Get<int[]>() ?? new[] { 30, 60, 90, 120 };
+        settings["alarmLowMins"] = _configuration.GetSection("Alarms:LowMins").Get<int[]>() ?? new[] { 15, 30, 45, 60 };
+        settings["alarmUrgentLowMins"] = _configuration.GetSection("Alarms:UrgentLowMins").Get<int[]>() ?? new[] { 15, 30, 45 };
+        settings["alarmUrgentMins"] = _configuration.GetSection("Alarms:UrgentMins").Get<int[]>() ?? new[] { 30, 60, 90, 120 };
+        settings["alarmWarnMins"] = _configuration.GetSection("Alarms:WarnMins").Get<int[]>() ?? new[] { 30, 60, 90, 120 };
+        settings["alarmTimeagoWarnMins"] = _configuration.GetValue<int>("Alarms:TimeAgoWarnMins", 15);
+        settings["alarmTimeagoUrgentMins"] = _configuration.GetValue<int>("Alarms:TimeAgoUrgentMins", 30);
+
+        // Language and display settings
+        settings["language"] = _configuration[ServiceNames.ConfigKeys.LocalizationLanguage] ?? "en";
+        settings["scaleY"] = _configuration[ServiceNames.ConfigKeys.DisplayScaleY] ?? "log";
+        settings["showPlugins"] = _configuration[ServiceNames.ConfigKeys.DisplayShowPlugins] ?? "dbsize delta direction upbat";
+        settings["showForecast"] = _configuration[ServiceNames.ConfigKeys.DisplayShowForecast] ?? "ar2";
+        settings["focusHours"] = _configuration.GetValue<int>("Display:FocusHours", 3);
+        settings["heartbeat"] = _configuration.GetValue<int>("Server:Heartbeat", 60);
+        settings["baseURL"] = _configuration["Server:BaseURL"] ?? "";
+
+        // Auth settings
+        settings["authDefaultRoles"] = _configuration["Auth:DefaultRoles"] ?? "readable";
+        // Always false, and kept only because it is part of the Nightscout status document a
+        // legacy client parses. Nocturne has no site-wide lockdown to report: the default-deny
+        // fallback policy already denies every unauthenticated request, and the anonymous public
+        // subject is granted only on a share host (AuthenticationMiddleware), so authentication is
+        // required for tenant data unconditionally rather than by setting.
+        settings["requireAuthentication"] = false;
+
+        var (thresholds, thresholdsDegraded) = await ResolveThresholdsAsync();
+        settings["thresholds"] = new Dictionary<string, object>
+        {
+            ["bgHigh"] = thresholds.UrgentHigh,
+            ["bgTargetTop"] = thresholds.High,
+            ["bgTargetBottom"] = thresholds.Low,
+            ["bgLow"] = thresholds.UrgentLow,
+        };
+
+        // Security settings
+        settings["insecureUseHttp"] = _configuration.GetValue<bool>("Security:InsecureUseHttp", true);
+        settings["secureHstsHeader"] = _configuration.GetValue<bool>("Security:SecureHstsHeader", false);
+        settings["secureHstsHeaderIncludeSubdomains"] = _configuration.GetValue<bool>("Security:SecureHstsHeaderIncludeSubdomains", false);
+        settings["secureHstsHeaderPreload"] = _configuration.GetValue<bool>("Security:SecureHstsHeaderPreload", false);
+        settings["secureCsp"] = _configuration.GetValue<bool>("Security:SecureCsp", false);
+
+        // Misc settings
+        settings["deNormalizeDates"] = _configuration.GetValue<bool>("Display:DeNormalizeDates", false);
+        settings["showClockDelta"] = _configuration.GetValue<bool>("Display:ShowClockDelta", false);
+        settings["showClockLastTime"] = _configuration.GetValue<bool>("Display:ShowClockLastTime", false);
+        settings["authFailDelay"] = _configuration.GetValue<int>("Auth:FailDelay", 5000);
+        settings["adminNotifiesEnabled"] = _configuration.GetValue<bool>("Notifications:AdminNotifiesEnabled", true);
+        settings["authenticationPromptOnLoad"] = _configuration.GetValue<bool>("Auth:PromptOnLoad", false);
+
+        // Frame URLs (for Nightscout's multi-frame display feature)
+        for (int i = 1; i <= 8; i++)
+        {
+            settings[$"frameUrl{i}"] = _configuration[$"Display:FrameUrl{i}"] ?? "";
+            settings[$"frameName{i}"] = _configuration[$"Display:FrameName{i}"] ?? "";
+        }
+
+        // Default features
+        settings["DEFAULT_FEATURES"] = GetDefaultFeatures();
+        settings["alarmTypes"] = _configuration.GetSection("Alarms:Types").Get<string[]>() ?? new[] { "predict" };
+        settings["enable"] = EnabledFeatures.Read(_configuration);
+
+        return (settings, thresholdsDegraded);
+    }
+
+    /// <summary>
+    /// Resolves the thresholds in mg/dL. An unreadable <c>alert_rules</c> degrades to the configured
+    /// defaults so the status endpoint keeps answering.
+    /// </summary>
+    private async Task<(TenantOverviewThresholds Thresholds, bool Degraded)> ResolveThresholdsAsync()
+    {
+        if (!ReadsAlertRules)
+        {
+            return (_thresholdClassifier.Defaults, false);
+        }
+
+        var ct = _httpContextAccessor.HttpContext?.RequestAborted ?? CancellationToken.None;
+        try
+        {
+            var rules = await _alertRepository.GetEnabledRulesAsync(ct);
+            return (_thresholdClassifier.ResolveThresholds(rules), false);
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            _logger.LogWarning(ex, "Failed to read alert rules for status thresholds; using the defaults");
+        }
+
+        return (_thresholdClassifier.Defaults, true);
+    }
+
+    /// <summary>
+    /// Get default features array
+    /// </summary>
+    private static string[] GetDefaultFeatures()
+    {
+        return new[]
+        {
+            "bgnow", "delta", "direction", "timeago", "devicestatus", "upbat",
+            "errorcodes", "profile", "bolus", "dbsize", "runtimestate", "basal", "careportal"
+        };
+    }
+
+    /// <summary>
+    /// Get extended settings (Nightscout compatibility)
+    /// </summary>
+    private Dictionary<string, object> GetExtendedSettings()
+    {
+        return new Dictionary<string, object>
+        {
+            ["devicestatus"] = new Dictionary<string, object>
+            {
+                ["advanced"] = _configuration.GetValue<bool>("ExtendedSettings:DeviceStatus:Advanced", true),
+                ["days"] = _configuration.GetValue<int>("ExtendedSettings:DeviceStatus:Days", 1)
+            }
+        };
+    }
+
+    /// <summary>
+    /// Get the current system status with extended V3 information
+    /// </summary>
+    public async Task<V3StatusResponse> GetV3SystemStatusAsync()
+    {
+        _logger.LogDebug("Generating V3 system status response");
+
+        var basicStatus = await GetSystemStatusAsync();
+
+        var storageVersion = await GetPostgresVersionAsync();
+        var serverTime = _time.GetUtcNow().UtcDateTime;
+
+        var response = new V3StatusResponse
+        {
+            Storage = new StorageInfo
+            {
+                StorageType = "postgresql",
+                Version = storageVersion,
+            },
+            ApiPermissions = GetV3ApiPermissions(),
+            ApiVersion = ApplicationConstants.NightscoutApi.V3Version,
+            Status = basicStatus.Status,
+            Name = basicStatus.Name ?? "Nocturne",
+            Version = ApplicationConstants.NightscoutApi.CompatibleVersion,
+            NocturneVersion = AppVersion.Current,
+            ServerTime = serverTime,
+            SrvDate = serverTime.ToMills(),
+            ApiEnabled = basicStatus.ApiEnabled,
+            CareportalEnabled = basicStatus.CareportalEnabled ?? false,
+            Head = basicStatus.Head ?? "unknown",
+            Settings = basicStatus.Settings ?? new Dictionary<string, object>(),
+            Extended = new ExtendedStatusInfo
+            {
+                Authorization = GetAuthorizationInfo(),
+                Permissions = GetApiPermissions(),
+                UptimeMs = (long)(_time.GetUtcNow().UtcDateTime - ProcessStartUtc).TotalMilliseconds,
+                Collections = GetAvailableCollections(),
+                ApiVersions = GetSupportedApiVersions(),
+            },
+        };
+
+        _logger.LogDebug("V3 status response generated with extended information");
+
+        return response;
+    }
+
+    /// <summary>
+    /// Get last modified timestamps for all collections
+    /// </summary>
+    /// <remarks>
+    /// Deleted rows count, as Nightscout counts its <c>isValid: false</c> documents: a delete moves
+    /// the stamp, and a client only reads the history once the collection's stamp has moved.
+    /// <para>
+    /// A collection the caller holds no read scope for (<see cref="LegacyStorageReadScopes"/>) is
+    /// left null. The stamps are read through <see cref="INocturneDbContextFactory"/>, so share RLS and
+    /// the history clamp narrow each table as they narrow every other read: a share or a clamped
+    /// member learns nothing of a row it cannot read, not even when it changed.
+    /// </para>
+    /// </remarks>
+    public async Task<LastModifiedResponse> GetLastModifiedAsync()
+    {
+        _logger.LogDebug("Generating last modified timestamps response");
+
+        var serverTime = _time.GetUtcNow().UtcDateTime;
+        var grantedScopes = _httpContextAccessor.HttpContext?.GetGrantedScopes() ?? new HashSet<string>();
+
+        Task<DateTime?> ReadableAsync(string collection, Func<Task<DateTime?>> read) =>
+            LegacyStorageReadScopes.CanRead(grantedScopes, collection)
+                ? read()
+                : Task.FromResult<DateTime?>(null);
+
+        Task<DateTime?> ReadableLastModifiedAsync(string collection, Func<NocturneDbContext, Task<DateTime?>> query) =>
+            ReadableAsync(collection, () => LastModifiedAsync(query));
+
+        Task<DateTime?> ReadableRecordsLastModifiedAsync(string collection) =>
+            ReadableAsync(collection, () => _collections.LastModifiedAsync(collection, CancellationToken.None));
+
+        // Each read opens its own context, so they run concurrently.
+        var entriesTask = ReadableRecordsLastModifiedAsync("entries");
+        var treatmentsTask = ReadableRecordsLastModifiedAsync("treatments");
+        // Moved by a remote-control registration's write or delete too, which the newest profile document serves;
+        // a client reading v3 refetches by search, as history does not carry it.
+        var profileTask = ReadableRecordsLastModifiedAsync("profile");
+        var deviceStatusTask = ReadableRecordsLastModifiedAsync("devicestatus");
+
+        var foodTask = ReadableLastModifiedAsync("food", ctx => ctx.Foods.IncludingDeleted().AsNoTracking()
+            .OrderByDescending(f => f.SysUpdatedAt)
+            .Select(f => (DateTime?)f.SysUpdatedAt)
+            .FirstOrDefaultAsync());
+
+        var settingsTask = ReadableLastModifiedAsync("settings", ctx => ctx.Settings.IncludingDeleted().AsNoTracking()
+            .OrderByDescending(s => s.SysUpdatedAt)
+            .Select(s => (DateTime?)s.SysUpdatedAt)
+            .FirstOrDefaultAsync());
+
+        var authSubjectsTask = _subjects.LastModifiedAsync(CancellationToken.None);
+        var roleTask = _roles.LastModifiedAsync(CancellationToken.None);
+        var oidcProviderTask = _oidcProviders.LastModifiedAsync(CancellationToken.None);
+
+        await Task.WhenAll(
+            entriesTask, treatmentsTask, profileTask, deviceStatusTask,
+            foodTask, settingsTask, authSubjectsTask,
+            roleTask, oidcProviderTask);
+
+        var additional = new Dictionary<string, DateTime>();
+
+        var authLastModified = GetMostRecentTimestamp(
+            await authSubjectsTask,
+            await roleTask,
+            await oidcProviderTask
+        );
+        if (authLastModified.HasValue)
+        {
+            additional["auth"] = authLastModified.Value;
+        }
+
+
+        var response = new LastModifiedResponse
+        {
+            ServerTime = serverTime,
+            Entries = await entriesTask,
+            Treatments = await treatmentsTask,
+            Profile = await profileTask,
+            DeviceStatus = await deviceStatusTask,
+            Food = await foodTask,
+            Settings = await settingsTask,
+            Additional = additional,
+        };
+
+        _logger.LogDebug("Last modified response generated");
+
+        return response;
+    }
+
+    /// <summary>
+    /// Get authorization information for the current request
+    /// </summary>
+    private AuthorizationInfo GetAuthorizationInfo()
+    {
+        var httpContext = _httpContextAccessor.HttpContext;
+        var authContext = httpContext?.GetAuthContext();
+
+        if (authContext == null || !authContext.IsAuthenticated)
+        {
+            return new AuthorizationInfo
+            {
+                IsAuthorized = false,
+                Scope = new List<string>(),
+                Roles = new List<string>(),
+            };
+        }
+
+        var scope = new List<string>();
+        if (authContext.Scopes?.Count > 0)
+        {
+            scope.AddRange(authContext.Scopes);
+        }
+        if (authContext.Permissions?.Count > 0)
+        {
+            scope.AddRange(authContext.Permissions);
+        }
+
+        return new AuthorizationInfo
+        {
+            IsAuthorized = true,
+            Scope = scope.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            Subject =
+                authContext.SubjectId?.ToString() ?? authContext.SubjectName ?? authContext.Email,
+            Roles =
+                authContext.Roles?.Distinct(StringComparer.Ordinal).ToList()
+                ?? new List<string>(),
+        };
+    }
+
+    /// <summary>
+    /// Get the PostgreSQL server version string, read once per process
+    /// </summary>
+    /// <remarks>
+    /// A failed read throws and caches nothing, so the v3 status and version answer 500 as Nightscout does
+    /// when its storage version cannot be read.
+    /// </remarks>
+    private async Task<string> GetPostgresVersionAsync()
+    {
+        if (_postgresVersion is { } cached)
+            return cached;
+
+        await using var ctx = await _dbContextFactory.CreatePlatformAsync();
+        await ctx.Database.OpenConnectionAsync();
+        return _postgresVersion = ctx.Database.GetDbConnection().ServerVersion;
+    }
+
+    /// <summary>
+    /// Get per-collection CRUD permission strings matching legacy Nightscout apiPermissions format.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately independent of an authenticated caller's grant. AAPS reduces this map to a single
+    /// boolean: every one of the six collections must read "crud" or <c>hasWritePermission</c> is
+    /// false and its uploader stops syncing entirely. So a token scoped to the categories AAPS
+    /// actually uses would be answered with a narrower map and lose upload, not just delete. The
+    /// per-action <see cref="Attributes.RequireScopeAttribute"/> remains the enforcement point; this
+    /// map advertises the collections the API serves, not one credential's grant. A public share can
+    /// never write, so it is told "r" for the collections it can read and nothing else.
+    /// </remarks>
+    private Dictionary<string, string> GetV3ApiPermissions()
+    {
+        var httpContext = _httpContextAccessor.HttpContext;
+        if (httpContext?.IsAuthenticated() == true)
+        {
+            return LegacyStorageReadScopes.Collections.ToDictionary(collection => collection, _ => "crud");
+        }
+
+        var grantedScopes = httpContext?.GetGrantedScopes() ?? new HashSet<string>();
+        return LegacyStorageReadScopes.Collections
+            .Where(collection => LegacyStorageReadScopes.CanRead(grantedScopes, collection))
+            .ToDictionary(collection => collection, _ => "r");
+    }
+
+    /// <summary>
+    /// Get API permissions matrix
+    /// </summary>
+    private static Dictionary<string, bool> GetApiPermissions()
+    {
+        return new Dictionary<string, bool>
+        {
+            ["entries:read"] = true,
+            ["entries:write"] = false, // Conservative default
+            ["treatments:read"] = true,
+            ["treatments:write"] = false,
+            ["profile:read"] = true,
+            ["profile:write"] = false,
+            ["devicestatus:read"] = true,
+            ["devicestatus:write"] = false,
+            ["food:read"] = true,
+            ["food:write"] = false,
+            ["settings:read"] = true,
+            ["settings:write"] = false,
+            ["admin"] = false,
+        };
+    }
+
+    /// <summary>
+    /// Get list of available API collections
+    /// </summary>
+    private static List<string> GetAvailableCollections()
+    {
+        return new List<string>
+        {
+            "entries",
+            "treatments",
+            "profile",
+            "devicestatus",
+            "food",
+            "settings",
+            "activity",
+        };
+    }
+
+    /// <summary>
+    /// Get supported API versions matrix
+    /// </summary>
+    private static Dictionary<string, bool> GetSupportedApiVersions()
+    {
+        return new Dictionary<string, bool>
+        {
+            ["v1"] = true,
+            ["v2"] = true,
+            ["v3"] = true,
+        };
+    }
+
+    private async Task<DateTime?> LastModifiedAsync(Func<NocturneDbContext, Task<DateTime?>> query)
+    {
+        await using var ctx = await _dbContextFactory.CreateAsync();
+        return await query(ctx);
+    }
+
+    private static DateTime? GetMostRecentTimestamp(params DateTime?[] timestamps)
+    {
+        var filtered = timestamps.Where(t => t.HasValue).Select(t => t!.Value).ToList();
+        return filtered.Count == 0 ? null : filtered.Max();
+    }
+}

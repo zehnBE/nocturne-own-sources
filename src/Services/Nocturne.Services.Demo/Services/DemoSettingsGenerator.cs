@@ -1,0 +1,231 @@
+using Nocturne.Connectors.Core.Services;
+using Nocturne.Core.Models.Configuration;
+using Nocturne.Services.Demo.Configuration;
+
+namespace Nocturne.Services.Demo.Services;
+
+/// <summary>
+/// Generates realistic demo UI settings configuration.
+/// This provides all the settings data for the frontend settings pages in demo mode.
+/// </summary>
+public class DemoSettingsGenerator
+{
+    private readonly DemoModeConfiguration _config;
+    private readonly TimeProvider _time;
+
+    public DemoSettingsGenerator(DemoModeConfiguration config, TimeProvider time)
+    {
+        _config = config;
+        _time = time;
+    }
+
+    /// <summary>
+    /// Generates a complete UI settings configuration with realistic demo data.
+    /// </summary>
+    public UISettingsConfiguration GenerateSettings()
+    {
+        return new UISettingsConfiguration
+        {
+            Devices = GenerateDeviceSettings(),
+            Algorithm = GenerateAlgorithmSettings(),
+            Features = GenerateFeatureSettings(),
+            Notifications = GenerateNotificationSettings(),
+            Services = GenerateServicesSettings(),
+        };
+    }
+
+    private DeviceSettings GenerateDeviceSettings()
+    {
+        return new DeviceSettings
+        {
+            ConnectedDevices = new List<ConnectedDevice>
+            {
+                new()
+                {
+                    Id = "demo-cgm-1",
+                    Name = "Dexcom G7",
+                    Type = "cgm",
+                    Status = "connected",
+                    Battery = 85,
+                    LastSync = _time.GetUtcNow().AddMinutes(-5),
+                    SerialNumber = "SM12345678",
+                },
+                new()
+                {
+                    Id = "demo-pump-1",
+                    // Matches the seeded patient-device roster: Trio driving an
+                    // Omnipod DASH.
+                    Name = "Omnipod DASH",
+                    Type = "pump",
+                    Status = "connected",
+                    Battery = 72,
+                    LastSync = _time.GetUtcNow().AddMinutes(-2),
+                    SerialNumber = "POD98765432",
+                },
+            },
+            AutoConnect = true,
+            ShowRawData = false,
+            UploadEnabled = true,
+            CgmConfiguration = new CgmConfiguration
+            {
+                DataSourcePriority = "cgm",
+            },
+        };
+    }
+
+    private AlgorithmSettings GenerateAlgorithmSettings()
+    {
+        return new AlgorithmSettings
+        {
+            Prediction = new PredictionSettings
+            {
+                Enabled = true,
+                Minutes = 30,
+                Model = "ar2",
+            },
+            Autosens = new AutosensSettings
+            {
+                Enabled = true,
+                Min = 0.7,
+                Max = 1.2,
+            },
+            CarbAbsorption = new CarbAbsorptionSettings
+            {
+                DefaultMinutes = (int)_config.CarbAbsorptionDurationMinutes / 6, // Use carb absorption from config
+                MinRateGramsPerHour = 4,
+            },
+            Loop = new LoopSettings
+            {
+                Enabled = false,
+                Mode = "open",
+                MaxBasalRate = _config.BasalRate * 4, // Standard 4x max temp basal
+                MaxBolus = 10.0,
+                SmbEnabled = false,
+                UamEnabled = false,
+            },
+            SafetyLimits = new SafetyLimits { MaxIOB = 10.0, MaxDailyBasalMultiplier = 3.0 },
+        };
+    }
+
+    private FeatureSettings GenerateFeatureSettings()
+    {
+        return new FeatureSettings
+        {
+            Plugins = new Dictionary<string, PluginSettings>
+            {
+                {
+                    "delta",
+                    new PluginSettings { Enabled = true, Description = "Show glucose change" }
+                },
+                {
+                    "direction",
+                    new PluginSettings { Enabled = true, Description = "Trend arrow indicator" }
+                },
+                {
+                    "timeago",
+                    new PluginSettings { Enabled = true, Description = "Time since last reading" }
+                },
+                {
+                    "iob",
+                    new PluginSettings { Enabled = true, Description = "Insulin on board" }
+                },
+                {
+                    "cob",
+                    new PluginSettings { Enabled = true, Description = "Carbs on board" }
+                },
+                {
+                    "basal",
+                    new PluginSettings { Enabled = true, Description = "Current basal rate" }
+                },
+                {
+                    "cage",
+                    new PluginSettings { Enabled = false, Description = "Cannula/site age" }
+                },
+                {
+                    "sage",
+                    new PluginSettings { Enabled = true, Description = "Sensor age" }
+                },
+                {
+                    "iage",
+                    new PluginSettings { Enabled = false, Description = "Insulin reservoir age" }
+                },
+                {
+                    "bage",
+                    new PluginSettings { Enabled = false, Description = "Pump battery age" }
+                },
+                {
+                    "pump",
+                    new PluginSettings { Enabled = true, Description = "Pump status" }
+                },
+                {
+                    "loop",
+                    new PluginSettings { Enabled = true, Description = "Loop/OpenAPS status" }
+                },
+                {
+                    "upbat",
+                    new PluginSettings { Enabled = false, Description = "Uploader battery" }
+                },
+                {
+                    "devicestatus",
+                    new PluginSettings { Enabled = false, Description = "Device status details" }
+                },
+                {
+                    "bwp",
+                    new PluginSettings { Enabled = false, Description = "Bolus wizard preview" }
+                },
+                {
+                    "treatmentnotify",
+                    new PluginSettings { Enabled = true, Description = "Treatment notifications" }
+                },
+                {
+                    "openaps",
+                    new PluginSettings { Enabled = false, Description = "OpenAPS pill display" }
+                },
+            },
+        };
+    }
+
+    private static NotificationSettings GenerateNotificationSettings() =>
+        new() { AlarmConfiguration = DemoAlarmConfiguration.Create() };
+
+    private ServicesSettings GenerateServicesSettings()
+    {
+        return new ServicesSettings
+        {
+            ConnectedServices = new List<ConnectedService>
+            {
+                new()
+                {
+                    Id = "dexcom-share-1",
+                    Name = "Dexcom Share",
+                    Type = "cgm",
+                    Description = "Dexcom G7 - Share account",
+                    Status = "connected",
+                    LastSync = _time.GetUtcNow().AddMinutes(-2),
+                    Icon = "dexcom",
+                    Configured = true,
+                    Enabled = true,
+                },
+                new()
+                {
+                    Id = "nightscout-backup-1",
+                    Name = "Nightscout Backup",
+                    Type = "data",
+                    Description = "yoursite.herokuapp.com",
+                    Status = "connected",
+                    LastSync = _time.GetUtcNow().AddMinutes(-15),
+                    Icon = "nightscout",
+                    Configured = true,
+                    Enabled = true,
+                },
+            },
+            AvailableServices = ConnectorMetadataService.GetAvailableServices(),
+            SyncSettings = new SyncSettings
+            {
+                AutoSync = true,
+                SyncOnAppOpen = true,
+                BackgroundRefresh = true,
+            },
+        };
+    }
+}

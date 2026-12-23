@@ -1,0 +1,189 @@
+using Nocturne.API.Authorization;
+using Nocturne.API.Multitenancy;
+using Nocturne.API.Services.Auth;
+using Nocturne.Connectors.Core.Utilities;
+using Nocturne.Core.Contracts.Auth;
+using Nocturne.Core.Contracts.Identity;
+using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Contracts.Notifications;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Authorization;
+using Nocturne.Infrastructure.Data.Services;
+using Nocturne.API.Extensions;
+
+namespace Nocturne.API.Middleware.Handlers;
+
+/// <summary>
+/// Authentication handler for API keys sent via the api-secret header or ?secret= query parameter.
+/// Resolves both noc_-prefixed tokens (SHA-256 lookup against TokenHash) and legacy Nightscout
+/// secrets (SHA-1 lookup against LegacySecretHash) through DirectGrant rows.
+/// Returns the grant's actual scopes rather than hardcoded admin permissions.
+/// </summary>
+public class ApiKeyHandler : IAuthHandler
+{
+    public int Priority => 400;
+
+    public string Name => "ApiKeyHandler";
+
+    private readonly IOAuthGrantRepository _grants;
+    // Grants resolve through ApiSecretGrantCacheService, so the authenticated hot path does not query the
+    // database per request. The cache wraps exactly _grants.FindLiveDirectGrantAsync; _grants still stamps last use.
+    private readonly ApiSecretGrantCacheService _grantCache;
+    private readonly LastUsedClaims _lastUsedClaims;
+    private readonly ILogger<ApiKeyHandler> _logger;
+
+    /// <param name="grants">The stored grants, pinned per read to the request's tenant.</param>
+    /// <param name="grantCache">Caches the grant lookup per (tenant, hash) so the hot path stays off the database.</param>
+    /// <param name="lastUsedClaims">Decides which concurrent request stamps the grant.</param>
+    /// <param name="logger">Logs lookup outcomes and a failed last-used stamp or rotation nudge.</param>
+    public ApiKeyHandler(
+        IOAuthGrantRepository grants,
+        ApiSecretGrantCacheService grantCache,
+        LastUsedClaims lastUsedClaims,
+        ILogger<ApiKeyHandler> logger)
+    {
+        _grants = grants;
+        _grantCache = grantCache;
+        _lastUsedClaims = lastUsedClaims;
+        _logger = logger;
+    }
+
+    public async Task<AuthResult> AuthenticateAsync(HttpContext context)
+    {
+        // 1. Extract value from the api-secret header or ?secret= query param.
+        //    Accept the api_secret (underscore) spelling too — some legacy Nightscout
+        //    clients send it, and the V1 OpenAPI docs advertise it as accepted.
+        var apiKey = context.Request.Headers["api-secret"].FirstOrDefault();
+        if (string.IsNullOrEmpty(apiKey))
+        {
+            apiKey = context.Request.Headers["api_secret"].FirstOrDefault();
+        }
+        if (string.IsNullOrEmpty(apiKey))
+        {
+            apiKey = context.Request.Query["secret"].FirstOrDefault();
+        }
+
+        // 2. If null/empty -> Skip
+        if (string.IsNullOrEmpty(apiKey))
+            return AuthResult.Skip();
+
+        // 3. Resolve tenant context
+        if (context.GetTenantContext() is not { } tenantCtx)
+        {
+            _logger.LogWarning("API key provided but no tenant context resolved");
+            return AuthResult.Failure("API key requires a resolved tenant");
+        }
+
+        // 4. Determine hash strategy based on prefix
+        DirectGrantLookup lookup = apiKey.StartsWith("noc_", StringComparison.Ordinal)
+            ? new DirectGrantLookup.ByTokenHash([HashUtils.Sha256Hex(apiKey)])
+            // Legacy path: the value sent in the header is already a SHA-1 hex hash
+            // (Nightscout clients pre-hash secrets before sending). Normalize to lowercase
+            // to match the canonical stored form (HashUtils.Sha1Hex is lowercase) — some
+            // clients (e.g. Android) emit uppercase hex, which the case-sensitive column
+            // comparison would otherwise miss.
+            : new DirectGrantLookup.ByLegacySecretHash(apiKey.ToLowerInvariant());
+
+        // 5. Query for matching grant, through the per-(tenant,hash) cache so the authenticated hot
+        //    path does not hit the database on every request (the cache wraps the same repository read).
+        var found = await _grantCache.ResolveAsync(tenantCtx.TenantId, lookup);
+
+        if (found == null)
+        {
+            _logger.LogDebug("No matching API key grant found");
+            return AuthResult.Failure("Invalid API key");
+        }
+
+        var grant = found.Grant;
+        new RequestMembership(grant.SubjectId, tenantCtx.TenantId, MembershipFacts.From(found.Membership)).StoreOn(context);
+
+        // 6. Fire-and-forget last-used stamp
+        if (_lastUsedClaims.TryClaim(grant.Id, grant.LastUsedAt))
+        {
+            _ = DirectGrantTokenHandler.RecordLastUsedAsync(
+                _grants, _logger, grant.Id, tenantCtx.TenantId,
+                context.GetClientAddress(),
+                context.Request.Headers.UserAgent.FirstOrDefault());
+        }
+
+        // 7. If this is a migrated full-access secret's first use, nudge rotation to scoped keys.
+        //    Minted noc_ tokens also carry a LegacySecretHash (for pre-hashing clients), so the
+        //    nudge keys off IsMigrated rather than the hash's presence.
+        if (grant.IsMigrated && grant.LastUsedAt == null)
+        {
+            var scopeFactory = context.RequestServices?.GetService<IServiceScopeFactory>();
+            if (scopeFactory != null)
+            {
+                _ = SendRotationNudgeAsync(scopeFactory, tenantCtx, grant);
+            }
+        }
+
+        _logger.LogDebug("API key authentication successful for grant {GrantId}, subject {SubjectId}",
+            grant.Id, grant.SubjectId);
+
+        return AuthResult.Success(new AuthContext
+        {
+            IsAuthenticated = true,
+            AuthType = AuthType.ApiKey,
+            SubjectId = grant.SubjectId,
+            Scopes = [.. grant.Scopes],
+            LimitTo24Hours = grant.LimitTo24Hours,
+            TokenId = grant.Id,
+            CredentialFingerprint = AuditFingerprint.Of(
+                AuditFingerprint.ApiSecretDomain, grant.TokenHash ?? grant.LegacySecretHash),
+        });
+    }
+
+    /// <remarks>
+    /// Runs after the request may have ended, on a scope of its own opened on the grant's tenant: the
+    /// notification is tenant-scoped, and a fresh scope carries no tenant until one is set. A site
+    /// secret held by the device subject has no person behind it to read the nudge, so it goes to
+    /// the tenant's owner.
+    /// </remarks>
+    private async Task SendRotationNudgeAsync(
+        IServiceScopeFactory scopeFactory, TenantContext tenant, DirectGrantCredential grant)
+    {
+        try
+        {
+            await using var scope = TenantJobScope.Open(scopeFactory, tenant, "api-key-handler");
+            var notificationService = scope.ServiceProvider.GetRequiredService<IInAppNotificationService>();
+
+            string? recipient = grant.SubjectId.ToString();
+            if (await scope.ServiceProvider.GetRequiredService<ISubjectRepository>()
+                    .FindDeviceSubjectAsync(CancellationToken.None) == grant.SubjectId)
+            {
+                recipient = await scope.ServiceProvider.GetRequiredService<ITenantOwnerResolver>()
+                    .GetOwnerSubjectIdAsync(tenant.TenantId);
+            }
+
+            if (recipient is null)
+            {
+                return;
+            }
+
+            await notificationService.CreateNotificationAsync(
+                userId: recipient,
+                type: InAppNotificationType.ApiKeyRotation,
+                title: "Rotate your API key",
+                category: NotificationCategory.ActionRequired,
+                urgency: NotificationUrgency.Info,
+                icon: "key",
+                source: "api-key-handler",
+                subtitle: "Your API key has full access. Create per-device keys with least privilege.",
+                sourceId: grant.Id.ToString(),
+                actions:
+                [
+                    new NotificationActionDto
+                    {
+                        ActionId = NotificationActionId.ManageKeys.ToWireString(),
+                        Label = NotificationLabel.ManageKeys.ToWireString(),
+                    },
+                ]);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to send rotation nudge notification for grant {GrantId}", grant.Id);
+        }
+    }
+
+}

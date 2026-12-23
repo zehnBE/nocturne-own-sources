@@ -1,0 +1,9 @@
+node_modules/
+test-results/
+test-results-setup/
+playwright-report/
+playwright-report-setup/
+blob-report/
+docker-compose-logs.txt
+.state/
+crash-dumps/

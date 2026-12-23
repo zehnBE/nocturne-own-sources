@@ -1,0 +1,83 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Nocturne.API.Services.V4;
+using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Contracts.Devices;
+using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.Glucose;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
+using Nocturne.Infrastructure.Data.Repositories.V4;
+using Nocturne.Infrastructure.Data.Services;
+using Nocturne.Tests.Shared.Infrastructure;
+
+namespace Nocturne.API.Tests.TestDoubles;
+
+internal static class DeviceStatusDecomposerDoubles
+{
+    /// <summary>A decomposer whose every collaborator is a loose double unless the test names it.</summary>
+    public static DeviceStatusDecomposer Build(
+        IApsSnapshotRepository? aps = null,
+        IPumpSnapshotRepository? pump = null,
+        IUploaderSnapshotRepository? uploader = null,
+        IDeviceStatusExtrasRepository? extras = null,
+        ISensorStateReportRepository? sensorState = null,
+        IStateSpanService? stateSpans = null,
+        IDeviceService? devices = null,
+        IAuditContext? audit = null,
+        ILoopClosedLoopStamper? closedLoop = null,
+        TimeProvider? time = null,
+        ILogger<DeviceStatusDecomposer>? logger = null) =>
+        new(
+            aps ?? Mock.Of<IApsSnapshotRepository>(),
+            pump ?? Mock.Of<IPumpSnapshotRepository>(),
+            uploader ?? Mock.Of<IUploaderSnapshotRepository>(),
+            extras ?? Mock.Of<IDeviceStatusExtrasRepository>(),
+            sensorState ?? Mock.Of<ISensorStateReportRepository>(),
+            stateSpans ?? NoStateSpans(),
+            devices ?? new UnresolvedDevices(),
+            audit ?? new TestAuditActor(),
+            closedLoop ?? Mock.Of<ILoopClosedLoopStamper>(),
+            time ?? TimeProvider.System,
+            logger ?? NullLogger<DeviceStatusDecomposer>.Instance);
+
+    private static IStateSpanService NoStateSpans()
+    {
+        var spans = new Mock<IStateSpanService>();
+        spans.Setup(s => s.GetAllCopiesAsync(
+                It.IsAny<StateSpanCategory>(), It.IsAny<DateTime>(), It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        return spans.Object;
+    }
+
+    /// <summary>
+    /// A decomposer over the real snapshot and extras repositories of <paramref name="contexts"/>, and
+    /// <paramref name="pump"/> in place of the real pump snapshot repository when given.
+    /// </summary>
+    public static DeviceStatusDecomposer Stored(
+        INocturneDbContextFactory contexts,
+        IAuditContext audit,
+        IStateSpanService? stateSpans = null,
+        IRecordChangePublisher? uploaderBroadcaster = null,
+        TimeProvider? time = null,
+        IPumpSnapshotRepository? pump = null) =>
+        Build(
+            aps: new ApsSnapshotRepository(contexts, audit, NullLogger<ApsSnapshotRepository>.Instance),
+            pump: pump ?? new PumpSnapshotRepository(contexts, audit, NullLogger<PumpSnapshotRepository>.Instance),
+            uploader: new UploaderSnapshotRepository(contexts, audit, NullLogger<UploaderSnapshotRepository>.Instance, uploaderBroadcaster),
+            extras: new DeviceStatusExtrasRepository(contexts, audit, NullLogger<DeviceStatusExtrasRepository>.Instance),
+            sensorState: new SensorStateReportRepository(contexts, audit, NullLogger<SensorStateReportRepository>.Instance),
+            stateSpans: stateSpans,
+            audit: audit,
+            time: time);
+
+    /// <summary>Uploads device statuses live through <see cref="Stored"/>, each call one upload.</summary>
+    public static Func<IReadOnlyList<DeviceStatus>, Task> StoredUploads(
+        INocturneDbContextFactory contexts, IAuditContext audit, IStateSpanService stateSpans, TimeProvider time)
+    {
+        var decomposer = Stored(contexts, audit, stateSpans: stateSpans, time: time);
+        return statuses => decomposer.DecomposeBatchAsync(statuses, null, WriteOrigin.Live);
+    }
+}

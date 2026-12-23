@@ -1,0 +1,348 @@
+using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.Entries;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
+using Nocturne.Core.Contracts.Treatments;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
+using Nocturne.Core.Oref;
+using Nocturne.Infrastructure.Data;
+using OrefModels = Nocturne.Core.Oref.Models;
+
+namespace Nocturne.API.Services.Glucose;
+
+/// <summary>
+/// <see cref="IPredictionService"/> implementation that calculates glucose predictions using oref
+/// algorithms. Fetches current CGM readings, treatments, and profile data, then invokes the oref
+/// IOB, COB, and determine-basal pipeline to produce prediction curves.
+/// </summary>
+/// <seealso cref="IPredictionService"/>
+public class PredictionService : IPredictionService
+{
+    private const double FallbackLowTarget = 100.0;
+    private const double FallbackHighTarget = 120.0;
+
+    /// <summary>The highest minimum insulin action time of oref's curves, in hours. oref raises a shorter time to the minimum of its curve.</summary>
+    private const double OrefMinimumDiaHours = 5.0;
+
+    private readonly IEntryService _entries;
+    private readonly ITreatmentService _treatments;
+    private readonly IIobCobReader _iobCob;
+    private readonly IIobCalculator _iobCalculator;
+    private readonly IBasalRateResolver _basalRate;
+    private readonly ISensitivityResolver _sensitivity;
+    private readonly ICarbRatioResolver _carbRatio;
+    private readonly ITargetRangeResolver _targetRange;
+    private readonly ITherapySettingsResolver _therapySettings;
+    private readonly IPatientInsulinRepository _insulins;
+    private readonly TimeProvider _time;
+    private readonly ILogger<PredictionService> _logger;
+
+    public PredictionService(
+        IEntryService entries,
+        ITreatmentService treatments,
+        IIobCobReader iobCob,
+        IIobCalculator iobCalculator,
+        IBasalRateResolver basalRate,
+        ISensitivityResolver sensitivity,
+        ICarbRatioResolver carbRatio,
+        ITargetRangeResolver targetRange,
+        ITherapySettingsResolver therapySettings,
+        IPatientInsulinRepository insulins,
+        TimeProvider timeProvider,
+        ILogger<PredictionService> logger)
+    {
+        _entries = entries;
+        _treatments = treatments;
+        _iobCob = iobCob;
+        _iobCalculator = iobCalculator;
+        _basalRate = basalRate;
+        _sensitivity = sensitivity;
+        _carbRatio = carbRatio;
+        _targetRange = targetRange;
+        _therapySettings = therapySettings;
+        _insulins = insulins;
+        _time = timeProvider;
+        _logger = logger;
+    }
+
+    /// <inheritdoc />
+    public async Task<GlucosePredictionResponse> GetPredictionsAsync(
+        string? profileId = null,
+        DateTimeOffset? asOf = null,
+        CancellationToken cancellationToken = default)
+    {
+        var now = asOf ?? _time.GetUtcNow();
+        var nowMills = now.ToUnixTimeMilliseconds();
+
+        var orefVersion = OrefVersion();
+        _logger.LogInformation("[Predictions] Oref library version: {Version}", orefVersion ?? "unavailable");
+
+        if (orefVersion is null)
+        {
+            throw new NoForecastToGiveException("The oref library is not available");
+        }
+
+        // Fetch recent glucose readings (last 10 entries at-or-before the anchor for delta
+        // calculation). ToMills bounds the query at the anchor so an as-of replay sees only
+        // readings the user would have had at that moment.
+        var glucoseEntries = await _entries.QueryEntriesAsync(
+            new EntryQuery { Type = "sgv", Count = 10, ToMills = nowMills },
+            cancellationToken);
+
+        if (!glucoseEntries.Any())
+        {
+            throw new NoForecastToGiveException("No glucose readings available for predictions");
+        }
+
+        // Convert to oref glucose readings
+        var orefGlucose = glucoseEntries
+            .Where(e => e.GlucoseMgdl() > 0)
+            .OrderByDescending(e => e.Mills)
+            .Select(e => new OrefModels.GlucoseReading
+            {
+                Sgv = e.GlucoseMgdl(),
+                Date = e.Mills,
+                Direction = e.Direction
+            })
+            .ToList();
+
+        if (!orefGlucose.Any())
+        {
+            throw new NoForecastToGiveException("No valid glucose readings available");
+        }
+
+        // Calculate glucose status (delta, avgdelta)
+        var glucoseStatus = CalculateGlucoseStatus(orefGlucose);
+        _logger.LogInformation("[Predictions] GlucoseStatus: glucose={Glucose}, delta={Delta}, status={HasStatus}",
+            glucoseStatus?.Glucose ?? 0, glucoseStatus?.Delta ?? 0, glucoseStatus != null);
+        if (glucoseStatus == null)
+        {
+            throw new NoForecastToGiveException("The glucose status could not be calculated");
+        }
+
+        // Fetch treatments in the 24h window ending at the anchor. 24h matches what
+        // SensorContextEnricher uses; oref discards entries beyond the insulin/carb tails
+        // internally, so the wider window is safe and keeps the as-of and live paths
+        // identically scoped.
+        var treatments = await _treatments.GetTreatmentsByRangeAsync(
+            fromMills: now.AddHours(-24).ToUnixTimeMilliseconds(),
+            toMills: nowMills,
+            cancellationToken);
+
+        var profile = await GetProfileAsync(profileId, nowMills, cancellationToken);
+        var hasCarbRatio = profile.CarbRatio is not null;
+
+        var orefTreatments = treatments
+            .Where(t => t.EventType != TreatmentTypes.TempBasal)
+            .Select(t => new OrefModels.OrefTreatment
+            {
+                EventType = t.EventType ?? "",
+                Mills = t.Mills,
+                Insulin = t.Insulin,
+                Carbs = hasCarbRatio ? t.Carbs : null,
+                Rate = t.DeliveredRate ?? t.Rate,
+                Duration = t.Duration ?? 0,
+            })
+            .ToList();
+        orefTreatments.AddRange(await DeliveredBasalAsync(profile, nowMills, cancellationToken));
+
+        var iobData = CalculateIob(profile, orefTreatments, now)
+            ?? throw new NoForecastToGiveException("oref could not calculate IOB, so there is no forecast");
+
+        double? cob = hasCarbRatio ? CalculateCob(profile, orefGlucose, orefTreatments, now)?.Cob ?? 0 : null;
+
+        // Current temp basal (simplified - no active temp)
+        var currentTemp = new OrefModels.CurrentTemp { Rate = profile.CurrentBasal, Duration = 0 };
+
+        // Get predictions — `now` anchors oref's determine-basal time reference so an
+        // as-of replay produces the forecast the user would have seen at that tick.
+        var predictions = GetPredictions(profile, glucoseStatus, iobData, currentTemp, now, cob ?? 0);
+
+        _logger.LogInformation(
+            "[Predictions] Result: HasPredictions={HasPredictions}, MainCurve={MainLength}, IobCurve={IobLength}, UamCurve={UamLength}, CobCurve={CobLength}, ZtCurve={ZtLength}",
+            predictions != null,
+            predictions?.PredictedBg?.Count ?? 0,
+            predictions?.PredBgsIob?.Count ?? 0,
+            predictions?.PredBgsUam?.Count ?? 0,
+            predictions?.PredBgsCob?.Count ?? 0,
+            predictions?.PredBgsZt?.Count ?? 0);
+
+        return new GlucosePredictionResponse
+        {
+            Timestamp = now,
+            CurrentBg = glucoseStatus.Glucose,
+            Delta = glucoseStatus.Delta,
+            EventualBg = predictions?.EventualBg ?? glucoseStatus.Glucose,
+            Iob = predictions?.Iob ?? iobData.Iob,
+            Cob = hasCarbRatio ? predictions?.Cob ?? cob : null,
+            CarbsNotCounted = !hasCarbRatio && treatments.Any(t => t.Carbs > 0),
+            SensitivityRatio = predictions?.SensitivityRatio,
+            IntervalMinutes = 5,
+            Algorithm = Nocturne.Core.Models.V4.AidAlgorithm.OpenAps,
+            Predictions = new PredictionCurves
+            {
+                Default = predictions?.PredictedBg,
+                IobOnly = predictions?.PredBgsIob,
+                Uam = predictions?.PredBgsUam,
+                Cob = hasCarbRatio ? predictions?.PredBgsCob : null,
+                ZeroTemp = predictions?.PredBgsZt
+            }
+        };
+    }
+
+    /// <summary>
+    /// The basal delivered up to <paramref name="nowMills"/>, as the steps basal IOB is worked out from. The window
+    /// decides which of two overlapping sources ranks first, so it is the one <see cref="IIobCobReader.ReadInputsAsync"/>
+    /// reads. A failed read throws, so no forecast is made without the basal.
+    /// </summary>
+    /// <remarks>
+    /// oref skips a record that started longer ago than its insulin action time, even one still running, so a long
+    /// piece handed over whole would lose the part that still acts.
+    /// </remarks>
+    private async Task<IEnumerable<OrefModels.OrefTreatment>> DeliveredBasalAsync(
+        OrefModels.OrefProfile profile, long nowMills, CancellationToken ct)
+    {
+        var inputs = await _iobCob.ReadInputsAsync(nowMills, ct);
+        var actingFrom = nowMills - (long)Math.Ceiling(Math.Max(profile.Dia, OrefMinimumDiaHours) * 3_600_000);
+        var steps = await _iobCalculator.NetBasalStepsAsync(
+            inputs.TempBasals, inputs.Suspensions, nowMills, actingFrom, ct);
+        return steps
+            .Select(step => new OrefModels.OrefTreatment
+            {
+                EventType = TreatmentTypes.TempBasal,
+                Mills = step.Start,
+                // Not the rate the pump ran at: oref subtracts CurrentBasal, the rate scheduled now, from every
+                // step, so this is the rate that leaves what was delivered above the schedule of its own time.
+                // It is below zero where more was withheld than is scheduled now.
+                Rate = profile.CurrentBasal + step.AboveSchedule,
+                Duration = step.Minutes,
+            });
+    }
+
+    /// <inheritdoc />
+    public async Task<MissingTherapySetting?> MissingSettingAsync(CancellationToken cancellationToken = default) =>
+        (await ReadForecastSettingsAsync(null, _time.GetUtcNow().ToUnixTimeMilliseconds(), cancellationToken)).Missing;
+
+    /// <summary>The settings every forecast needs, in force at <paramref name="nowMills"/>.</summary>
+    private readonly record struct ForecastSettings(double Dia, double Sensitivity, MissingTherapySetting? Missing);
+
+    /// <summary>
+    /// The insulin action time and sensitivity in force at <paramref name="nowMills"/>, or the first
+    /// of them that is not set. The one rule for which settings refuse a forecast, for
+    /// <see cref="GetProfileAsync"/> and <see cref="MissingSettingAsync"/> alike.
+    /// </summary>
+    private async Task<ForecastSettings> ReadForecastSettingsAsync(string? profileId, long nowMills, CancellationToken ct)
+    {
+        if (await _therapySettings.GetDIAAsync(nowMills, profileId, ct) is not { } dia)
+            return new ForecastSettings(0, 0, MissingTherapySetting.InsulinActionTime);
+        if (await _sensitivity.FindSensitivityAsync(nowMills, profileId, ct) is not { } sensitivity)
+            return new ForecastSettings(dia, 0, MissingTherapySetting.Sensitivity);
+        return new ForecastSettings(dia, sensitivity, null);
+    }
+
+    /// <summary>
+    /// Build an oref profile from V4 resolvers, anchored at <paramref name="nowMills"/> so
+    /// schedule-driven settings (basal, sensitivity, carb ratio, target) reflect the
+    /// active segment at that instant rather than at wall-clock now. The basal schedule is read whether
+    /// or not therapy settings exist, as live IOB reads it. Where no basal
+    /// schedule is in force the current basal is 0, so a zero temp withholds nothing and the zero-temp
+    /// curve follows the IOB curve. With no insulin action time or no sensitivity set there is no
+    /// forecast, so it throws <see cref="NoForecastException"/>. With no carb ratio the profile carries
+    /// none. A store failure reading the profile throws a plain <see cref="InvalidOperationException"/>,
+    /// which is a defect and not a "no forecast" refusal: the controller does not answer it as a 404.
+    /// </summary>
+    private async Task<OrefModels.OrefProfile> GetProfileAsync(
+        string? profileId, long nowMills, CancellationToken cancellationToken)
+    {
+        // Resolve insulin pharmacokinetics from active bolus insulin
+        var bolusInsulin = await ResolveBolusInsulinAsync();
+        var peak = bolusInsulin is { Peak: > 0 } ? bolusInsulin.Peak : (int?)null;
+        var curve = bolusInsulin?.Curve;
+        var carbRatio = await _carbRatio.GetCarbRatioAsync(nowMills, profileId, cancellationToken);
+
+        try
+        {
+            var (dia, sens) = await ReadForecastSettingsAsync(profileId, nowMills, cancellationToken) switch
+            {
+                { Missing: { } missing } => throw new NoForecastException(
+                    missing, $"No forecast: {EnumWireNames<MissingTherapySetting>.Of(missing)} is not set."),
+                var read => (read.Dia, read.Sensitivity),
+            };
+            var basal = await _basalRate.GetBasalRateAsync(nowMills, profileId, cancellationToken);
+
+            var hasTherapySettings = await _therapySettings.HasDataAsync(cancellationToken);
+            var minBg = hasTherapySettings
+                ? await _targetRange.GetLowBGTargetAsync(nowMills, profileId, cancellationToken)
+                : FallbackLowTarget;
+            var maxBg = hasTherapySettings
+                ? await _targetRange.GetHighBGTargetAsync(nowMills, profileId, cancellationToken)
+                : FallbackHighTarget;
+
+            var orefProfile = new OrefModels.OrefProfile
+            {
+                Dia = dia,
+                CurrentBasal = basal ?? 0,
+                Sens = sens,
+                CarbRatio = carbRatio,
+                MinBg = minBg,
+                MaxBg = maxBg,
+                MaxIob = 10.0,
+                MaxBasal = 4.0,
+                MaxDailyBasal = 2.0
+            };
+
+            if (curve != null) orefProfile.Curve = curve;
+            if (peak.HasValue) orefProfile.Peak = peak.Value;
+
+            return orefProfile;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogProfileFailure(ex);
+            throw new InvalidOperationException("The profile could not be read, so there is no forecast.", ex);
+        }
+    }
+
+    private void LogProfileFailure(Exception ex) =>
+        _logger.LogWarning(ex, "Failed to resolve profile from V4 resolvers, so there is no forecast");
+
+    private async Task<Core.Models.V4.PatientInsulin?> ResolveBolusInsulinAsync()
+    {
+        try
+        {
+            return await _insulins.GetPrimaryBolusInsulinAsync();
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogInsulinFallback(ex);
+        }
+
+        return null;
+    }
+
+    private void LogInsulinFallback(Exception ex) =>
+        _logger.LogWarning(ex, "Failed to resolve primary bolus insulin, falling back to defaults");
+
+    /// <summary>
+    /// The loaded oref library's version, or null when it is not loaded. A seam over the static
+    /// native calls, so tests hold whether or not the library is present.
+    /// </summary>
+    internal virtual string? OrefVersion() => OrefService.IsAvailable() ? OrefService.GetVersion() : null;
+
+    internal virtual OrefModels.GlucoseStatus? CalculateGlucoseStatus(IEnumerable<OrefModels.GlucoseReading> readings) =>
+        OrefService.CalculateGlucoseStatus(readings);
+
+    internal virtual OrefModels.IobData? CalculateIob(
+        OrefModels.OrefProfile profile, List<OrefModels.OrefTreatment> treatments, DateTimeOffset now) =>
+        OrefService.CalculateIob(profile, treatments, now);
+
+    internal virtual OrefModels.CobResult? CalculateCob(
+        OrefModels.OrefProfile profile, List<OrefModels.GlucoseReading> glucose,
+        List<OrefModels.OrefTreatment> treatments, DateTimeOffset now) =>
+        OrefService.CalculateCob(profile, glucose, treatments, now);
+
+    internal virtual GlucosePredictions? GetPredictions(
+        OrefModels.OrefProfile profile, OrefModels.GlucoseStatus glucoseStatus, OrefModels.IobData iobData,
+        OrefModels.CurrentTemp currentTemp, DateTimeOffset now, double cob) =>
+        OrefService.GetPredictions(profile, glucoseStatus, iobData, currentTemp, now, autosensRatio: 1.0, cob: cob);
+}

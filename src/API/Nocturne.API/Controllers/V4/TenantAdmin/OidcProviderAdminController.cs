@@ -1,0 +1,436 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using OpenApi.Remote.Attributes;
+using Nocturne.API.Authorization;
+using Nocturne.API.Extensions;
+using Nocturne.Core.Contracts.Auth;
+using Nocturne.Core.Models.Authorization;
+
+namespace Nocturne.API.Controllers.V4.TenantAdmin;
+
+/// <summary>
+/// OIDC sign-in providers for the instance. Create, read, update, delete, enable, disable and test providers.
+/// </summary>
+/// <remarks>
+/// Allows platform administrators to register, update, and remove OIDC providers (Google,
+/// Microsoft, custom IdPs) that are presented on the login page. Only users with the
+/// <c>platform_admin</c> role may access these endpoints. Endpoints are allowed during
+/// initial setup (<see cref="AllowDuringSetupAttribute"/>) so that an admin can configure
+/// a provider before any passkeys exist.
+/// </remarks>
+[ApiController]
+[System.ComponentModel.DisplayName("OIDC Providers")]
+[Tags("TenantAdmin")]
+[Route("api/v4/admin/oidc-providers")]
+[Produces("application/json")]
+[Authorize(Roles = "platform_admin")]
+[AllowDuringSetup]
+public class OidcProviderAdminController : ControllerBase
+{
+    private readonly IOidcProviderService _providerService;
+    private readonly ISubjectRepository _subjects;
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ILogger<OidcProviderAdminController> _logger;
+
+    public OidcProviderAdminController(
+        IOidcProviderService providerService,
+        ISubjectRepository subjects,
+        IHttpClientFactory httpClientFactory,
+        ILogger<OidcProviderAdminController> logger)
+    {
+        _logger = logger;
+        _providerService = providerService;
+        _subjects = subjects ?? throw new ArgumentNullException(nameof(subjects));
+        _httpClientFactory = httpClientFactory;
+    }
+
+    [HttpGet]
+    [RemoteQuery]
+    [ProducesResponseType(typeof(List<OidcProviderResponse>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetAll()
+    {
+        var providers = await _providerService.GetAllProvidersAsync();
+        return Ok(providers.Select(OidcProviderResponse.FromDomain).ToList());
+    }
+
+    [HttpPost]
+    [RemoteCommand(Invalidates = ["GetAll"])]
+    [ProducesResponseType(typeof(OidcProviderResponse), StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> Create([FromBody] CreateOidcProviderRequest request)
+    {
+        if (RefuseWhileConfigManaged() is { } refusal) return refusal;
+
+        var provider = new OidcProvider
+        {
+            Id = Guid.CreateVersion7(),
+            Name = request.Name,
+            ProviderType = request.ProviderType,
+            OAuth2 = request.OAuth2,
+            Apple = request.Apple,
+            IssuerUrl = request.IssuerUrl,
+            ClientId = request.ClientId,
+            ClientSecret = request.ClientSecret,
+            // Null scopes are filled with the protocol's defaults by the provider service.
+            Scopes = request.Scopes ?? [],
+            ClaimMappings = request.ClaimMappings ?? new(),
+            DefaultRoles = request.DefaultRoles ?? ["readable"],
+            IsEnabled = request.IsEnabled,
+            DisplayOrder = request.DisplayOrder,
+            Icon = request.Icon,
+            ButtonColor = request.ButtonColor,
+            TrustEmailForAccountMatching =
+                request.TrustEmailForAccountMatching ?? OidcEmailTrust.IsTrustedByDefault(request.IssuerUrl),
+        };
+
+        var created = await _providerService.CreateProviderAsync(provider);
+        return CreatedAtAction(nameof(GetById), new { id = created.Id }, OidcProviderResponse.FromDomain(created));
+    }
+
+    /// <inheritdoc cref="IOidcProviderService.IsConfigManaged"/>
+    [HttpGet("config-managed")]
+    [RemoteQuery]
+    [ProducesResponseType(typeof(ConfigManagedResponse), StatusCodes.Status200OK)]
+    public IActionResult GetConfigManaged()
+        => Ok(new ConfigManagedResponse(_providerService.IsConfigManaged));
+
+    [HttpGet("{id:guid}")]
+    [RemoteQuery]
+    [ProducesResponseType(typeof(OidcProviderResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetById(Guid id)
+    {
+        var provider = await _providerService.GetProviderByIdAsync(id);
+        return provider is null or { IsNocturneRelay: true } ? NotFound() : Ok(OidcProviderResponse.FromDomain(provider));
+    }
+
+    [HttpPut("{id:guid}")]
+    [RemoteCommand(Invalidates = ["GetAll"])]
+    [ProducesResponseType(typeof(OidcProviderResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> Update(
+        Guid id, [FromBody] UpdateOidcProviderRequest request, [FromQuery] bool force = false)
+    {
+        if (RefuseWhileConfigManaged() is { } refusal) return refusal;
+
+        var existing = await _providerService.GetProviderByIdAsync(id);
+        if (existing is null or { IsNocturneRelay: true }) return NotFound();
+
+        if (existing.IsEnabled && !request.IsEnabled && !force)
+        {
+            var conflict = await CheckWouldLockOutUsersAsync(id, disable: true);
+            if (conflict is not null) return conflict;
+        }
+
+        existing.Name = request.Name;
+        existing.ProviderType = request.ProviderType;
+        existing.OAuth2 = request.OAuth2;
+        existing.Apple = request.Apple;
+        var sameIssuer = string.Equals(
+            OidcIssuer.Stored(existing.IssuerUrl), OidcIssuer.Stored(request.IssuerUrl), StringComparison.OrdinalIgnoreCase);
+        existing.IssuerUrl = request.IssuerUrl;
+        existing.ClientId = request.ClientId;
+        if (request.ClientSecret is not null)
+            existing.ClientSecret = request.ClientSecret;
+        existing.Scopes = request.Scopes ?? existing.Scopes;
+        existing.ClaimMappings = request.ClaimMappings ?? existing.ClaimMappings;
+        existing.DefaultRoles = request.DefaultRoles ?? existing.DefaultRoles;
+        existing.IsEnabled = request.IsEnabled;
+        existing.DisplayOrder = request.DisplayOrder;
+        existing.Icon = request.Icon;
+        existing.ButtonColor = request.ButtonColor;
+        existing.TrustEmailForAccountMatching =
+            request.TrustEmailForAccountMatching
+            ?? (sameIssuer ? existing.TrustEmailForAccountMatching : OidcEmailTrust.IsTrustedByDefault(request.IssuerUrl));
+
+        var updated = await _providerService.UpdateProviderAsync(existing);
+        return updated is null ? NotFound() : Ok(OidcProviderResponse.FromDomain(updated));
+    }
+
+    [HttpDelete("{id:guid}")]
+    [RemoteCommand(Invalidates = ["GetAll"])]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> Delete(Guid id, [FromQuery] bool force = false)
+    {
+        if (RefuseWhileConfigManaged() is { } refusal) return refusal;
+
+        if (!force)
+        {
+            var conflict = await CheckWouldLockOutUsersAsync(id, disable: false);
+            if (conflict is not null) return conflict;
+        }
+
+        var deleted = await _providerService.DeleteProviderAsync(id);
+        return deleted ? NoContent() : NotFound();
+    }
+
+    /// <inheritdoc cref="IOidcProviderService.EnableProviderAsync"/>
+    [HttpPost("{id:guid}/enable")]
+    [RemoteCommand(Invalidates = ["GetAll"])]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> Enable(Guid id)
+    {
+        if (RefuseWhileConfigManaged() is { } refusal) return refusal;
+
+        var enabled = await _providerService.EnableProviderAsync(id);
+        return enabled ? NoContent() : NotFound();
+    }
+
+    /// <inheritdoc cref="IOidcProviderService.DisableProviderAsync"/>
+    [HttpPost("{id:guid}/disable")]
+    [RemoteCommand(Invalidates = ["GetAll"])]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> Disable(Guid id, [FromQuery] bool force = false)
+    {
+        if (RefuseWhileConfigManaged() is { } refusal) return refusal;
+
+        if (!force)
+        {
+            var conflict = await CheckWouldLockOutUsersAsync(id, disable: true);
+            if (conflict is not null) return conflict;
+        }
+
+        var disabled = await _providerService.DisableProviderAsync(id);
+        return disabled ? NoContent() : NotFound();
+    }
+
+    /// <inheritdoc cref="IOidcProviderService.TestProviderAsync"/>
+    [HttpPost("{id:guid}/test")]
+    [RemoteCommand]
+    [ProducesResponseType(typeof(OidcProviderTestResult), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> TestExisting(Guid id)
+    {
+        var provider = await _providerService.GetProviderByIdAsync(id);
+        if (provider is null or { IsNocturneRelay: true }) return NotFound();
+
+        var result = await _providerService.TestProviderAsync(id);
+        return Ok(result);
+    }
+
+    [HttpPost("test")]
+    [RemoteCommand]
+    [ProducesResponseType(typeof(OidcProviderTestResult), StatusCodes.Status200OK)]
+    public async Task<IActionResult> TestUnsaved([FromBody] TestProviderRequest request)
+    {
+        var sw = Stopwatch.StartNew();
+        var result = new OidcProviderTestResult();
+
+        try
+        {
+            var discoveryUrl = OidcIssuer.Stored(request.IssuerUrl) + "/.well-known/openid-configuration";
+
+            // Named, not the unnamed default, which carries no address policy.
+            var httpClient = _httpClientFactory.CreateClient("OidcProvider");
+            httpClient.Timeout = TimeSpan.FromSeconds(10);
+
+            var response = await httpClient.GetAsync(discoveryUrl);
+            sw.Stop();
+            result.ResponseTime = sw.Elapsed;
+
+            if (!response.IsSuccessStatusCode)
+            {
+                result.Success = false;
+                result.Error = $"Discovery document returned HTTP {(int)response.StatusCode}";
+                return Ok(result);
+            }
+
+            var json = await response.Content.ReadAsStringAsync();
+            var doc = JsonSerializer.Deserialize<JsonElement>(json);
+
+            result.Success = true;
+            result.DiscoveryDocument = new OidcDiscoveryDocument
+            {
+                Issuer = doc.TryGetProperty("issuer", out var issuer) ? issuer.GetString() ?? "" : "",
+                AuthorizationEndpoint = doc.TryGetProperty("authorization_endpoint", out var authEp) ? authEp.GetString() ?? "" : "",
+                TokenEndpoint = doc.TryGetProperty("token_endpoint", out var tokenEp) ? tokenEp.GetString() ?? "" : "",
+                UserInfoEndpoint = doc.TryGetProperty("userinfo_endpoint", out var userInfoEp) ? userInfoEp.GetString() : null,
+                EndSessionEndpoint = doc.TryGetProperty("end_session_endpoint", out var endSessionEp) ? endSessionEp.GetString() : null,
+                JwksUri = doc.TryGetProperty("jwks_uri", out var jwks) ? jwks.GetString() ?? "" : ""
+            };
+
+            if (string.IsNullOrEmpty(result.DiscoveryDocument.AuthorizationEndpoint))
+                result.Warnings.Add("Discovery document is missing authorization_endpoint");
+            if (string.IsNullOrEmpty(result.DiscoveryDocument.TokenEndpoint))
+                result.Warnings.Add("Discovery document is missing token_endpoint");
+            if (string.IsNullOrEmpty(result.DiscoveryDocument.JwksUri))
+                result.Warnings.Add("Discovery document is missing jwks_uri");
+        }
+        catch (TaskCanceledException)
+        {
+            sw.Stop();
+            result.ResponseTime = sw.Elapsed;
+            result.Success = false;
+            result.Error = "Connection timed out after 10 seconds";
+        }
+        catch (HttpRequestException ex)
+        {
+            sw.Stop();
+            result.ResponseTime = sw.Elapsed;
+            result.Success = false;
+            result.Error = "The provider could not be reached.";
+            _logger.LogWarning(ex, "Could not reach the discovery document of OIDC provider {Issuer}", request.IssuerUrl);
+        }
+
+        return Ok(result);
+    }
+
+    /// <summary>The problem code of the refusal of a write while the providers come from configuration.</summary>
+    public const string ConfigManagedCode = "oidc_provider_config_managed";
+
+    /// <summary>
+    /// Refuses with 409 while <see cref="IOidcProviderService.IsConfigManaged"/>: the next start's sync
+    /// owns those rows, and a write would be overwritten or, for an update, store the configured secret.
+    /// Returns <see langword="null"/> otherwise.
+    /// </summary>
+    private ObjectResult? RefuseWhileConfigManaged() =>
+        _providerService.IsConfigManaged
+            ? this.ProblemWithCode(
+                ConfigManagedCode,
+                "Identity providers come from configuration, so they are changed there.",
+                StatusCodes.Status409Conflict,
+                "Conflict")
+            : null;
+
+    /// <summary>The code of the refusal that leaves accounts able to sign in only through Nocturne Relay.</summary>
+    public const string WouldLeaveRelayOnlyCode = "would_leave_relay_only";
+
+    /// <summary>
+    /// Refuses with 409 when deleting or disabling the provider would leave any account unable to
+    /// sign in (<see cref="ISubjectRepository.CountStrandedByProviderAsync"/>), or, with
+    /// <c>would_leave_relay_only</c>, able to sign in only through Nocturne Relay
+    /// (<see cref="ISubjectRepository.CountLeftOnRelayByProviderAsync"/>), which stops when its plan
+    /// ends. Returns <see langword="null"/> when the operation does neither.
+    /// </summary>
+    /// <remarks>
+    /// The caller can pass <c>force</c> to go ahead anyway, e.g. to switch off a compromised
+    /// provider. The stranded members then recover through a recovery code from an administrator
+    /// (<see cref="Identity.MemberRecoveryController.IssueRecoveryCode"/>), or, when no administrator
+    /// can sign in and the site is in recovery mode, from the operator
+    /// (<see cref="PlatformAdmin.TenantController.IssueRecoveryCode"/>).
+    /// </remarks>
+    private async Task<IActionResult?> CheckWouldLockOutUsersAsync(Guid providerId, bool disable)
+    {
+        var strandedCount = await _subjects.CountStrandedByProviderAsync(providerId, HttpContext.RequestAborted);
+        var action = disable ? "Disabling" : "Deleting";
+
+        if (strandedCount == 0)
+        {
+            var relayOnlyCount = await _subjects.CountLeftOnRelayByProviderAsync(providerId, HttpContext.RequestAborted);
+            if (relayOnlyCount == 0)
+                return null;
+
+            var relayRefusal = this.ProblemWithCode(
+                WouldLeaveRelayOnlyCode,
+                $"{action} this provider would leave {relayOnlyCount} user(s) able to sign in only through Nocturne Relay. "
+                    + "When the relay stops, they cannot sign in.",
+                StatusCodes.Status409Conflict,
+                "Conflict");
+            ((ProblemDetails)relayRefusal.Value!).Extensions["affectedUserCount"] = relayOnlyCount;
+            return relayRefusal;
+        }
+
+        var refusal = this.ProblemWithCode(
+            "would_lock_out_users",
+            $"{action} this provider would leave accounts with no way to sign in. "
+                + $"{strandedCount} user(s) sign in only through this provider and would be locked out.",
+            StatusCodes.Status409Conflict,
+            "Conflict");
+        ((ProblemDetails)refusal.Value!).Extensions["affectedUserCount"] = strandedCount;
+        return refusal;
+    }
+}
+
+// --- DTOs ---
+
+public record CreateOidcProviderRequest(
+    string Name,
+    string IssuerUrl,
+    string ClientId,
+    string? ClientSecret = null,
+    List<string>? Scopes = null,
+    Dictionary<string, string>? ClaimMappings = null,
+    List<string>? DefaultRoles = null,
+    bool IsEnabled = true,
+    int DisplayOrder = 0,
+    string? Icon = null,
+    string? ButtonColor = null,
+    OidcProviderType ProviderType = OidcProviderType.Oidc,
+    OAuth2ProviderSettings? OAuth2 = null,
+    AppleProviderSettings? Apple = null,
+    bool? TrustEmailForAccountMatching = null);
+
+/// <param name="TrustEmailForAccountMatching">
+/// Null keeps the stored setting, or takes the default of a new <paramref name="IssuerUrl"/>: the
+/// stored one was chosen for the old issuer.
+/// </param>
+public record UpdateOidcProviderRequest(
+    string Name,
+    string IssuerUrl,
+    string ClientId,
+    string? ClientSecret = null,
+    List<string>? Scopes = null,
+    Dictionary<string, string>? ClaimMappings = null,
+    List<string>? DefaultRoles = null,
+    bool IsEnabled = true,
+    int DisplayOrder = 0,
+    string? Icon = null,
+    string? ButtonColor = null,
+    OidcProviderType ProviderType = OidcProviderType.Oidc,
+    OAuth2ProviderSettings? OAuth2 = null,
+    AppleProviderSettings? Apple = null,
+    bool? TrustEmailForAccountMatching = null);
+
+public record OidcProviderResponse(
+    Guid Id,
+    string Name,
+    string IssuerUrl,
+    string ClientId,
+    bool HasSecret,
+    List<string> Scopes,
+    Dictionary<string, string> ClaimMappings,
+    List<string> DefaultRoles,
+    bool IsEnabled,
+    int DisplayOrder,
+    string? Icon,
+    string? ButtonColor,
+    OidcProviderType ProviderType,
+    OAuth2ProviderSettings? OAuth2,
+    AppleProviderSettings? Apple,
+    bool TrustEmailForAccountMatching)
+{
+    public static OidcProviderResponse FromDomain(OidcProvider p) => new(
+        p.Id,
+        p.Name,
+        p.IssuerUrl,
+        p.ClientId,
+        HasSecret: !string.IsNullOrEmpty(p.ClientSecret),
+        p.Scopes,
+        p.ClaimMappings,
+        p.DefaultRoles,
+        p.IsEnabled,
+        p.DisplayOrder,
+        p.Icon,
+        p.ButtonColor,
+        p.ProviderType,
+        p.OAuth2,
+        p.Apple,
+        p.TrustEmailForAccountMatching);
+}
+
+public record ConfigManagedResponse(bool IsConfigManaged);
+
+public record TestProviderRequest(
+    string IssuerUrl,
+    string? ClientId = null,
+    string? ClientSecret = null);

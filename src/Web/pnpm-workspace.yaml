@@ -1,0 +1,108 @@
+packages:
+  - "packages/*"
+  # The catalogues and loaders wuchale writes; the app reaches them as @nocturne/translations.
+  - "locales"
+  # The watercolour library, ryceg/water-ui vendored as a squashed git subtree. Not a submodule: git
+  # refuses to remove a worktree that ever initialized one without --force. Its wasm is not committed;
+  # without `pnpm --filter water-ui build:wasm` the artwork shows its baked stills. Change it upstream,
+  # then, from the repository root:
+  #   git subtree pull --prefix=src/Web/vendor/water-ui https://github.com/ryceg/water-ui.git main --squash
+  # The pull finds the last import by the git-subtree-dir commit in the history, so merge the pull
+  # request with a merge commit: a squash merge drops that commit, and the next pull fails or takes a
+  # wrong base. An edit made here reaches a branch upstream only with `git subtree push`.
+  - "vendor/water-ui/packages/water-ui"
+
+enableGlobalVirtualStore: true
+
+# Build-script approval. pnpm v11+ gates dependency build scripts on `allowBuilds` (a per-package
+# boolean map) and will block `pnpm install` — exiting non-zero — until each is explicitly set,
+# which in turn breaks the API project's post-build codegen target (`pnpm run generate-zod-schemas`).
+# `onlyBuiltDependencies` is the equivalent allow-list honoured by pnpm 9/10 (engines allows >=9),
+# kept here for compatibility. Keep the two lists in sync.
+allowBuilds:
+  "@tailwindcss/oxide": true
+  esbuild: true
+  protobufjs: true
+  sharp: true
+
+onlyBuiltDependencies:
+  - "@tailwindcss/oxide"
+  - esbuild
+  - protobufjs
+  - sharp
+
+# bits-ui's Command reads its root ref on a tick scheduled while the palette tears down, when
+# Svelte answers the destroyed binding with an internal Symbol; the upstream guard is `if (!node)`,
+# so it calls querySelectorAll on the Symbol and rejects. The patch narrows the guard to Element.
+# Unfixed upstream as of 2.22.0; drop the patch once bits-ui guards it.
+# SignalR 8.0.17 throws from onclose when a transport closes before start resumes.
+# Cover both Node CJS and bundler ESM entry points; remove after an upstream fix.
+# layerchart spreads options that are not attributes onto the elements it renders: a data-mode
+# Circle writes its whole `data` array onto every circle (O(n^2) string building, 5 MB of markup
+# for two days of readings), the chart root gets every chart option. Drop with the release that
+# carries techniq/layerchart#977 (still open at 2.15.0).
+patchedDependencies:
+  "@microsoft/signalr@8.0.17": patches/@microsoft__signalr@8.0.17.patch
+  "bits-ui@2.18.2": patches/bits-ui@2.18.2.patch
+  "layerchart@2.15.0": patches/layerchart@2.15.0.patch
+  pofile@1.1.4: patches/pofile@1.1.4.patch
+
+# Migrated from the package.json "pnpm" field, which pnpm v11+ no longer reads.
+overrides:
+  # Pinned exactly, not as a range. A range override still lets pnpm keep several satisfying
+  # copies side by side (this tree had 5.45.2, 5.50.0 and 5.55.5 at once), and svelte's `Snippet`
+  # is branded with a `unique symbol` declared per copy. Two copies in one type-check program
+  # therefore make every snippet-to-snippet assignment fail with "Two different types with this
+  # name exist, but they are unrelated" — 20 such errors in one package's dialogs alone, and the
+  # same trap for anything consuming these packages by path. One copy, one brand.
+  svelte: "5.61.1"
+
+packageExtensions:
+  tiptap-extension-auto-joiner:
+    peerDependencies:
+      "@tiptap/core": "*"
+      "@tiptap/pm": "*"
+  "@microsoft/signalr":
+    dependencies:
+      tough-cookie: "*"
+  # The packages below import these in their shipped .d.ts (and vaul-svelte at runtime too) but
+  # declare them only as devDependencies, or not at all. Under the global virtual store a package
+  # resolves only what it declares, so each import is "Cannot find module" and the types that
+  # depend on it silently degrade to `any` in every consumer.
+  bits-ui:
+    dependencies:
+      csstype: "~3.1.3"
+  svelte-toolbelt:
+    dependencies:
+      csstype: "~3.1.3"
+  vaul-svelte:
+    peerDependencies:
+      bits-ui: "^2.0.0"
+  layerchart:
+    dependencies:
+      "@types/d3-array": "^3.2.1"
+      "@types/d3-delaunay": "^6.0.4"
+      "@types/d3-geo": "^3.1.0"
+      "@types/d3-hierarchy": "^3.1.7"
+      "@types/d3-path": "^3.1.0"
+      "@types/d3-sankey": "^0.12.4"
+      "@types/d3-scale": "^4.0.8"
+      "@types/d3-shape": "^3.1.6"
+      "@types/d3-time": "^3.0.3"
+  "@layerstack/utils":
+    dependencies:
+      "@types/d3-time": "^3.0.3"
+  "@tiptap/extension-list":
+    dependencies:
+      prosemirror-model: "^1.22.1"
+  remark-parse:
+    dependencies:
+      vfile: "^6.0.0"
+  remark-html:
+    dependencies:
+      vfile: "^6.0.0"
+
+# pnpm rejects a lockfile entry published within the last day. An entry skips that check for
+# one exact version and ends with the date that version was published, as `# published YYYY-MM-DD`.
+# MinimumReleaseAgeExcludeGuardTests fails once the date is more than three days old: drop the entry.
+minimumReleaseAgeExclude:

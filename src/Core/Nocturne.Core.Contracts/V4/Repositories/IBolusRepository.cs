@@ -1,0 +1,102 @@
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+using Nocturne.Core.Contracts.V4;
+
+namespace Nocturne.Core.Contracts.V4.Repositories;
+
+/// <summary>
+/// Repository for <see cref="Bolus"/> records representing delivered insulin doses.
+/// </summary>
+/// <remarks>
+/// Extends <see cref="IV4Repository{T}"/> with bolus-specific filtering by <see cref="BolusKind"/>.
+/// </remarks>
+/// <seealso cref="Bolus"/>
+/// <seealso cref="BolusKind"/>
+/// <seealso cref="IBolusCalculationRepository"/>
+/// <seealso cref="IV4Repository{T}"/>
+public interface IBolusRepository
+    : ILegacyKeyedRepository<Bolus>, IDeviceAttributedRepository<Bolus>, ISyncKeyedRepository<Bolus>
+{
+    /// <summary>
+    /// Retrieve a page of <see cref="Bolus"/> records filtered by time range, device, source, origin, and kind.
+    /// </summary>
+    /// <param name="from">Inclusive start of the time window, or <c>null</c> for no lower bound.</param>
+    /// <param name="to">Inclusive end of the time window, or <c>null</c> for no upper bound.</param>
+    /// <param name="device">Optional device identifier filter.</param>
+    /// <param name="source">Optional data source filter.</param>
+    /// <param name="limit">Maximum number of records to return (default 100).</param>
+    /// <param name="offset">Number of records to skip for pagination (default 0).</param>
+    /// <param name="descending">When <c>true</c>, results are ordered newest-first (default).</param>
+    /// <param name="kind">Optional <see cref="BolusKind"/> filter (e.g., Manual, SMB, Extended).</param>
+    Task<IEnumerable<Bolus>> GetAsync(
+        DateTime? from,
+        DateTime? to,
+        string? device,
+        string? source,
+        int limit = 100,
+        int offset = 0,
+        bool descending = true,
+        BolusKind? kind = null,
+        DateTime? afterTimestamp = null,
+        Guid? afterId = null,
+        CancellationToken ct = default
+    );
+
+    /// <summary>
+    /// When each <see cref="BolusKind.Algorithm"/> bolus in [<paramref name="from"/>, <paramref name="to"/>] was given,
+    /// oldest first, of <paramref name="dataSources"/> or of all when null.
+    /// </summary>
+    Task<IEnumerable<DateTime>> GetAlgorithmTimesAsync(
+        DateTime from, DateTime to, IReadOnlyCollection<string>? dataSources, CancellationToken ct = default);
+
+    // Explicit base-interface bridge — delegates to the extended overload
+    Task<IEnumerable<Bolus>> IV4Repository<Bolus>.GetAsync(
+        DateTime? from, DateTime? to, string? device, string? source,
+        int limit, int offset, bool descending, CancellationToken ct)
+        => GetAsync(from, to, device, source, limit, offset, descending, null, null, null, ct);
+
+    /// <summary>Delete <see cref="Bolus"/> records matching the given data source and sync identifier.</summary>
+    /// <param name="dataSource">The external data source name.</param>
+    /// <param name="syncIdentifier">The external sync identifier (e.g., UUID from the uploading system).</param>
+    /// <returns>Number of records deleted.</returns>
+    Task<int> DeleteBySyncIdentifierAsync(string dataSource, string syncIdentifier, WriteOrigin origin, CancellationToken ct = default);
+
+    /// <summary>
+    /// Retrieve the timestamp of the most recently stored <see cref="Bolus"/>, optionally scoped to a data source.
+    /// </summary>
+    /// <remarks>Used by connectors to resume per-source sync without re-fetching already-stored data.</remarks>
+    /// <param name="source">Optional data source filter. Pass <c>null</c> to search across all sources.</param>
+    /// <param name="notAfter">Records dated later are not read (<see cref="DeviceClockSkew.LatestCredible"/>).</param>
+    /// <param name="ct">Cancels the read.</param>
+    Task<DateTime?> GetLatestTimestampAsync(string? source, DateTime notAfter, CancellationToken ct = default);
+
+    /// <summary>Every <see cref="Bolus"/> sharing one of <paramref name="correlationIds"/>, in one query.</summary>
+    Task<IEnumerable<Bolus>> GetByCorrelationIdsAsync(
+        IEnumerable<Guid> correlationIds,
+        CancellationToken ct = default
+    );
+
+    /// <summary>Retrieve all <see cref="Bolus"/> records sharing the same correlation identifier.</summary>
+    /// <param name="correlationId">Correlation ID linking a bolus to its wizard calculation or meal.</param>
+    Task<IEnumerable<Bolus>> GetByCorrelationIdAsync(
+        Guid correlationId,
+        CancellationToken ct = default
+    );
+
+    /// <summary>
+    /// The correlation identifier of the live bolus holding <paramref name="dataSource"/> and
+    /// <paramref name="syncIdentifier"/>, or null when none does or it carries none. The bolus is
+    /// found whether or not the caller's history clamp shows it, as the sync-key upsert finds it.
+    /// </summary>
+    Task<SyncKeyCorrelation?> GetCorrelationIdBySyncKeyAsync(
+        string dataSource,
+        string syncIdentifier,
+        CancellationToken ct = default
+    );
+}
+
+/// <summary>
+/// The correlation id a stored bolus holds, and whether the caller's history clamp hides the bolus. The
+/// id of a hidden bolus is not the caller's to read: it may only be written onto the bolus's group.
+/// </summary>
+public sealed record SyncKeyCorrelation(Guid CorrelationId, bool Hidden);

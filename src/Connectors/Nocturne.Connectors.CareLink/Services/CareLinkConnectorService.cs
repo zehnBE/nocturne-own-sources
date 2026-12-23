@@ -1,0 +1,961 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Nocturne.Connectors.CareLink.Configurations;
+using Nocturne.Connectors.CareLink.Mappers;
+using Nocturne.Connectors.CareLink.Models;
+using Nocturne.Connectors.CareLink.Utilities;
+using Nocturne.Connectors.Core.Extensions;
+using Nocturne.Connectors.Core.Interfaces;
+using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Core.Services;
+using Nocturne.Connectors.Core.Utilities;
+using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
+using Nocturne.Core.Contracts.Timezones;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Models.Connectors;
+using Nocturne.Core.Models;
+
+namespace Nocturne.Connectors.CareLink.Services;
+
+/// <summary>
+///     Connector service for Medtronic CareLink data.
+///     Supports both patient and care-partner roles, tries BLE/SIMPLERA monitor path
+///     before falling back to the legacy connect endpoint.
+/// </summary>
+public class CareLinkConnectorService
+    : TokenConnectorService<CareLinkConnectorConfiguration, CareLinkAuthTokenProvider>
+{
+    private readonly IConnectorConfigurationService _configService;
+    private readonly ITimezoneTimelineService? _timezoneTimelineService;
+    private readonly ITherapySettingsResolver? _therapySettings;
+    private readonly CareLinkSensorGlucoseMapper _sgMapper;
+
+    private string? _cachedBleVersion;
+    private string? _initialRefreshToken;
+    private TokenSession? _session;
+
+    public CareLinkConnectorService(
+        HttpClient httpClient,
+        IConnectorServerResolver<CareLinkConnectorConfiguration> serverResolver,
+        CareLinkAuthTokenProvider tokenProvider,
+        [FromKeyedServices(ConnectorServiceKeys.Configuration)] IConnectorConfigurationService configService,
+        ILogger<CareLinkConnectorService> logger,
+        IRetryDelayStrategy retryDelayStrategy,
+        TimeProvider timeProvider,
+        IConnectorPublisher? publisher = null,
+        ITimezoneTimelineService? timezoneTimelineService = null,
+        ITherapySettingsResolver? therapySettings = null
+    )
+        : base(httpClient, serverResolver, logger, retryDelayStrategy, tokenProvider, timeProvider, publisher)
+    {
+        _configService = configService ?? throw new ArgumentNullException(nameof(configService));
+        _timezoneTimelineService = timezoneTimelineService;
+        _therapySettings = therapySettings;
+        _sgMapper = new CareLinkSensorGlucoseMapper(logger);
+    }
+
+    public override string ServiceName => ServiceNames.CareLinkConnector;
+
+    protected override async Task PrepareSignInAsync(
+        CareLinkConnectorConfiguration config, CancellationToken cancellationToken)
+    {
+        // Seed the token provider with persisted secrets so refresh is available immediately
+        var secrets = await _configService.GetSecretsAsync("CareLink");
+        secrets.TryGetValue("refresh_token", out var savedRefreshToken);
+        secrets.TryGetValue("client_id", out var savedClientId);
+        secrets.TryGetValue("token_url", out var savedTokenUrl);
+        secrets.TryGetValue("audience", out var savedAudience);
+
+        TokenProvider.InitializeFromSecrets(
+            savedRefreshToken,
+            savedClientId,
+            savedTokenUrl,
+            savedAudience);
+        _initialRefreshToken = TokenProvider.CurrentRefreshToken;
+    }
+
+    /// <inheritdoc />
+    protected override async Task<SyncResult> SyncWithTokenAsync(
+        SyncRequest request,
+        CareLinkConnectorConfiguration config,
+        TokenSession session,
+        CancellationToken cancellationToken)
+    {
+        var result = new SyncResult { Success = true };
+
+        // Held for per-request use; never mutate DefaultRequestHeaders
+        _session = session;
+        TrackSuccessfulRequest();
+
+        // Authentication is where Auth0 rotates the refresh token, and a sync that then finds no
+        // readable data still has to keep the new one: the old one is spent.
+        await PersistRefreshTokenIfChangedAsync(cancellationToken);
+
+        var userInfo = await FetchUserInfoAsync(config, cancellationToken);
+        var role = userInfo?.Role ?? string.Empty;
+        var isCarePartner = role.Equals(CareLinkConstants.CarePartnerRoles.CarePartner, StringComparison.OrdinalIgnoreCase)
+            || role.Equals(CareLinkConstants.CarePartnerRoles.CarePartnerOus, StringComparison.OrdinalIgnoreCase);
+
+        var data = await TryFetchDataAsync(config, userInfo, isCarePartner, result, cancellationToken);
+        if (data == null)
+        {
+            return result;
+        }
+
+        // Seed the tenant timezone timeline from the pump's reported zone (idempotent; first sync only).
+        await ConfigureCareLinkTimezoneAsync(data, cancellationToken);
+
+        var activeTypes = ResolveActiveTypes(request, config);
+        var isStale = IsDataStale(data);
+
+        double? pumpOffsetMs = (await ResolvePumpOffsetAsync(data, result, cancellationToken))?.Ms;
+
+        if (pumpOffsetMs is { } ms)
+        {
+            await PublishSensorGlucoseStepAsync(data, ms, config, activeTypes, isStale, result, cancellationToken);
+            await PublishDeviceStatusStepAsync(data, ms, config, activeTypes, result, cancellationToken);
+            await PublishAlarmStepAsync(data, ms, config, activeTypes, result, cancellationToken);
+        }
+        await PublishLevelRiseStepAsync(CareLinkLevelRise.Reservoir, data, config, activeTypes, result, cancellationToken);
+        await PublishLevelRiseStepAsync(CareLinkLevelRise.PumpBattery, data, config, activeTypes, result, cancellationToken);
+        if (pumpOffsetMs is { } treatmentMs)
+            await PublishTreatmentsStepAsync(data, treatmentMs, config, activeTypes, result, cancellationToken);
+
+        return result;
+    }
+
+    /// <summary>
+    ///     Resolves the offset the sync reads pump times with, and logs how it was found. Null when
+    ///     neither the payload's server time nor the tenant's time zone gives one: the records that
+    ///     carry a pump time are then not published, since any offset would be a guess, and the run
+    ///     fails with the reason so the tenant's connector does not read as healthy.
+    /// </summary>
+    private async Task<CareLinkPumpOffset?> ResolvePumpOffsetAsync(
+        CareLinkData data, SyncResult result, CancellationToken ct)
+    {
+        (TenantZone? Zone, bool ReadFailed) tenantZone = (null, false);
+        if (!CareLinkPumpOffset.HasServerTime(data.CurrentServerTime))
+            tenantZone = await ReadTenantZoneAsync(ct);
+
+        var offset = CareLinkPumpOffset.Resolve(data.MedicalDeviceTime, data.CurrentServerTime, tenantZone.Zone);
+        if (offset is null)
+        {
+            var reason = !UploaderTimestamp.TryParse(data.MedicalDeviceTime, out _)
+                ? "its pump time does not read"
+                : tenantZone.ReadFailed
+                    ? "the tenant's time zone could not be read"
+                    : "the tenant has no time zone for that time";
+            _logger.LogWarning(
+                "[{ConnectorSource}] The CareLink payload has no server time and {Reason} (pump time '{PumpTime}'); skipping the records that carry a pump time",
+                ConnectorSource, reason, data.MedicalDeviceTime);
+            result.Success = false;
+            result.Errors.Add($"The CareLink payload has no server time and {reason}, so the records that carry a pump time were not stored");
+            return null;
+        }
+
+        _logger.LogDebug(
+            "[{ConnectorSource}] Pump offset {OffsetMinutes} min from {OffsetSource}; quarter-hour rounding residual {ResidualMinutes} min; pumpCommunicationState {PumpCommunicationState}",
+            ConnectorSource, offset.Ms / 60_000, offset.Source, offset.ResidualMinutes, data.PumpCommunicationState);
+        return offset;
+    }
+
+    /// <summary>
+    ///     The tenant's zone history and profile zone. A read that fails gives no zone, so the sync skips
+    ///     the records that carry a pump time rather than guess one.
+    /// </summary>
+    private async Task<(TenantZone? Zone, bool ReadFailed)> ReadTenantZoneAsync(CancellationToken ct)
+    {
+        try
+        {
+            return (await TenantZone.ReadAsync(_timezoneTimelineService, _therapySettings, ct), false);
+        }
+        catch (Exception ex) when (CallerCancellation.IsNot(ex, ct))
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Failed to read the tenant time zone", ConnectorSource);
+            return (null, true);
+        }
+    }
+
+    /// <summary>
+    ///     Fetches the authenticated CareLink user for role determination. Returns null on any
+    ///     failure but a refused request (<see cref="ConnectorFaults.IsFinalRefusal"/>). The caller
+    ///     then treats the session as a (non-care-partner) patient.
+    /// </summary>
+    private async Task<CareLinkUserInfo?> FetchUserInfoAsync(
+        CareLinkConnectorConfiguration config, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var host = GetServerHost(config);
+            var response = await AuthenticatedGetAsync(
+                $"https://{host}{CareLinkConstants.Endpoints.UsersMe}",
+                cancellationToken);
+
+            if (response.IsSuccessStatusCode)
+                return await DeserializeResponseAsync<CareLinkUserInfo>(response, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Failed to fetch user info", ConnectorSource);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Failed to fetch user info", ConnectorSource);
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Failed to fetch user info", ConnectorSource);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Fetches CareLink data for the resolved role, recording a failure on <paramref name="result"/>
+    ///     and returning null when no endpoint yields a payload. A working account always returns one,
+    ///     even with no current readings, so an absent payload means every path failed.
+    /// </summary>
+    private async Task<CareLinkData?> TryFetchDataAsync(
+        CareLinkConnectorConfiguration config,
+        CareLinkUserInfo? userInfo,
+        bool isCarePartner,
+        SyncResult result,
+        CancellationToken cancellationToken)
+    {
+        CareLinkData? data;
+        try
+        {
+            data = isCarePartner
+                ? await FetchAsCarePartnerAsync(config, cancellationToken)
+                : await FetchAsPatientAsync(config, userInfo, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Failed to fetch CareLink data", ConnectorSource);
+            RecordError(result, ex, $"Data fetch failed: {ex.Message}");
+            return null;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Failed to fetch CareLink data", ConnectorSource);
+            RecordError(result, ex, $"Data fetch failed: {ex.Message}");
+            return null;
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Failed to fetch CareLink data", ConnectorSource);
+            RecordError(result, ex, $"Data fetch failed: {ex.Message}");
+            return null;
+        }
+
+        if (data == null)
+        {
+            // Reporting success here would mark the connector healthy while nothing reaches the
+            // tenant — the state the CareLink connector sat in when every endpoint was failing.
+            _logger.LogError(
+                "[{ConnectorSource}] No data returned from any CareLink endpoint", ConnectorSource);
+            RecordFetchFailure(result, "No data returned from any CareLink endpoint", RequestFailure);
+        }
+        else if (data.PatientData is not null)
+        {
+            // See CareLinkData.PatientData for why this payload cannot be read.
+            _logger.LogError(
+                "[{ConnectorSource}] CareLink answered in its newer patientData format, which this version cannot read",
+                ConnectorSource);
+            RecordFetchFailure(
+                result,
+                "CareLink sent its newer data format (patientData), which this version cannot read",
+                ConnectorSyncReason.AnswerUnreadable);
+            return null;
+        }
+
+        return data;
+    }
+
+    /// <summary>
+    ///     Publishes sensor glucose, skipping when glucose is disabled or the data is stale.
+    /// </summary>
+    private async Task PublishSensorGlucoseStepAsync(
+        CareLinkData data,
+        double pumpOffsetMs,
+        CareLinkConnectorConfiguration config,
+        HashSet<SyncDataType> activeTypes,
+        bool isStale,
+        SyncResult result,
+        CancellationToken cancellationToken)
+    {
+        if (!activeTypes.Contains(SyncDataType.Glucose))
+            return;
+
+        if (isStale)
+        {
+            // The payload arrived and held nothing recent enough to publish, which is a checked
+            // result rather than an unchecked one, so it still owes the tenant a count.
+            _logger.LogDebug("[{ConnectorSource}] Skipping SGVs — data is stale (>{Threshold} min)",
+                ConnectorSource, CareLinkConstants.StaleDataThresholdMinutes);
+            RecordPublishOutcome(result, SyncDataType.Glucose, 0, success: true);
+            return;
+        }
+
+        try
+        {
+            await PublishRecordTypeAsync(result, activeTypes,
+                _sgMapper.Map(data, pumpOffsetMs), config, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Error publishing SensorGlucose", ConnectorSource);
+            RecordError(result, ex, $"SensorGlucose error: {ex.Message}");
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Error publishing SensorGlucose", ConnectorSource);
+            RecordError(result, ex, $"SensorGlucose error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    ///     Publishes device status (always, even when data is stale).
+    /// </summary>
+    private async Task PublishDeviceStatusStepAsync(
+        CareLinkData data,
+        double pumpOffsetMs,
+        CareLinkConnectorConfiguration config,
+        HashSet<SyncDataType> activeTypes,
+        SyncResult result,
+        CancellationToken cancellationToken)
+    {
+        // Gated here as well as in the shared path, so a switched-off type is not mapped at all.
+        if (!activeTypes.Contains(SyncDataType.DeviceStatus))
+            return;
+
+        try
+        {
+            List<Nocturne.Core.Models.DeviceStatus> deviceStatuses =
+                CareLinkDeviceStatusMapper.Map(data, pumpOffsetMs) is { } deviceStatus ? [deviceStatus] : [];
+
+            await PublishRecordTypeAsync(result, activeTypes,
+                deviceStatuses, config, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Error publishing DeviceStatus", ConnectorSource);
+            RecordError(result, ex, $"DeviceStatus error: {ex.Message}");
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Error publishing DeviceStatus", ConnectorSource);
+            RecordError(result, ex, $"DeviceStatus error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    ///     Publishes the latest alarm as a SystemEvent on every sync; the store upserts it by its legacy
+    ///     id (the alarm code and time), so a repeat offer updates the one row. A transport exception is
+    ///     only logged, matching the pre-existing policy for this step.
+    ///     System events gate and count under <see cref="SyncDataType.DeviceEvents"/>.
+    /// </summary>
+    private async Task PublishAlarmStepAsync(
+        CareLinkData data,
+        double pumpOffsetMs,
+        CareLinkConnectorConfiguration config,
+        HashSet<SyncDataType> activeTypes,
+        SyncResult result,
+        CancellationToken cancellationToken)
+    {
+        if (data.LastAlarm == null)
+            return;
+
+        try
+        {
+            var systemEvent = CareLinkSystemEventMapper.Map(data.LastAlarm, pumpOffsetMs);
+            if (systemEvent != null)
+                await PublishRecordTypeAsync(result, activeTypes,
+                    [systemEvent], config, cancellationToken,
+                    context: "from the last alarm");
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Error publishing alarm event", ConnectorSource);
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Error publishing alarm event", ConnectorSource);
+        }
+    }
+
+    /// <summary>
+    ///     Publishes the change <paramref name="rise"/> reads (<see cref="CareLinkLevelRise"/>) when the
+    ///     level rose since the last pump upload the connector remembers, then remembers this one.
+    ///     Without a state store there is no earlier reading and nothing is published.
+    /// </summary>
+    /// <remarks>
+    ///     The remembered reading moves on only once the change it shows has reached the tenant, and
+    ///     not at all when it could not be read: writing then would put the new level over the one
+    ///     the rise is measured from. The change is written as live whatever the source has stored,
+    ///     because it is always a current one and a backfill write starts no tracker.
+    /// </remarks>
+    private async Task PublishLevelRiseStepAsync(
+        CareLinkLevelRise rise,
+        CareLinkData data,
+        CareLinkConnectorConfiguration config,
+        HashSet<SyncDataType> activeTypes,
+        SyncResult result,
+        CancellationToken cancellationToken)
+    {
+        if (!activeTypes.Contains(SyncDataType.DeviceEvents))
+            return;
+
+        if (rise.Read(data) is not { } current)
+            return;
+
+        var (wasRead, previous) = await ReadStateBestEffortAsync<(bool, CareLinkLevelReading?)>(
+            $"read the last {rise.Consumable} level; recording no {rise.Consumable} change",
+            (false, null),
+            async () => (true, await VendorStateAsync<CareLinkLevelReading>(rise.StateKey, cancellationToken)),
+            cancellationToken);
+
+        if (!wasRead || !rise.IsNewer(previous, current))
+            return;
+
+        if (rise.Map(previous, current, data.MedicalDeviceFamily) is { } change)
+        {
+            _logger.LogInformation(
+                "[{ConnectorSource}] The {Consumable} level rose from {Before} to {After} {Unit}; recording a {EventType}",
+                ConnectorSource, rise.Consumable, previous!.Level, current.Level, rise.Unit, change.EventType);
+
+            try
+            {
+                var published = await PublishRecordTypeAsync(result, activeTypes,
+                    new List<Nocturne.Core.Models.V4.DeviceEvent> { change }, config, cancellationToken,
+                    context: $"from a rise in the {rise.Consumable} level",
+                    origin: WriteOrigin.Live);
+                if (!published)
+                    return;
+            }
+            catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+            {
+                FailLevelRise(rise, ex, result);
+                return;
+            }
+            catch (InvalidOperationException ex)
+            {
+                FailLevelRise(rise, ex, result);
+                return;
+            }
+        }
+
+        if (rise.ShouldRemember(previous, current))
+            await WriteStateBestEffortAsync(
+                $"record the {rise.Consumable} level",
+                () => SetVendorStateAsync(rise.StateKey, current, cancellationToken),
+                cancellationToken);
+    }
+
+    private void FailLevelRise(CareLinkLevelRise rise, Exception ex, SyncResult result)
+    {
+        _logger.LogError(ex, "[{ConnectorSource}] Error publishing the {Consumable} change", ConnectorSource, rise.Consumable);
+        RecordError(result, ex, $"{char.ToUpperInvariant(rise.Consumable[0])}{rise.Consumable[1..]} change error: {ex.Message}");
+    }
+
+    /// <summary>
+    ///     Publishes treatments (boluses, carbs, temp basals) plus notification events from the
+    ///     periodic payload. These are historical markers with their own timestamps, so staleness
+    ///     does not apply.
+    /// </summary>
+    private async Task PublishTreatmentsStepAsync(
+        CareLinkData data,
+        double pumpOffsetMs,
+        CareLinkConnectorConfiguration config,
+        HashSet<SyncDataType> activeTypes,
+        SyncResult result,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var withoutAmount = new List<DateTime>();
+            var boluses = CareLinkTreatmentMapper.MapBoluses(data, pumpOffsetMs, withoutAmount);
+            if (withoutAmount.Count > 0 && activeTypes.Contains(SyncDataType.Boluses))
+            {
+                result.DosesUnreadable += withoutAmount.Count;
+                _logger.LogWarning(
+                    "[{ConnectorSource}] Left out {Count} boluses with no delivered amount",
+                    ConnectorSource, withoutAmount.Count);
+            }
+
+            await PublishRecordTypeAsync(result, activeTypes, boluses, config, cancellationToken);
+
+            await PublishRecordTypeAsync(result, activeTypes,
+                CareLinkTreatmentMapper.MapCarbIntakes(data, pumpOffsetMs), config, cancellationToken);
+
+            await PublishRecordTypeAsync(result, activeTypes,
+                CareLinkTreatmentMapper.MapTempBasals(data, pumpOffsetMs), config, cancellationToken);
+
+            await PublishRecordTypeAsync(result, activeTypes,
+                CareLinkSystemEventMapper.MapNotifications(data.NotificationHistory, pumpOffsetMs),
+                config, cancellationToken,
+                context: "from notification history");
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Error publishing treatments", ConnectorSource);
+            RecordError(result, ex, $"Treatment error: {ex.Message}");
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogError(ex, "[{ConnectorSource}] Error publishing treatments", ConnectorSource);
+            RecordError(result, ex, $"Treatment error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    ///     Seeds the tenant timezone timeline origin from the pump's reported <c>clientTimeZoneName</c>.
+    ///     Idempotent — <see cref="ITimezoneTimelineService.EnsureOriginAsync"/> only seeds when the
+    ///     tenant has no timeline yet. Unresolved or UTC zones are skipped (never stored). Never fails
+    ///     the sync.
+    /// </summary>
+    private async Task ConfigureCareLinkTimezoneAsync(CareLinkData data, CancellationToken ct)
+    {
+        if (_timezoneTimelineService is null)
+            return;
+
+        try
+        {
+            var iana = CareLinkTimezoneResolver.ResolveIana(data.ClientTimeZoneName);
+            if (iana is null)
+            {
+                if (!string.IsNullOrWhiteSpace(data.ClientTimeZoneName))
+                    _logger.LogDebug("[{ConnectorSource}] Could not resolve CareLink timezone '{Timezone}'; skipping timeline seed",
+                        ConnectorSource, data.ClientTimeZoneName);
+                return;
+            }
+
+            var seeded = await _timezoneTimelineService.EnsureOriginAsync(iana, ct);
+            if (seeded)
+                _logger.LogInformation("[{ConnectorSource}] Seeded timezone timeline origin: {Zone}", ConnectorSource, iana);
+        }
+        catch (Exception ex) when (CallerCancellation.IsNot(ex, ct))
+        {
+            // Never fail a sync over timeline setup.
+            _logger.LogWarning(ex, "[{ConnectorSource}] Failed to configure timezone timeline", ConnectorSource);
+        }
+    }
+
+    /// <summary>
+    ///     Fetches data as the authenticated patient.
+    ///     Tries the monitor endpoint first; if device is BLE/SIMPLERA, fetches via the BLE periodic endpoint.
+    ///     Falls back to the legacy connect endpoint on failure.
+    /// </summary>
+    private async Task<CareLinkData?> FetchAsPatientAsync(
+        CareLinkConnectorConfiguration config,
+        CareLinkUserInfo? userInfo,
+        CancellationToken ct)
+    {
+        var host = GetServerHost(config);
+
+        // If the monitor endpoint returns inline readings, use them directly.
+        var monitorData = await TryGetMonitorDataAsync(host, ct);
+        if (HasReadings(monitorData))
+            return monitorData;
+
+        // Modern Medtronic pumps (NGP/BLE/SIMPLERA) serve sensor data only via the country-settings
+        // periodic endpoint; the monitor and legacy connect endpoints return empty for them.
+        var periodic = await FetchViaPeriodicEndpointAsync(host, config, role: "patient", patientId: userInfo?.Id, ct);
+        if (periodic != null)
+            return periodic;
+
+        // Legacy connect fallback for older devices.
+        return await FetchViaConnectEndpointAsync(host, ct);
+    }
+
+    /// <summary>
+    ///     Fetches data as a care partner.
+    ///     Resolves the patient ID (errors if multiple patients exist and none is configured),
+    ///     then tries the BLE monitor endpoint before falling back to the versioned POST endpoint.
+    /// </summary>
+    private async Task<CareLinkData?> FetchAsCarePartnerAsync(
+        CareLinkConnectorConfiguration config,
+        CancellationToken ct)
+    {
+        var host = GetServerHost(config);
+
+        // Resolve patient ID
+        var patientId = config.PatientId;
+        if (string.IsNullOrEmpty(patientId))
+        {
+            patientId = await ResolvePatientIdAsync(host, ct);
+            if (patientId == null)
+                return null;
+        }
+
+        // If the monitor endpoint returns inline readings, use them directly.
+        var monitorData = await TryGetMonitorDataAsync(host, ct);
+        if (HasReadings(monitorData))
+            return monitorData;
+
+        // Modern Medtronic pumps serve sensor data only via the country-settings periodic endpoint.
+        var periodic = await FetchViaPeriodicEndpointAsync(host, config, role: "carepartner", patientId, ct);
+        if (periodic != null)
+            return periodic;
+
+        // Versioned POST fallback for care partners.
+        return await PostToVersionedEndpointAsync(host, config, patientId, ct);
+    }
+
+    /// <summary>
+    ///     Fetches the monitor endpoint, returning null on any failure but a refused request
+    ///     (<see cref="ConnectorFaults.IsFinalRefusal"/>). The monitor endpoint returns
+    ///     inline readings for some devices and an empty body for modern pumps that report via the
+    ///     periodic endpoint.
+    /// </summary>
+    private async Task<CareLinkData?> TryGetMonitorDataAsync(string host, CancellationToken ct)
+    {
+        try
+        {
+            var monitorResponse = await AuthenticatedGetAsync(
+                $"https://{host}{CareLinkConstants.Endpoints.MonitorData}", ct);
+            if (monitorResponse.IsSuccessStatusCode)
+                return await DeserializeResponseAsync<CareLinkData>(monitorResponse, ct);
+
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(monitorResponse.StatusCode));
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogDebug(ex, "[{ConnectorSource}] Monitor endpoint unavailable", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogDebug(ex, "[{ConnectorSource}] Monitor endpoint unavailable", ConnectorSource);
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogDebug(ex, "[{ConnectorSource}] Monitor endpoint unavailable", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Keeps why the first endpoint that names a cause failed, for the run in which every one does. The
+    ///     endpoints after it are fallbacks, which an account's pump may not have. An unreadable answer of
+    ///     the monitor endpoint is not noted, since an empty body is its normal answer for a modern pump.
+    /// </summary>
+    private void NoteEndpointFailure(ConnectorSyncReason? cause)
+    {
+        if (cause is not null && RequestFailure == ConnectorSyncReason.FetchFailed)
+            NoteRequestFailure(cause);
+    }
+
+    private static bool HasReadings(CareLinkData? data) =>
+        data?.Sgs?.Count > 0 || data?.LastSG != null;
+
+    /// <summary>
+    ///     Fetches country settings and POSTs to the periodic data endpoint — the modern data source
+    ///     for Medtronic NGP/BLE/SIMPLERA devices, which return empty monitor/connect responses.
+    /// </summary>
+    private async Task<CareLinkData?> FetchViaPeriodicEndpointAsync(
+        string host,
+        CareLinkConnectorConfiguration config,
+        string role,
+        string? patientId,
+        CancellationToken ct)
+    {
+        try
+        {
+            var settingsResponse = await AuthenticatedGetAsync(
+                $"https://{host}{CareLinkConstants.Endpoints.CountrySettings}" +
+                $"?countryCode={config.CountryCode}&language={config.LanguageCode}", ct);
+
+            if (!settingsResponse.IsSuccessStatusCode)
+            {
+                _logger.LogDebug("[{ConnectorSource}] Could not fetch country settings", ConnectorSource);
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(settingsResponse.StatusCode));
+                return null;
+            }
+
+            var settings = await DeserializeResponseAsync<CareLinkCountrySettings>(settingsResponse, ct);
+            var endpoint = settings?.BlePeriodicDataEndpoint;
+            if (string.IsNullOrEmpty(endpoint))
+            {
+                _logger.LogDebug("[{ConnectorSource}] No BLE periodic data endpoint in country settings", ConnectorSource);
+                return null;
+            }
+
+            var body = new Dictionary<string, string?> { ["username"] = config.Username, ["role"] = role };
+            if (patientId != null)
+                body["patientId"] = patientId;
+
+            using var jsonContent = JsonContent.Create(body);
+            var response = await AuthenticatedPostAsync(endpoint, jsonContent, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(response.StatusCode));
+                return null;
+            }
+
+            return await DeserializeResponseAsync<CareLinkData>(response, ct);
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogDebug(ex, "[{ConnectorSource}] BLE endpoint fetch failed", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogDebug(ex, "[{ConnectorSource}] BLE endpoint fetch failed", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogDebug(ex, "[{ConnectorSource}] BLE endpoint fetch failed", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Fetches via the legacy connect endpoint (patient role).
+    /// </summary>
+    private async Task<CareLinkData?> FetchViaConnectEndpointAsync(string host, CancellationToken ct)
+    {
+        try
+        {
+            var timestamp = Clock.GetUtcNow().ToUnixTimeMilliseconds();
+            var url = $"https://{host}{CareLinkConstants.Endpoints.ConnectData}" +
+                      $"?cpSerialNumber=NONE&msgType=last24hours&requestTime={timestamp}";
+
+            var response = await AuthenticatedGetAsync(url, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(response.StatusCode));
+                return null;
+            }
+
+            return await DeserializeResponseAsync<CareLinkData>(response, ct);
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Connect endpoint failed", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Connect endpoint failed", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Connect endpoint failed", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     POSTs to a versioned care-partner endpoint.
+    ///     Uses the cached version on first attempt; iterates <see cref="CareLinkConstants.BleEndpointVersions"/>
+    ///     if uncached, caching the first version that succeeds.
+    /// </summary>
+    private async Task<CareLinkData?> PostToVersionedEndpointAsync(
+        string host,
+        CareLinkConnectorConfiguration config,
+        string patientId,
+        CancellationToken ct)
+    {
+        var versionsToTry = _cachedBleVersion != null
+            ? [_cachedBleVersion]
+            : CareLinkConstants.BleEndpointVersions;
+
+        var body = new Dictionary<string, string?> { ["username"] = config.Username, ["role"] = "carepartner", ["patientId"] = patientId };
+
+        foreach (var version in versionsToTry)
+        {
+            try
+            {
+                var url = $"https://{host}/connect/carepartner{version}display/data";
+                using var jsonContent = JsonContent.Create(body);
+                var response = await AuthenticatedPostAsync(url, jsonContent, ct);
+
+                if (response.IsSuccessStatusCode)
+                {
+                    _cachedBleVersion = version;
+                    return await DeserializeResponseAsync<CareLinkData>(response, ct);
+                }
+
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(response.StatusCode));
+            }
+            catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+            {
+                _logger.LogDebug(ex, "[{ConnectorSource}] Versioned endpoint {Version} failed", ConnectorSource, version);
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            }
+            catch (JsonException ex)
+            {
+                _logger.LogDebug(ex, "[{ConnectorSource}] Versioned endpoint {Version} failed", ConnectorSource, version);
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            }
+            catch (InvalidOperationException ex)
+            {
+                _logger.LogDebug(ex, "[{ConnectorSource}] Versioned endpoint {Version} failed", ConnectorSource, version);
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            }
+        }
+
+        // Full failure: reset cache
+        _cachedBleVersion = null;
+        _logger.LogWarning("[{ConnectorSource}] All versioned care-partner endpoints failed", ConnectorSource);
+        return null;
+    }
+
+    /// <summary>
+    ///     Resolves the patient ID for a care-partner account.
+    ///     Auto-selects if exactly one patient is linked; fails with a clear error if multiple exist
+    ///     and no PatientId is configured (medical data safety).
+    /// </summary>
+    private async Task<string?> ResolvePatientIdAsync(string host, CancellationToken ct)
+    {
+        try
+        {
+            var response = await AuthenticatedGetAsync(
+                $"https://{host}{CareLinkConstants.Endpoints.LinkedPatients}", ct);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("[{ConnectorSource}] Failed to fetch linked patients: {Status}",
+                    ConnectorSource, response.StatusCode);
+                NoteEndpointFailure(ConnectorFaults.ReasonOf(response.StatusCode));
+                return null;
+            }
+
+            var patients = await DeserializeResponseAsync<List<CareLinkPatientLink>>(response, ct);
+            if (patients == null || patients.Count == 0)
+            {
+                _logger.LogWarning("[{ConnectorSource}] No linked patients found", ConnectorSource);
+                return null;
+            }
+
+            if (patients.Count == 1)
+                return patients[0].Username;
+
+            // Multiple patients: refuse to pick — user must configure PatientId
+            _logger.LogError(
+                "[{ConnectorSource}] Multiple linked patients found but no PatientId is configured. " +
+                "Set PatientId to one of: {Patients}",
+                ConnectorSource,
+                string.Join(", ", patients.Select(p => p.Username)));
+            return null;
+        }
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Error resolving patient ID", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Error resolving patient ID", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(ex, "[{ConnectorSource}] Error resolving patient ID", ConnectorSource);
+            NoteEndpointFailure(ConnectorFaults.ReasonOf(ex));
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Persists the refresh token to secrets storage if it changed since the secrets were loaded.
+    /// </summary>
+    private async Task PersistRefreshTokenIfChangedAsync(CancellationToken ct)
+    {
+        var cached = await TokenProvider.GetCachedSessionAsync();
+        var currentRefreshToken = cached?.Metadata?.GetValueOrDefault("RefreshToken");
+        if (string.IsNullOrEmpty(currentRefreshToken) || currentRefreshToken == _initialRefreshToken)
+            return;
+
+        // Merge rather than save outright: the stored secrets are one document, so writing
+        // only the session's own keys would drop the user's configured password.
+        var updates = new Dictionary<string, string?>
+        {
+            ["refresh_token"] = currentRefreshToken,
+            ["client_id"] = cached?.Metadata?.GetValueOrDefault("ClientId"),
+            ["token_url"] = cached?.Metadata?.GetValueOrDefault("TokenUrl"),
+            ["audience"] = cached?.Metadata?.GetValueOrDefault("Audience"),
+        };
+
+        // A missing value means the session simply did not carry it, so leave what is stored.
+        foreach (var key in updates.Where(u => string.IsNullOrEmpty(u.Value)).Select(u => u.Key).ToList())
+            updates.Remove(key);
+
+        if (!await _configService.TryPersistSecretsAsync("CareLink", updates, _logger, ct))
+            return;
+
+        _logger.LogInformation("[{ConnectorSource}] Persisted updated refresh token", ConnectorSource);
+        _initialRefreshToken = currentRefreshToken;
+    }
+
+    /// <summary>
+    ///     Returns a per-request Authorization header dictionary using the run's token. Avoids
+    ///     mutating <c>DefaultRequestHeaders</c> which is not thread-safe.
+    /// </summary>
+    private Dictionary<string, string> AuthHeaders() =>
+        new() { ["Authorization"] = $"Bearer {_session!.Token}" };
+
+    private async Task<HttpResponseMessage> AuthenticatedGetAsync(string url, CancellationToken ct)
+    {
+        var response = await GetWithHeadersAsync(url, AuthHeaders(), ct);
+        DropTokenIfRejected(response);
+        return response;
+    }
+
+    private async Task<HttpResponseMessage> AuthenticatedPostAsync(
+        string url, HttpContent content, CancellationToken ct)
+    {
+        var response = await PostWithHeadersAsync(url, content, AuthHeaders(), ct);
+        DropTokenIfRejected(response);
+        return response;
+    }
+
+    /// <summary>
+    ///     Drops the cached token when CareLink rejects it, so the next sync re-authenticates.
+    ///     Without this a token revoked or invalidated server-side stays cached until its nominal
+    ///     expiry and every request until then fails.
+    /// </summary>
+    private void DropTokenIfRejected(HttpResponseMessage response)
+    {
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
+            TokenProvider.InvalidateToken();
+    }
+
+    /// <summary>
+    ///     Returns true if the last medical device update is older than the staleness threshold.
+    /// </summary>
+    private static bool IsDataStale(CareLinkData data)
+    {
+        if (!CareLinkPumpOffset.HasServerTime(data.CurrentServerTime) || data.LastMedicalDeviceDataUpdateServerTime == 0)
+            return false;
+
+        var ageMins = (data.CurrentServerTime - data.LastMedicalDeviceDataUpdateServerTime) / 60_000.0;
+        return ageMins > CareLinkConstants.StaleDataThresholdMinutes;
+    }
+
+    /// <summary>
+    ///     Maps config.Server to the appropriate CareLink host name.
+    /// </summary>
+    private static string GetServerHost(CareLinkConnectorConfiguration config) =>
+        config.Server.Equals("EU", StringComparison.OrdinalIgnoreCase)
+            ? CareLinkConstants.Servers.Eu
+            : CareLinkConstants.Servers.Us;
+}

@@ -1,0 +1,194 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Nocturne.API.Services.BackgroundServices;
+using Nocturne.Infrastructure.Data;
+using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Entities.V4;
+using Nocturne.Infrastructure.Data.Interceptors;
+using Nocturne.Tests.Shared.Infrastructure;
+using Npgsql;
+using Microsoft.Extensions.DependencyInjection;
+using Nocturne.Core.Contracts.Jobs;
+using Nocturne.API.Tests.Services.Jobs;
+using Nocturne.Infrastructure.Data.Repositories.Health;
+using Nocturne.Infrastructure.Data.Services;
+
+namespace Nocturne.API.Tests.Services.BackgroundServices;
+
+/// <summary>
+/// <see cref="SoftDeleteCleanupJob"/> on PostgreSQL under the runtime role and Row Level
+/// Security: each tenant's own retention row decides how long its soft-deleted records survive.
+/// </summary>
+[Trait("Category", "Integration")]
+public class SoftDeleteCleanupPostgresTests(SoftDeleteCleanupPostgresTests.Database database)
+    : IClassFixture<SoftDeleteCleanupPostgresTests.Database>
+{
+    public sealed class Database() : MigratedDatabase("soft_delete_cleanup");
+
+    /// <summary>Runs the job for <paramref name="tenant"/> in a scope resolved to it.</summary>
+    private async Task RunForAsync(Guid tenant)
+    {
+        await using var services = new ServiceCollection()
+            .AddSingleton<INocturneDbContextFactory>(new SuppliedContextFactory(() =>
+            {
+                var context = Context();
+                context.TenantId = tenant;
+                return context;
+            }))
+            .BuildServiceProvider();
+        var job = new SoftDeleteCleanupJob(new ConfigurationBuilder().Build(), NullLogger<SoftDeleteCleanupJob>.Instance);
+
+        var outcome = await job.RunAsync(
+            JobRuns.For(tenant, services),
+            CancellationToken.None);
+
+        outcome.Should().BeOfType<JobOutcome.Resumed>().Which.Cursor.Should().BeNull();
+    }
+
+    private NocturneDbContext Context() =>
+        TestContexts.Context(database.AppConnectionString);
+
+    private async Task SeedTenantAsync(Guid tenant, int? retentionDays, int deletedDaysAgo)
+    {
+        await using var conn = new NpgsqlConnection(database.MigratorConnectionString);
+        await conn.OpenAsync();
+        await conn.SeedTenantAsync(tenant, $"soft-delete-{tenant:N}", "soft-delete-cleanup-test");
+        await conn.PinTenantAsync(tenant);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO tenant_data_retention_config (id, tenant_id, soft_delete_retention_days, created_at, updated_at)
+            SELECT gen_random_uuid(), @tenant, @days, now(), now() WHERE @days IS NOT NULL;
+            INSERT INTO body_weights (id, tenant_id, mills, weight_kg, sys_created_at, sys_updated_at, deleted_at)
+            VALUES (gen_random_uuid(), @tenant, 0, 70, now(), now(), now() - make_interval(days => @ago));
+            """;
+        cmd.Parameters.Add(new NpgsqlParameter("@tenant", tenant));
+        cmd.Parameters.Add(new NpgsqlParameter("@days", NpgsqlTypes.NpgsqlDbType.Integer)
+        {
+            Value = (object?)retentionDays ?? DBNull.Value
+        });
+        cmd.Parameters.Add(new NpgsqlParameter("@ago", deletedDaysAgo));
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private async Task<long> BodyWeightCountAsync(Guid tenant)
+    {
+        await using var conn = new NpgsqlConnection(database.MigratorConnectionString);
+        await conn.OpenAsync();
+        await conn.PinTenantAsync(tenant);
+        return await conn.ScalarAsync<long>(
+            "SELECT count(*) FROM body_weights WHERE tenant_id = @tenant;", ("tenant", tenant));
+    }
+
+    /// <summary>
+    /// The tables behind the v3 collections keep their tombstones past the window, with their links,
+    /// so a v3 history read can still send the deleted document.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_KeepsTheTombstonesOfTheV3CollectionTables()
+    {
+        var tenant = Guid.NewGuid();
+        await SeedTenantAsync(tenant, retentionDays: null, deletedDaysAgo: 40);
+        var expired = Guid.CreateVersion7();
+        await using (var seed = Context())
+        {
+            seed.TenantId = tenant;
+            seed.Boluses.Add(new BolusEntity
+            {
+                Id = expired, TenantId = tenant, Insulin = 1, Timestamp = DateTime.UtcNow, DeletedAt = DateTime.UtcNow.AddDays(-40),
+            });
+            seed.LinkedRecords.Add(Link(tenant, "bolus", expired));
+            await seed.SaveChangesAsync();
+        }
+
+        await RunForAsync(tenant);
+
+        await using var db = Context();
+        db.TenantId = tenant;
+        (await db.Boluses.IgnoreQueryFilters().Where(b => b.TenantId == tenant).Select(b => b.Id).ToListAsync())
+            .Should().Equal(expired);
+        (await db.LinkedRecords.Select(l => l.RecordId).ToListAsync()).Should().Equal(expired);
+        (await BodyWeightCountAsync(tenant)).Should().Be(0, "a table outside the v3 collections is still purged");
+    }
+
+    /// <summary>
+    /// A purged row the user deleted leaves a data-free block for each of its identities, which stops a
+    /// resync of the record; a row the system deleted leaves none, so its record may come back.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_LeavesBlocksForTheUserDeletesItPurges()
+    {
+        var tenant = Guid.NewGuid();
+        await SeedTenantAsync(tenant, retentionDays: null, deletedDaysAgo: 1);
+        await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
+        {
+            await conn.OpenAsync();
+            await conn.PinTenantAsync(tenant);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO body_weights (id, tenant_id, mills, weight_kg, data_source, sync_identifier, sys_created_at, sys_updated_at, deleted_at, deleted_by_user)
+                VALUES (gen_random_uuid(), @tenant, 0, 81.5, 'scale', 'by-user', now(), now(), now() - interval '40 days', true),
+                       (gen_random_uuid(), @tenant, 0, 82.5, 'scale', 'by-system', now(), now(), now() - interval '40 days', false);
+                """;
+            cmd.Parameters.Add(new NpgsqlParameter("@tenant", tenant));
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await RunForAsync(tenant);
+
+        await using (var db = Context())
+        {
+            db.TenantId = tenant;
+            (await db.BodyWeights.IgnoreQueryFilters().CountAsync(b => b.DataSource == "scale")).Should().Be(0);
+            var blocks = await db.RecreationBlocks.ToListAsync();
+            blocks.Should().ContainSingle(b => b.KeyKind == RecreationBlockKind.SyncKey)
+                .Which.Should().BeEquivalentTo(new { RecordTable = "body_weights", Key = "scale|by-user", DataSource = "scale" });
+            blocks.Should().OnlyContain(b => b.RecordTable == "body_weights");
+        }
+
+        var repository = new BodyWeightRepository(new SuppliedContextFactory(() =>
+        {
+            var context = Context();
+            context.TenantId = tenant;
+            return context;
+        }), TimeProvider.System);
+        await repository.UpsertAsync(
+        [
+            new BodyWeight { Mills = 1, WeightKg = 81.5m, DataSource = "scale", SyncIdentifier = "by-user" },
+            new BodyWeight { Mills = 1, WeightKg = 82.5m, DataSource = "scale", SyncIdentifier = "by-system" },
+        ]);
+
+        await using var after = Context();
+        after.TenantId = tenant;
+        (await after.BodyWeights.Where(b => b.DataSource == "scale").Select(b => b.SyncIdentifier).ToListAsync())
+            .Should().Equal("by-system");
+    }
+
+    private static LinkedRecordEntity Link(Guid tenant, string recordType, Guid recordId) => new()
+    {
+        Id = Guid.CreateVersion7(),
+        TenantId = tenant,
+        CanonicalId = Guid.CreateVersion7(),
+        RecordType = recordType,
+        RecordId = recordId,
+        SourceTimestamp = 0,
+        DataSource = "test",
+        IsPrimary = true,
+        SysCreatedAt = DateTime.UtcNow,
+    };
+
+    [Fact]
+    public async Task RunAsync_AppliesEachTenantsOwnRetention()
+    {
+        var longRetention = Guid.NewGuid();
+        var defaultRetention = Guid.NewGuid();
+        await SeedTenantAsync(longRetention, retentionDays: 60, deletedDaysAgo: 40);
+        await SeedTenantAsync(defaultRetention, retentionDays: null, deletedDaysAgo: 40);
+
+        await RunForAsync(longRetention);
+        await RunForAsync(defaultRetention);
+
+        (await BodyWeightCountAsync(longRetention)).Should().Be(1);
+        (await BodyWeightCountAsync(defaultRetention)).Should().Be(0);
+    }
+}

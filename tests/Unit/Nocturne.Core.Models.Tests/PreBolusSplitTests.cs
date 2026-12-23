@@ -1,0 +1,69 @@
+using FluentAssertions;
+using Xunit;
+
+namespace Nocturne.Core.Models.Tests;
+
+[Trait("Category", "Unit")]
+public class PreBolusSplitTests
+{
+    private static Treatment Meal(double? insulin, double? preBolus) => new()
+    {
+        EventType = "Meal Bolus",
+        Mills = 1_790_000_000_000,
+        Carbs = 30,
+        Insulin = insulin,
+        PreBolus = preBolus,
+    };
+
+    [Fact]
+    public void A_split_meal_keeps_the_fat_and_protein_with_the_carbs()
+    {
+        var meal = Meal(insulin: 2, preBolus: 15);
+        meal.EnteredBy = "Trio";
+        meal.Fat = 12;
+        meal.Protein = 8;
+
+        var records = PreBolusSplit.Split(meal, m => m.Id = "m1");
+
+        (records[0].Fat, records[0].Protein).Should().Be(((double?)null, (double?)null));
+        (records[1].EnteredBy, records[1].Fat, records[1].Protein).Should().Be(("Trio", 12d, 8d));
+    }
+
+    [Fact]
+    public void A_split_meal_as_its_bolus_is_stored_holds_no_carbs_and_the_meal_keeps_them()
+    {
+        var meal = Meal(insulin: 2, preBolus: 15);
+
+        var bolus = PreBolusSplit.AsStored(meal);
+
+        (bolus.Mills, bolus.Carbs, bolus.Insulin, bolus.PreBolus).Should().Be((meal.Mills, (double?)null, 2d, 15d));
+        meal.Carbs.Should().Be(30);
+    }
+
+    [Fact]
+    public void A_meal_with_no_insulin_is_stored_at_its_carbs_time_without_its_preBolus()
+    {
+        var meal = Meal(insulin: null, preBolus: 15);
+
+        var stored = PreBolusSplit.AsStored(meal);
+
+        (stored.Mills, stored.Carbs, stored.PreBolus).Should().Be((meal.Mills + 15 * 60_000, 30d, (double?)null));
+        (meal.Mills, meal.PreBolus).Should().Be((1_790_000_000_000, 15d));
+    }
+
+    [Theory]
+    [InlineData(2d, 2)]
+    [InlineData(null, 1)]
+    public void A_meal_splits_off_its_carbs_only_when_it_has_insulin(double? insulin, int records) =>
+        PreBolusSplit.Split(Meal(insulin, preBolus: 15), meal => meal.Id = "m1").Should().HaveCount(records);
+
+    [Theory]
+    [InlineData(2d, null)]
+    [InlineData(2d, 0d)]
+    public void A_meal_split_does_not_change_is_compared_as_sent(double? insulin, double? preBolus)
+    {
+        var meal = Meal(insulin, preBolus);
+
+        PreBolusSplit.AsStored(meal).Should().BeSameAs(meal);
+    }
+}

@@ -1,0 +1,622 @@
+using Microsoft.EntityFrameworkCore;
+using Nocturne.API.Services.Health;
+using Nocturne.API.Services.ProfileActivations;
+using Nocturne.API.Services.V4;
+using Nocturne.Connectors.Core.Interfaces;
+using Nocturne.Connectors.Core.Models;
+using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Contracts.Health;
+using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Identity;
+using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Contracts.Profiles;
+using Nocturne.Core.Contracts.Sleep;
+using Nocturne.Core.Contracts.Treatments;
+using Nocturne.Core.Contracts.Glucose;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+using Nocturne.Core.Contracts.Repositories;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Infrastructure.Data;
+using Nocturne.Infrastructure.Data.Services;
+
+namespace Nocturne.API.Services.ConnectorPublishing;
+
+/// <summary>
+/// Publishes profile, food, activity, state-span, system event, and note data received from
+/// connectors into the Nocturne domain via the appropriate service and repository interfaces.
+/// </summary>
+/// <seealso cref="IMetadataPublisher"/>
+internal sealed class MetadataPublisher : ConnectorPublisherBase, IMetadataPublisher
+{
+    private readonly IProfileWriteService _profileWriteService;
+    private readonly IFoodService _foodService;
+    private readonly IConnectorFoodEntryService _connectorFoodEntryService;
+    private readonly IActivityService _activityService;
+    private readonly IActivityDecomposer _activityDecomposer;
+    private readonly IStateSpanService _stateSpanService;
+    private readonly ISystemEventRepository _systemEventRepository;
+    private readonly INoteRepository _noteRepository;
+    private readonly IBodyWeightService _bodyWeightService;
+    private readonly IStepCountService _stepCountService;
+    private readonly IHeartRateService _heartRateService;
+    private readonly ISleepService _sleepService;
+    private readonly ITenantOwnerResolver _tenantOwnerResolver;
+    private readonly IDecomposedActivityKeys _activityKeys;
+    private readonly IProfileActivationRepository _profileActivations;
+    private readonly ProfileActivationWriter _profileActivationWriter;
+    private readonly IBasalScheduleRepository _basalSchedules;
+
+    public MetadataPublisher(
+        IProfileWriteService profileWriteService,
+        IFoodService foodService,
+        IConnectorFoodEntryService connectorFoodEntryService,
+        IActivityService activityService,
+        IActivityDecomposer activityDecomposer,
+        IStateSpanService stateSpanService,
+        ISystemEventRepository systemEventRepository,
+        INoteRepository noteRepository,
+        IBodyWeightService bodyWeightService,
+        IStepCountService stepCountService,
+        IHeartRateService heartRateService,
+        ISleepService sleepService,
+        ITenantOwnerResolver tenantOwnerResolver,
+        ITenantAccessor tenantAccessor,
+        IDecomposedActivityKeys activityKeys,
+        IProfileActivationRepository profileActivations,
+        ProfileActivationWriter profileActivationWriter,
+        IBasalScheduleRepository basalSchedules,
+        IAuditContext auditContext,
+        PublishSkipTally skips,
+        IDocumentProcessingService processing,
+        ILogger<MetadataPublisher> logger)
+        : base(auditContext, skips, tenantAccessor, processing, logger)
+    {
+        _profileActivations = profileActivations ?? throw new ArgumentNullException(nameof(profileActivations));
+        _profileActivationWriter = profileActivationWriter ?? throw new ArgumentNullException(nameof(profileActivationWriter));
+        _basalSchedules = basalSchedules ?? throw new ArgumentNullException(nameof(basalSchedules));
+        _profileWriteService = profileWriteService ?? throw new ArgumentNullException(nameof(profileWriteService));
+        _foodService = foodService ?? throw new ArgumentNullException(nameof(foodService));
+        _connectorFoodEntryService = connectorFoodEntryService ?? throw new ArgumentNullException(nameof(connectorFoodEntryService));
+        _activityService = activityService ?? throw new ArgumentNullException(nameof(activityService));
+        _activityDecomposer = activityDecomposer ?? throw new ArgumentNullException(nameof(activityDecomposer));
+        _stateSpanService = stateSpanService ?? throw new ArgumentNullException(nameof(stateSpanService));
+        _systemEventRepository = systemEventRepository ?? throw new ArgumentNullException(nameof(systemEventRepository));
+        _noteRepository = noteRepository ?? throw new ArgumentNullException(nameof(noteRepository));
+        _bodyWeightService = bodyWeightService ?? throw new ArgumentNullException(nameof(bodyWeightService));
+        _stepCountService = stepCountService ?? throw new ArgumentNullException(nameof(stepCountService));
+        _heartRateService = heartRateService ?? throw new ArgumentNullException(nameof(heartRateService));
+        _sleepService = sleepService ?? throw new ArgumentNullException(nameof(sleepService));
+        _tenantOwnerResolver = tenantOwnerResolver ?? throw new ArgumentNullException(nameof(tenantOwnerResolver));
+        _activityKeys = activityKeys ?? throw new ArgumentNullException(nameof(activityKeys));
+    }
+
+    /// <summary>
+    /// The subject a connector's food entries, and the match suggestions they raise, are attributed
+    /// to. A sync has no user of its own, and the UI lists notifications by subject id.
+    /// </summary>
+    private async Task<string?> ResolveNotificationSubjectAsync(
+        string source,
+        CancellationToken cancellationToken)
+    {
+        if (!TenantAccessor.IsResolved)
+        {
+            Logger.LogWarning(
+                "No tenant resolved while publishing for {Source}; cannot attribute its notifications",
+                source);
+            return null;
+        }
+
+        var subjectId = await _tenantOwnerResolver.GetOwnerSubjectIdAsync(
+            TenantAccessor.TenantId, cancellationToken);
+
+        if (subjectId == null)
+        {
+            Logger.LogWarning(
+                "Tenant {TenantId} has no owner; {Source} food entries will import without match suggestions",
+                TenantAccessor.TenantId,
+                source);
+        }
+
+        return subjectId;
+    }
+
+    public async Task<bool> PublishProfilesAsync(
+        IEnumerable<Profile> profiles,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var profileList = profiles.ToList();
+        try
+        {
+            // A connector copies documents another server stored, so their remote-control fields are as old as the
+            // documents are, which a registration made here since outranks. Profiles publish as Live on every sync, a
+            // first full one included (ConnectorPublishRoutes), so the Backfill branch only guards a caller that says so.
+            // Every connector sends each document whole, so a store a document stops carrying is deleted.
+            await _profileWriteService.ReplaceProfilesAsync(
+                profileList,
+                origin == WriteOrigin.Backfill ? RemoteControlStamp.None : RemoteControlStamp.DocumentTime,
+                cancellationToken);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, profileList, source);
+            return false;
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<BasalSchedule>> GetStoredBasalSchedulesAsync(
+        string source,
+        IReadOnlyCollection<string> profileNames,
+        CancellationToken cancellationToken = default)
+    {
+        var stored = new List<BasalSchedule>();
+        foreach (var name in profileNames.Distinct(StringComparer.Ordinal))
+            stored.AddRange((await _basalSchedules.GetByProfileNameAsync(name, cancellationToken))
+                .Where(schedule => schedule.DataSource == source));
+        return stored;
+    }
+
+    public async Task<bool> PublishFoodAsync(
+        IEnumerable<Food> foods,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var foodList = foods.ToList();
+        try
+        {
+            await _foodService.CreateFoodAsync(foodList, FoodWriteMode.Native, cancellationToken);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, foodList, source);
+            return false;
+        }
+    }
+
+    public async Task<IReadOnlyList<ConnectorFoodEntry>?> PublishConnectorFoodEntriesAsync(
+        IEnumerable<ConnectorFoodEntryImport> entries,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var entryList = entries.ToList();
+        Purify(entryList);
+        try
+        {
+            var subject = await ResolveNotificationSubjectAsync(source, cancellationToken);
+            using (PushSystemAudit())
+            {
+                return await _connectorFoodEntryService.ImportAsync(subject, entryList, cancellationToken);
+            }
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, entryList, source);
+            return null;
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyDictionary<string, StoredFoodEntry>> GetStoredFoodEntriesAsync(
+        string source,
+        CancellationToken cancellationToken = default)
+        => _connectorFoodEntryService.GetStoredEntriesAsync(source, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>?> FindMissingConnectorFoodEntriesAsync(
+        IEnumerable<string> presentExternalEntryIds,
+        DateTimeOffset from,
+        DateTimeOffset to,
+        string source,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await _connectorFoodEntryService.FindMissingAsync(
+                source, from, to, presentExternalEntryIds, cancellationToken);
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            Logger.LogError(ex, "Failed to compare connector food entries with {Source}", source);
+            return null;
+        }
+    }
+
+    public async Task<int?> ReconcileConnectorFoodEntriesAsync(
+        IEnumerable<string> presentExternalEntryIds,
+        DateTimeOffset from,
+        DateTimeOffset to,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var subject = await ResolveNotificationSubjectAsync(source, cancellationToken);
+            using (PushSystemAudit())
+            {
+                return await _connectorFoodEntryService.MarkMissingAsDeletedAsync(
+                    subject, source, from, to, presentExternalEntryIds, cancellationToken);
+            }
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            Logger.LogError(ex, "Failed to reconcile connector food entries for {Source}", source);
+            return null;
+        }
+    }
+
+    public async Task<bool> PublishActivityAsync(
+        IEnumerable<Activity> activities,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+        => await WriteActivityAsync(activities, source, origin, cancellationToken) is not null;
+
+    /// <summary>
+    /// Writes <paramref name="activities"/> as <paramref name="source"/>'s, each row carrying the
+    /// fingerprint of the activity it came from (<see cref="UpstreamFingerprintScope"/>), which
+    /// <see cref="PublishRecentActivityAsync"/> compares against.
+    /// </summary>
+    /// <returns>How many activities were written, or null when the write failed.</returns>
+    private async Task<int?> WriteActivityAsync(
+        IEnumerable<Activity> activities,
+        string source,
+        WriteOrigin origin,
+        CancellationToken cancellationToken)
+    {
+        var activityList = activities.ToList();
+        try
+        {
+            // Stamp the publishing connector so every decomposed destination (state spans, heart
+            // rates, step counts) resolves to this connector's watermark.
+            foreach (var activity in activityList)
+                activity.DataSource = source;
+
+            using var scope = UpstreamFingerprintScope.Open(
+                FingerprintsOf(activityList, source, a => a.DataSource, ActivityDecomposer.UpstreamFingerprint));
+            var written = await _activityService.CreateActivitiesAsync(activityList, origin, cancellationToken);
+            return written.Count();
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, activityList, source);
+            return null;
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Held ids and fingerprints are read as <see cref="IDecomposedActivityKeys"/> describes.</remarks>
+    public async Task<int?> PublishRecentActivityAsync(
+        IEnumerable<Activity> activities,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        List<Activity> selected;
+        try
+        {
+            using (PushSystemAudit())
+                selected = await SelectForRepublishAsync(
+                    [.. activities.Where(a => a.Id is { Length: > 0 })], source, cancellationToken);
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            Logger.LogError(ex, "Failed to compare recent activities with what is stored for {Source}", source);
+            return null;
+        }
+
+        if (selected.Count == 0)
+            return 0;
+
+        return await WriteActivityAsync(selected, source, origin, cancellationToken);
+    }
+
+    /// <summary>
+    /// The activities of <paramref name="activities"/> to write, by <see cref="ConnectorPublisherBase.SelectByFingerprintAsync{TRecord}"/>.
+    /// One nothing holds is written, unless it is a write-back copy returning under the
+    /// <see cref="ProcessableDocumentBase.UpstreamIdentifier"/> of a held record.
+    /// </summary>
+    private async Task<List<Activity>> SelectForRepublishAsync(
+        List<Activity> activities, string source, CancellationToken cancellationToken)
+    {
+        if (activities.Count == 0)
+            return [];
+
+        return await SelectByFingerprintAsync(
+            _activityKeys, source, activities, await _activityDecomposer.ReadPulledCopiesAsync(activities, cancellationToken),
+            [], ActivityDecomposer.UpstreamFingerprint,
+            (activity, held) => activity.UpstreamIdentifier is not { Length: > 0 } identifier || !held.Contains(identifier),
+            alwaysWrite: null,
+            cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyDictionary<string, DateTime>> GetStoredActivityIdsAsync(
+        string source, DateTime from, DateTime to, CancellationToken cancellationToken = default)
+        => _activityKeys.GetStoredFromSourceAsync(source, from, to, cancellationToken);
+
+    /// <inheritdoc />
+    /// <remarks>Announced as the v1 delete announces its own (<see cref="IActivityService.AnnounceDeletedAsync"/>).</remarks>
+    public async Task<int> DeleteActivityAsync(
+        string source, IReadOnlySet<string> ids, CancellationToken cancellationToken = default)
+    {
+        IReadOnlySet<string> deleted;
+        using (PushSystemAudit())
+            deleted = await _activityKeys.DeleteFromSourceAsync(source, ids, cancellationToken);
+
+        if (deleted.Count > 0)
+            await _activityService.AnnounceDeletedAsync(deleted);
+        return deleted.Count;
+    }
+
+    /// <remarks>
+    /// A Profile span, as an instance before profile activations replays it, is published as the
+    /// effective activation it records (<see cref="PublishProfileActivationsAsync"/>).
+    /// </remarks>
+    public async Task<bool> PublishStateSpansAsync(
+        IEnumerable<StateSpan> stateSpans,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var spans = stateSpans.ToList();
+        var profileSpans = spans.Where(s => s.Category == StateSpanCategory.Profile).ToList();
+        Purify(spans.Where(s => s.Category != StateSpanCategory.Profile));
+        if (profileSpans.Count > 0
+            && !await PublishProfileActivationsAsync(
+                profileSpans.Select(ConnectorProfileActivations.FromSpan), source, origin, cancellationToken))
+            return false;
+
+        var withoutEnd = 0;
+        try
+        {
+            foreach (var span in spans.Where(s => s.Category != StateSpanCategory.Profile))
+            {
+                // Source is the connector writing the row here, not one carried in the payload:
+                // NocturneRemote replays another instance's spans verbatim, and honouring their
+                // Source would advance a watermark the named connector never earned. A displaced
+                // value is stashed so the remote origin stays recoverable.
+                if (!string.IsNullOrEmpty(span.Source) && span.Source != source)
+                {
+                    span.Metadata ??= [];
+                    span.Metadata["originSource"] = span.Source;
+                }
+
+                span.Source = source;
+                try
+                {
+                    await _stateSpanService.UpsertStateSpanAsync(span, origin, cancellationToken);
+                }
+                catch (RecreationBlockedException)
+                {
+                    // A row of another source holds the span's id: the store logged and counted it.
+                }
+                catch (DataExclusionWithoutEndException)
+                {
+                    // Refused alone: a failed publish would send the same span again at every sync.
+                    withoutEnd++;
+                }
+            }
+
+            if (withoutEnd > 0)
+                Logger.LogWarning(
+                    "{Count} state spans from {Source} were not written: each would leave a data exclusion with no end",
+                    withoutEnd, source);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, spans, source);
+            return false;
+        }
+    }
+
+    /// <remarks>
+    /// Each activation is written oldest first and settled against its neighbours, so one published
+    /// after an earlier sync's still-open activation ends it. One the user deleted stays deleted.
+    /// </remarks>
+    public async Task<bool> PublishProfileActivationsAsync(
+        IEnumerable<ProfileActivation> activations,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var activationList = activations.OrderBy(a => a.StartTimestamp).ToList();
+        Purify(activationList);
+        try
+        {
+            foreach (var activation in activationList)
+            {
+                activation.DataSource = source;
+                activation.Phase = ProfileActivationPhase.Effective;
+                activation.Origin = ProfileActivationOrigin.Connector;
+                var stored = string.IsNullOrEmpty(activation.SyncIdentifier)
+                    ? null
+                    : await _profileActivations.FindBySyncIdentifierAsync(source, activation.SyncIdentifier, cancellationToken);
+
+                await _profileActivationWriter.WriteAsync(activation, stored, async settled =>
+                {
+                    try
+                    {
+                        return (await _profileActivations.UpsertAsync(settled, origin, cancellationToken)).Record;
+                    }
+                    catch (RecreationBlockedException)
+                    {
+                        return null;
+                    }
+                }, cancellationToken);
+            }
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, activationList, source);
+            return false;
+        }
+    }
+
+    public async Task<bool> PublishSystemEventsAsync(
+        IEnumerable<SystemEvent> systemEvents,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var systemEventList = systemEvents.ToList();
+        Purify(systemEventList);
+        try
+        {
+            await _systemEventRepository.BulkUpsertAsync(systemEventList, cancellationToken);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, systemEventList, source);
+            return false;
+        }
+    }
+
+    public Task<bool> PublishNotesAsync(
+        IEnumerable<Note> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+        => PublishAsync(records, _noteRepository, source, origin, cancellationToken);
+
+    public async Task<bool> PublishBodyWeightsAsync(
+        IEnumerable<BodyWeight> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var list = records.ToList();
+        try
+        {
+            if (list.Count == 0) return true;
+
+            await _bodyWeightService.CreateBodyWeightsAsync(list, origin, cancellationToken);
+
+            Logger.LogDebug("Published {Count} BodyWeight records for {Source}", list.Count, source);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, list, source);
+            return false;
+        }
+    }
+
+    public async Task<bool> PublishStepCountsAsync(
+        IEnumerable<StepCount> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var list = records.ToList();
+        try
+        {
+            if (list.Count == 0) return true;
+
+            await _stepCountService.CreateStepCountsAsync(list, origin, cancellationToken);
+
+            Logger.LogDebug("Published {Count} StepCount records for {Source}", list.Count, source);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, list, source);
+            return false;
+        }
+    }
+
+    public async Task<bool> PublishHeartRatesAsync(
+        IEnumerable<HeartRate> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default)
+    {
+        var list = records.ToList();
+        try
+        {
+            if (list.Count == 0) return true;
+
+            await _heartRateService.CreateHeartRatesAsync(list, origin, cancellationToken);
+
+            Logger.LogDebug("Published {Count} HeartRate records for {Source}", list.Count, source);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, list, source);
+            return false;
+        }
+    }
+
+    /// <remarks>
+    /// The sessions are written one by one through <see cref="ISleepService.UpsertSessionAsync"/>, the
+    /// write the Oura and Google Health imports use, which finds an earlier copy by source and
+    /// original id.
+    /// </remarks>
+    public async Task<bool> PublishSleepSessionsAsync(
+        IEnumerable<SleepSession> records,
+        string source,
+        CancellationToken cancellationToken = default)
+    {
+        var list = records.ToList();
+        Purify(list);
+        try
+        {
+            if (list.Count == 0) return true;
+
+            var skippedDeleted = 0;
+            using (PushSystemAudit())
+            {
+                foreach (var session in list)
+                {
+                    try
+                    {
+                        await _sleepService.UpsertSessionAsync(session, cancellationToken);
+                    }
+                    catch (RecreationBlockedException)
+                    {
+                        skippedDeleted++;
+                    }
+                }
+            }
+
+            RecordSkippedDeleted(skippedDeleted);
+            return true;
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            LogPublishFailure(ex, list, source);
+            return false;
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<DateTime?> GetLatestActivityTimestampAsync(
+        string source,
+        DateTime notAfter,
+        CancellationToken cancellationToken = default)
+        => _activityService.GetLatestTimestampAsync(source, notAfter, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<DateTime?> GetLatestStateSpanTimestampAsync(
+        string source,
+        DateTime notAfter,
+        CancellationToken cancellationToken = default)
+        => _stateSpanService.GetLatestNonActivityTimestampAsync(source, notAfter, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyDictionary<string, DateTime>> GetOpenStateSpansAsync(
+        string source,
+        StateSpanCategory category,
+        CancellationToken cancellationToken = default)
+        => _stateSpanService.GetOpenFromSourceAsync(source, category, cancellationToken);
+
+    /// <remarks>
+    /// The fold's keyed read with no ends and no times asked, so it reads no span the store ended where one
+    /// of the keyed spans starts.
+    /// </remarks>
+    public Task<IReadOnlyList<StateSpan>> GetStateSpansKeyedAsync(
+        StateSpanCategory category,
+        IReadOnlyCollection<string> originalIds,
+        CancellationToken cancellationToken = default)
+        => _stateSpanService.GetStateSpansKeyedOrEndingAsync(category, originalIds, [], [], cancellationToken);
+}

@@ -1,0 +1,36 @@
+{
+  "name": "@nocturne/coach",
+  "version": "1.0.0",
+  "type": "module",
+  "svelte": "./src/lib/index.ts",
+  "types": "./src/lib/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/lib/index.ts",
+      "svelte": "./src/lib/index.ts",
+      "default": "./src/lib/index.ts"
+    },
+    "./theme.css": "./src/lib/theme.css"
+  },
+  "peerDependencies": {
+    "@nocturne/ui": ">=0.1.0",
+    "svelte": ">=5.7.0"
+  },
+  "dependencies": {
+    "@floating-ui/dom": "^1.6.0"
+  },
+  "devDependencies": {
+    "@nocturne/eslint-config": "workspace:*",
+    "@nocturne/ui": "workspace:*",
+    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "eslint": "^10.3.0",
+    "svelte-check-native": "2.0.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4"
+  },
+  "scripts": {
+    "check": "node ../../utils/svelteCheck/index.ts",
+    "lint": "eslint .",
+    "lint:ci": "eslint . --max-warnings 0 --report-unused-disable-directives-severity error"
+  }
+}

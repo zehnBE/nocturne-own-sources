@@ -1,0 +1,34 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <TargetFramework>net11.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <RootNamespace>Nocturne.Infrastructure.Data</RootNamespace>
+        <!-- The XML doc file is generated so the compiler checks the docs: a member that documents
+             some of its parameters documents all of them (CS1573). -->
+        <GenerateDocumentationFile>true</GenerateDocumentationFile>
+        <NoWarn>$(NoWarn);1591</NoWarn>
+        <WarningsAsErrors>$(WarningsAsErrors);CS1573;CS8601;CS8602;CS8604;CS8620;CS8629</WarningsAsErrors>
+    </PropertyGroup>
+    <ItemGroup>
+        <InternalsVisibleTo Include="Nocturne.Infrastructure.Data.Tests" />
+        <!-- Tests build contexts directly and pin their tenant (NocturneDbContext.TenantId). -->
+        <InternalsVisibleTo Include="Nocturne.API.Tests" />
+        <InternalsVisibleTo Include="Nocturne.Tests.Shared" />
+        <InternalsVisibleTo Include="Nocturne.Infrastructure.Data.Performance.Tests" />
+    </ItemGroup>
+    <ItemGroup>
+        <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    </ItemGroup>
+    <ItemGroup>
+        <PackageReference Include="Microsoft.AspNetCore.DataProtection.EntityFrameworkCore" />
+        <PackageReference Include="Microsoft.EntityFrameworkCore" />
+        <PackageReference Include="Microsoft.EntityFrameworkCore.Design" />
+        <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    </ItemGroup>
+    <ItemGroup>
+        <ProjectReference Include="..\..\Core\Nocturne.Core.Models\Nocturne.Core.Models.csproj" />
+        <ProjectReference Include="..\..\Core\Nocturne.Core.Contracts\Nocturne.Core.Contracts.csproj" />
+        <ProjectReference Include="..\Nocturne.Infrastructure.Shared\Nocturne.Infrastructure.Shared.csproj" />
+    </ItemGroup>
+</Project>

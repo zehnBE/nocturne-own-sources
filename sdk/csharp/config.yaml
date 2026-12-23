@@ -1,0 +1,21 @@
+generatorName: csharp
+outputDir: ./out
+globalProperties:
+  skipFormModel: true
+additionalProperties:
+  packageName: NightscoutFoundation.Nocturne
+  packageVersion: "0.1.0"
+  targetFramework: net8.0
+  library: httpclient
+  licenseId: AGPL-3.0-or-later
+  packageAuthors: Nightscout Foundation
+  packageDescription: Official SDK for the Nocturne V4 API
+  sourceFolder: src
+  nullableReferenceTypes: true
+  useDateTimeOffset: true
+  useCollection: false
+  returnICollection: false
+# The API's DayOfWeek schema would generate a model named like System.DayOfWeek, which every
+# generated file that also imports System cannot tell apart from it (CS0104).
+modelNameMappings:
+  DayOfWeek: Weekday

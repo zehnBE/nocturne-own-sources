@@ -1,0 +1,183 @@
+using Nocturne.API.Services.Health;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Nocturne.API.Attributes;
+using Nocturne.API.Authorization;
+using Nocturne.API.Extensions;
+using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models;
+using OpenApi.Remote.Attributes;
+
+namespace Nocturne.API.Controllers.V2;
+
+/// <summary>
+/// Nightscout ddata: glucose, treatments, profiles and device status in one response. A client can read the
+/// current data, the data at a timestamp, or raw data.
+/// </summary>
+/// <remarks>
+/// Implements the legacy /api/v2/ddata endpoints with 1:1 backwards compatibility.
+///
+/// The actions require only <c>glucose.read</c> while the response also carries treatments,
+/// profiles and device status. This is the accepted narrowing described on
+/// <see cref="PropertiesController"/>, which names the per-category follow-up. The one exception
+/// is <c>activity</c> on <c>at</c> and <c>raw</c>: it merges heart rate, step count and sleep, so
+/// <see cref="ActivityReadScopeGuard"/> drops the records of every category the caller holds no
+/// read scope for, as the v1 activity read does.
+/// </remarks>
+/// <seealso cref="IDDataService"/>
+[ApiController]
+[System.ComponentModel.DisplayName("DData")]
+[Tags("V2")]
+[Route("api/v2/ddata")]
+[Produces("application/json")]
+[ClientPropertyName("v2DData")]
+[Authorize(Policy = PolicyNames.HasPermissions)]
+[ErrorEnvelope]
+public class DDataController : ControllerBase
+{
+    private readonly IDDataService _ddataService;
+    private readonly IActivityDecomposer _activityDecomposer;
+
+    /// <summary>
+    /// Initializes a new instance of <see cref="DDataController"/>.
+    /// </summary>
+    /// <param name="ddataService">Service for assembling the combined DData response.</param>
+    /// <param name="activityDecomposer">Classifier mapping each activity to its required read scope.</param>
+    public DDataController(
+        IDDataService ddataService,
+        IActivityDecomposer activityDecomposer
+    )
+    {
+        _ddataService = ddataService;
+        _activityDecomposer = activityDecomposer;
+    }
+
+    /// <summary>
+    /// Get current DData structure
+    /// Returns comprehensive data structure containing SGVs, treatments, profiles, and device status
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Complete DData structure for current time</returns>
+    /// <response code="200">Returns the DData structure</response>
+    /// <response code="500">If there was an internal server error</response>
+    [HttpGet]
+    [ProducesResponseType(typeof(DDataResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status500InternalServerError)]
+    [RequireScope(Scope.GlucoseRead)]
+    public async Task<ActionResult<DDataResponse>> GetDData(
+        CancellationToken cancellationToken = default
+    )
+    {
+        var currentTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var result = await _ddataService.GetDDataWithRecentStatusesAsync(
+            currentTime,
+            cancellationToken
+        );
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// Get the full DData structure for a timestamp, or for now when none is given
+    /// </summary>
+    /// <param name="timestamp">Optional Unix timestamp in milliseconds or ISO date string</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>DData structure for the specified timestamp</returns>
+    /// <response code="200">Returns the DData structure</response>
+    /// <response code="400">If the timestamp parameter is invalid</response>
+    /// <response code="500">If there was an internal server error</response>
+    [HttpGet("at/{timestamp?}")]
+    [ProducesResponseType(typeof(DDataFrame), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status500InternalServerError)]
+    [RequireScope(Scope.GlucoseRead)]
+    public async Task<ActionResult<DDataFrame>> GetDDataAt(
+        string? timestamp = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (!TryResolveTimestamp(timestamp, out var unixTimestamp, out var error))
+        {
+            return BadRequest(error);
+        }
+
+        var result = await _ddataService.GetDDataFrameAsync(unixTimestamp, cancellationToken);
+        return Ok(WithReadableActivity(result));
+    }
+
+    /// <summary>
+    /// Get raw DData structure (without recent status filtering)
+    /// Returns the complete DData structure without filtering recent device statuses
+    /// </summary>
+    /// <param name="timestamp">Optional Unix timestamp in milliseconds or ISO date string</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Raw DData structure</returns>
+    /// <response code="200">Returns the raw DData structure</response>
+    /// <response code="400">If the timestamp parameter is invalid</response>
+    /// <response code="500">If there was an internal server error</response>
+    [HttpGet("raw")]
+    [ProducesResponseType(typeof(DData), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status500InternalServerError)]
+    [RequireScope(Scope.GlucoseRead)]
+    public async Task<ActionResult<DData>> GetRawDData(
+        [FromQuery] string? timestamp = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (!TryResolveTimestamp(timestamp, out var unixTimestamp, out var error))
+        {
+            return BadRequest(error);
+        }
+
+        var result = await _ddataService.GetDDataAsync(unixTimestamp, cancellationToken);
+        return Ok(WithReadableActivity(result));
+    }
+
+    private T WithReadableActivity<T>(T ddata) where T : DData
+    {
+        ddata.Activity = ActivityReadScopeGuard.Filter(
+            ddata.Activity,
+            _activityDecomposer,
+            HttpContext.GetGrantedScopes()
+        );
+        return ddata;
+    }
+
+    private static bool TryResolveTimestamp(string? timestamp, out long unixTimestamp, out object? error)
+    {
+        error = null;
+        if (string.IsNullOrEmpty(timestamp))
+        {
+            unixTimestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return true;
+        }
+
+        if (long.TryParse(timestamp, out unixTimestamp))
+        {
+            if (
+                unixTimestamp < 0
+                || unixTimestamp
+                    > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (365L * 24 * 60 * 60 * 1000)
+            )
+            {
+                error = new { error = "Timestamp out of valid range" };
+                return false;
+            }
+            return true;
+        }
+
+        if (UploaderTimestamp.TryParse(timestamp, out var parsedDate))
+        {
+            unixTimestamp = parsedDate.ToUnixTimeMilliseconds();
+            return true;
+        }
+
+        error = new
+        {
+            error = "Invalid timestamp format. Use Unix milliseconds or ISO date string.",
+        };
+        return false;
+    }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "water-ui",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "description": "Replacement for the unlicensed water-ui watercolour library: same exports, plain rendering, no artwork, no engine",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "svelte": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./prewarm": {
+      "types": "./src/prewarm.ts",
+      "default": "./src/prewarm.ts"
+    }
+  },
+  "peerDependencies": {
+    "lucide": ">=0.400.0",
+    "svelte": ">=5.20.0",
+    "tailwindcss": ">=4.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.55.0",
+    "@sveltejs/vite-plugin-svelte": "^5.1.1",
+    "@types/node": "^24.0.0",
+    "sharp": "^0.34.5",
+    "svelte": "5.55.5",
+    "svelte-check": "^4.4.2",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.1",
+    "vitest": "^4.1.6"
+  },
+  "dependencies": {
+    "@chenglou/pretext": "^0.0.9"
+  }
+}

@@ -1,0 +1,196 @@
+<script lang="ts">
+  import {
+    CurrentBGDisplay,
+    GlucoseChartCard,
+    RecentEntriesCard,
+    RecentTreatmentsCard,
+    WidgetGrid,
+  } from "#lib/components/dashboard/index.js";
+  import { showsCurrentGlucoseWidget } from "#lib/components/dashboard/top-widget-ids.js";
+  import { getUiSettings } from "#lib/api/ui-settings.remote.js";
+  import {
+    colorTheme,
+    dashboardTopWidgets,
+    glucoseChartLookback,
+  } from "#lib/stores/appearance-store.svelte.js";
+  import { WidgetId } from "@nocturne/api-client";
+  import { isMainSectionEnabled, showsPredictions } from "#lib/types/dashboard-widgets.js";
+  import { coachmark } from "@nocturne/coach";
+  import { coachFor } from "#lib/coach-marks/copy.svelte.js";
+  import HistoryLimitNotice from "#lib/components/layout/HistoryLimitNotice.svelte";
+  import FirstReadingChartArea from "#lib/components/dashboard/first-reading/FirstReadingChartArea.svelte";
+  import SetupStrip from "#lib/components/setup-hub/SetupStrip.svelte";
+  import WrappedEntryCard from "#lib/components/wrapped/entry/WrappedEntryCard.svelte";
+  import LogEventButton from "#lib/components/entries/LogEventButton.svelte";
+  import { chartRefused } from "#lib/authorization/chart-data.js";
+  import { satisfiesScope } from "#lib/authorization/scopes.js";
+  import { canLogEvents } from "#lib/components/entries/can-log-events.js";
+  import { tryGetRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
+  import { arrivesWithDocument } from "#lib/utils/served-with-document.js";
+  import type { PageData } from "./$types";
+
+  const { data }: { data: PageData } = $props();
+
+  // svelte-ignore state_referenced_locally
+  const uiSettingsQuery = data.tenantless ? null : getUiSettings();
+  // The server's answer stands in until the query's own lands, so the chart is drawn once, as it stays.
+  const uiSettings = $derived(uiSettingsQuery?.current ?? data.initialUiSettings ?? undefined);
+  const featureSettings = $derived(uiSettings?.features);
+  const realtimeStore = tryGetRealtimeStore();
+
+  // Chart data the document did not wait for arrives behind it.
+  let arrived = $state.raw<{
+    pending: PageData["streamedChartData"];
+    chartData: PageData["initialChartData"];
+  }>();
+  $effect(() => {
+    const pending = data.streamedChartData;
+    if (!pending) return;
+    void arrivesWithDocument(pending).then((chartData) => {
+      if (pending === data.streamedChartData) arrived = { pending, chartData };
+    });
+  });
+  const chartPending = $derived(
+    !!data.streamedChartData && arrived?.pending !== data.streamedChartData
+  );
+  const initialChartData = $derived(
+    data.initialChartData ?? (chartPending ? null : (arrived?.chartData ?? null))
+  );
+
+  // Whether we already know this instance has data: server-loaded recent glucose,
+  // or anything the realtime feed has surfaced (a live value, or its initial
+  // undated most-recent fetch). When it does, the chart renders directly and the
+  // first-reading check never runs; only an instance with nothing on hand pays
+  // for it.
+  const hasInitialGlucose = $derived((initialChartData?.glucoseData?.length ?? 0) > 0);
+  const hasRecentHistory = $derived(realtimeStore?.entries.length ? true : false);
+  const currentReadingLoaded = $derived(realtimeStore?.currentReadingLoaded ?? true);
+  // A failed glucose read leaves `entries` empty without saying the instance has no readings, so
+  // the check stays in loading and the chart stays up instead of the first-reading empty state.
+  const recentHistoryReady = $derived(
+    currentReadingLoaded && !realtimeStore?.readFailed("glucose")
+  );
+  const hasDataNow = $derived(
+    hasInitialGlucose || hasRecentHistory || (realtimeStore ? realtimeStore.currentBG > 0 : false)
+  );
+
+  const readsGlucose = $derived(satisfiesScope(data.effectivePermissions, "glucose.read"));
+
+  const widgets = $derived(featureSettings?.widgets);
+  const showsChart = $derived(
+    isMainSectionEnabled(widgets, WidgetId.GlucoseChart) && !chartRefused(data.effectivePermissions)
+  );
+
+  // Get enabled top widgets from persisted appearance store
+  const topWidgets = $derived(dashboardTopWidgets.current);
+  // The Current glucose widget attaches this mark to its own tile while it carries the reading.
+  const readingInWidget = $derived(showsCurrentGlucoseWidget(topWidgets));
+
+  // The Nightscout theme lays the dashboard out as cgm-remote-monitor does: its own header,
+  // no widget grid, and the header's Hours row sets the chart's window.
+  const nightscoutLayout = $derived(colorTheme.current === "nightscout");
+
+  // Get focusHours setting for chart default time range
+  const focusHours = $derived(
+    nightscoutLayout ? glucoseChartLookback.current : (featureSettings?.display?.focusHours ?? 12)
+  );
+
+  const showPredictions = $derived(showsPredictions(uiSettings));
+  // Room under the last card for the floating Log event button, so it never covers content.
+  const reserveFloatingAction = $derived(canLogEvents());
+</script>
+
+{#if data.PeoplePage}
+  <data.PeoplePage />
+{:else}
+  <div
+    class="@container p-3 @md:p-6 space-y-3 @md:space-y-6 {reserveFloatingAction
+      ? 'max-md:pb-24'
+      : ''}"
+  >
+    <HistoryLimitNotice />
+
+    {#if nightscoutLayout}
+      <div {@attach coachmark([coachFor("quick-tour.current-bg"), coachFor("share-tour.reading")])}>
+        <CurrentBGDisplay layout="nightscout" />
+      </div>
+    {:else}
+      <div
+        {@attach 
+          readingInWidget
+            ? undefined
+            : coachmark([coachFor("quick-tour.current-bg"), coachFor("share-tour.reading")])
+        }
+      >
+        <CurrentBGDisplay />
+      </div>
+    {/if}
+
+    <div class="flex flex-col-reverse @md:flex-col gap-3 @md:gap-6">
+      <!--
+        Ungated: the grid's contents are a per-user preference
+        (`dashboardTopWidgets`), and tenant settings carry no top-placement row
+        to gate it with.
+      -->
+      {#if !nightscoutLayout}
+        <div
+          {@attach coachmark({
+            ...coachFor("quick-tour.widgets"),
+          })}
+        >
+          <WidgetGrid widgets={topWidgets} />
+        </div>
+      {/if}
+
+      {#if showsChart}
+        {#snippet glucoseChart(chartStays: boolean)}
+          <div
+            {@attach 
+              chartStays && readsGlucose
+                ? coachmark([
+                    coachFor("quick-tour.chart"),
+                    coachFor("guest-tour.chart"),
+                    coachFor("share-tour.chart"),
+                  ])
+                : undefined
+            }
+          >
+            <GlucoseChartCard
+              {showPredictions}
+              initialPredictionsAvailable={data.initialPredictionsAvailable}
+              defaultFocusHours={focusHours}
+              {initialChartData}
+              initialDataPending={chartPending}
+              deferDrawing={data.canViewRealtimeData && !currentReadingLoaded}
+              initialWindowStart={data.initialWindowStart}
+              plotSnapshot={data.plotSnapshot}
+              recordsPlotSize
+            />
+          </div>
+        {/snippet}
+
+        <FirstReadingChartArea
+          chart={glucoseChart}
+          bypass={hasDataNow || !readsGlucose}
+          {recentHistoryReady}
+          {hasRecentHistory}
+        />
+      {/if}
+    </div>
+
+    <!-- Below the reading and the chart, so they never compete with the current reading. -->
+    <WrappedEntryCard />
+    <SetupStrip />
+
+    {#if isMainSectionEnabled(widgets, WidgetId.DailyStats)}
+      <RecentEntriesCard />
+    {/if}
+
+    {#if isMainSectionEnabled(widgets, WidgetId.Treatments)}
+      <RecentTreatmentsCard />
+    {/if}
+
+    <!-- On a phone the status line, and the Log event button in it, is hidden. -->
+    <LogEventButton placement="floating" />
+  </div>
+{/if}

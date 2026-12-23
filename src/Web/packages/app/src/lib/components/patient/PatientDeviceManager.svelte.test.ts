@@ -1,0 +1,350 @@
+import { render } from "vitest-browser-svelte";
+import { page } from "vitest/browser";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { remoteForm, remoteQuery } from "#lib/test-stubs/remote-resource.js";
+
+// Mock the generated remote functions before importing the component. DeviceListState reads
+// getDevices()/getDiscoveredSources() as reactive queries (`.current`) and calls reorderDevices()
+// as a command. The spies are hoisted with the `vi.mock` call that reaches them: the factory runs
+// while the component is imported, which is before a module-level `const` is initialised.
+const { reorderDevices, deleteDevice, createDevice } = vi.hoisted(() => ({
+  createDevice: vi.fn(),
+  reorderDevices: vi.fn().mockResolvedValue([]),
+  deleteDevice: vi.fn().mockResolvedValue(undefined),
+}));
+
+let devicesCurrent: unknown[] = [];
+let discoveredCurrent: unknown[] = [];
+
+vi.mock("#lib/api/generated/patientRecords.generated.remote.js", () => ({
+  getDevices: () => remoteQuery(() => devicesCurrent),
+  getDiscoveredSources: () => remoteQuery(() => discoveredCurrent),
+  createDevice: remoteForm((data: unknown) => createDevice(data)),
+  updateDevice: remoteForm(),
+  deleteDevice: (...args: unknown[]) => deleteDevice(...args),
+  reorderDevices: (...args: unknown[]) => reorderDevices(...args),
+}));
+
+let catalogCurrent: unknown[] = [];
+
+vi.mock("#lib/api/generated/deviceCatalogs.generated.remote.js", () => ({
+  getCatalog: () => remoteQuery(() => catalogCurrent),
+}));
+
+import PatientDeviceManager from "./PatientDeviceManager.svelte";
+
+function makeDevice(id: string, over: Record<string, unknown> = {}) {
+  return {
+    id,
+    deviceCategory: "cgm",
+    manufacturer: "Dexcom",
+    model: "G7",
+    isCurrent: true,
+    rank: null,
+    ...over,
+  };
+}
+
+describe("PatientDeviceManager", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    devicesCurrent = [];
+    discoveredCurrent = [];
+    catalogCurrent = [];
+  });
+
+  it("lists discovered sources with reading count and last-seen", async () => {
+    discoveredCurrent = [
+      {
+        dataSource: "dexcom-connector",
+        device: "G7-ABC",
+        readingCount: 42,
+        lastSeen: new Date().toISOString(),
+      },
+    ];
+    await render(PatientDeviceManager, { variant: "dialog" });
+
+    await expect.element(page.getByText("Discovered sources")).toBeVisible();
+    await expect.element(page.getByText("G7-ABC")).toBeVisible();
+    await expect.element(page.getByText("42 readings")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Register as device" })).toBeVisible();
+  });
+
+  it("links a CGM to the sensor change detection setting and no other device", async () => {
+    devicesCurrent = [
+      makeDevice("11111111-1111-1111-1111-111111111111", { deviceCategory: "CGM" }),
+      makeDevice("22222222-2222-2222-2222-222222222222", {
+        deviceCategory: "InsulinPump",
+        model: "Omnipod",
+      }),
+    ];
+    await render(PatientDeviceManager, { variant: "dialog" });
+
+    const link = page.getByRole("link", { name: "Sensor change detection" });
+    await expect.element(link).toHaveAttribute("href", "/settings/data-quality");
+    await expect.element(link).toBeVisible();
+    expect(page.getByRole("link", { name: "Sensor change detection" }).elements()).toHaveLength(1);
+  });
+
+  it("reorders devices by persisting rank = new index", async () => {
+    const a = "11111111-1111-1111-1111-111111111111";
+    const b = "22222222-2222-2222-2222-222222222222";
+    devicesCurrent = [makeDevice(a, { rank: 0 }), makeDevice(b, { rank: 1 })];
+    await render(PatientDeviceManager, { variant: "dialog" });
+
+    // Move the first device down: [a, b] -> [b, a] -> rank b=0, a=1.
+    await page.getByRole("button", { name: "Move device down in priority" }).first().click();
+
+    expect(reorderDevices).toHaveBeenCalledTimes(1);
+    expect(reorderDevices).toHaveBeenCalledWith([
+      { id: b, rank: 0 },
+      { id: a, rank: 1 },
+    ]);
+  });
+
+  it("fills the whole device from a catalog name picked in the combobox", async () => {
+    catalogCurrent = [
+      {
+        id: "omnipod-dash",
+        name: "Omnipod DASH",
+        manufacturer: "Insulet",
+        category: "InsulinPump",
+        pump: { isPatch: true, components: [] },
+      },
+      { id: "custom-pump", name: "Custom Pump", manufacturer: "Custom", category: "InsulinPump" },
+      {
+        id: "dexcom-g7",
+        name: "Dexcom G7",
+        manufacturer: "Dexcom",
+        category: "CGM",
+        cgm: { hasSeparateTransmitter: false },
+      },
+    ];
+    await render(PatientDeviceManager, { variant: "dialog" });
+
+    await page.getByRole("button", { name: "Add device" }).click();
+    await page.getByRole("combobox", { name: "Device" }).click();
+    await page.getByPlaceholder("Search or type a device name...").fill("g7");
+
+    await expect
+      .element(page.getByRole("option", { name: /Omnipod DASH/ }))
+      .not.toBeInTheDocument();
+    await page.getByRole("option", { name: /Dexcom G7/ }).click();
+
+    await expect
+      .element(page.getByText("Also adds a sensor tracker for this model."))
+      .toBeVisible();
+    await expect.element(page.getByLabelText("Manufacturer")).toHaveValue("Dexcom");
+    const form = new FormData(document.querySelector("form")!);
+    expect(form.get("catalogId")).toBe("dexcom-g7");
+    expect(form.get("model")).toBe("Dexcom G7");
+    expect(form.get("deviceCategory")).toBe("CGM");
+  });
+
+  it("hides the catalog's placeholder entries and takes a name it does not list", async () => {
+    catalogCurrent = [
+      { id: "custom-pump", name: "Custom Pump", manufacturer: "Custom", category: "InsulinPump" },
+    ];
+    await render(PatientDeviceManager, { variant: "dialog" });
+
+    await page.getByRole("button", { name: "Add device" }).click();
+    await page.getByRole("combobox", { name: "Device" }).click();
+    await expect.element(page.getByRole("option", { name: /Custom Pump/ })).not.toBeInTheDocument();
+
+    await page.getByPlaceholder("Search or type a device name...").fill("Kaleido");
+    await page.getByRole("option", { name: 'Use "Kaleido"' }).click();
+
+    const form = new FormData(document.querySelector("form")!);
+    expect(form.get("model")).toBe("Kaleido");
+    expect(form.get("catalogId")).toBeNull();
+  });
+
+  describe.each(["inline", "dialog"] as const)("deleting a device in the %s variant", (variant) => {
+    const id = "11111111-1111-1111-1111-111111111111";
+
+    beforeEach(async () => {
+      devicesCurrent = [makeDevice(id)];
+      await render(PatientDeviceManager, { variant });
+      await page.getByRole("button", { name: "Delete Dexcom G7" }).click();
+    });
+
+    it("deletes only after the reader confirms, with nothing to type", async () => {
+      const confirm = page.getByRole("alertdialog");
+      await expect.element(confirm).toBeVisible();
+      expect(confirm.getByRole("textbox").elements()).toHaveLength(0);
+      expect(deleteDevice).not.toHaveBeenCalled();
+
+      await confirm.getByRole("button", { name: "Delete", exact: true }).click();
+
+      expect(deleteDevice).toHaveBeenCalledExactlyOnceWith(id);
+      await expect.element(confirm).not.toBeInTheDocument();
+    });
+
+    it("names the device in the question", async () => {
+      await expect.element(page.getByRole("alertdialog")).toMatchTextContent("Dexcom G7");
+    });
+
+    it("keeps the device when the reader cancels", async () => {
+      await page.getByRole("button", { name: "Cancel" }).click();
+
+      await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+      expect(deleteDevice).not.toHaveBeenCalled();
+    });
+
+    it("says why the delete was refused, and stays open", async () => {
+      deleteDevice.mockRejectedValueOnce({ status: 409, body: { message: "The pump is in use." } });
+
+      await page.getByRole("button", { name: "Delete", exact: true }).click();
+
+      await expect.element(page.getByRole("alert")).toHaveTextContent("The pump is in use.");
+      await expect.element(page.getByRole("alertdialog")).toBeVisible();
+    });
+  });
+
+  it("leaves the question about another device open when an earlier delete is complete", async () => {
+    let finish = () => {};
+    deleteDevice.mockReturnValueOnce(new Promise<void>((resolve) => (finish = () => resolve())));
+    devicesCurrent = [
+      makeDevice("11111111-1111-1111-1111-111111111111"),
+      makeDevice("22222222-2222-2222-2222-222222222222", { model: "ONE+" }),
+    ];
+    await render(PatientDeviceManager, { variant: "dialog" });
+    await page.getByRole("button", { name: "Delete Dexcom G7" }).click();
+    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("button", { name: "Delete Dexcom ONE+" }).click();
+    const confirm = page.getByRole("button", { name: "Delete", exact: true });
+    await expect.element(confirm).toBeDisabled();
+
+    finish();
+
+    await expect.element(confirm).toBeEnabled();
+    await expect.element(page.getByRole("alertdialog")).toMatchTextContent("Dexcom ONE+");
+  });
+
+  describe("usage dates", () => {
+    const reason = "The end date is before the start date.";
+
+    it("shows the reason at the end date and offers no save until it is corrected", async () => {
+      await render(PatientDeviceManager, { variant: "dialog" });
+
+      await page.getByRole("button", { name: "Add device" }).click();
+      const save = page.getByRole("button", { name: "Add Device", exact: true });
+      const end = page.getByLabelText("End date");
+      await page.getByLabelText("Start date").fill("2026-03-10");
+      await expect.element(save).toBeEnabled();
+
+      await end.fill("2026-03-09");
+      await expect.element(page.getByText(reason)).toBeVisible();
+      await expect.element(end).toHaveAttribute("aria-invalid", "true");
+      await expect.element(end).toHaveAccessibleDescription(reason);
+      await expect.element(save).toBeDisabled();
+
+      await end.fill("2026-03-10");
+      await expect.element(page.getByText(reason)).not.toBeInTheDocument();
+      await expect.element(save).toBeEnabled();
+    });
+
+    it("opens a stored device that ends before it starts, and lets the person correct it", async () => {
+      devicesCurrent = [
+        makeDevice("11111111-1111-1111-1111-111111111111", {
+          startDate: "2026-03-10",
+          endDate: "2026-03-09",
+        }),
+      ];
+      await render(PatientDeviceManager, { variant: "dialog" });
+
+      await page.getByRole("button", { name: "Edit device" }).click();
+      const save = page.getByRole("button", { name: "Update Device", exact: true });
+      await expect.element(page.getByLabelText("End date")).toHaveValue("2026-03-09");
+      await expect.element(page.getByText(reason)).toBeVisible();
+      await expect.element(save).toBeDisabled();
+
+      await page.getByLabelText("End date").fill("");
+      await expect.element(page.getByText(reason)).not.toBeInTheDocument();
+      await expect.element(save).toBeEnabled();
+    });
+  });
+
+  describe("inline variant", () => {
+    it("names a device with no manufacturer or model as unknown", async () => {
+      devicesCurrent = [
+        makeDevice("11111111-1111-1111-1111-111111111111"),
+        makeDevice("22222222-2222-2222-2222-222222222222", { manufacturer: null, model: null }),
+      ];
+      await render(PatientDeviceManager, { variant: "inline" });
+
+      await expect.element(page.getByText("Dexcom G7")).toBeVisible();
+      await expect.element(page.getByText("Unknown device")).toBeVisible();
+    });
+
+    it("opens the add form with the add button disabled until it is complete", async () => {
+      await render(PatientDeviceManager, { variant: "inline" });
+
+      await page.getByRole("button", { name: "Add device" }).click();
+
+      await expect.element(page.getByText("Add a device")).toBeVisible();
+      await expect.element(page.getByText("Device category")).toBeVisible();
+      await expect.element(page.getByText("AID algorithm")).not.toBeInTheDocument();
+      await expect.element(page.getByRole("button", { name: "Add device" })).toBeDisabled();
+    });
+
+    it("asks for the AID algorithm once the category is an insulin pump", async () => {
+      await render(PatientDeviceManager, { variant: "inline" });
+
+      await page.getByRole("button", { name: "Add device" }).click();
+      await page.getByText("Select category").click();
+      await page.getByRole("option", { name: "Insulin pump" }).click();
+
+      await expect.element(page.getByText("AID algorithm")).toBeVisible();
+      await expect.element(page.getByText("Select algorithm")).toBeVisible();
+    });
+
+    it("enables add once category, manufacturer and model are set", async () => {
+      catalogCurrent = [
+        {
+          id: "dexcom-g7",
+          name: "Dexcom G7",
+          manufacturer: "Dexcom",
+          category: "CGM",
+          cgm: { hasSeparateTransmitter: false },
+        },
+      ];
+      await render(PatientDeviceManager, { variant: "inline" });
+
+      await page.getByRole("button", { name: "Add device" }).click();
+      await page.getByRole("combobox", { name: "Device" }).click();
+      await page.getByRole("option", { name: /Dexcom G7/ }).click();
+
+      await expect.element(page.getByLabelText("Manufacturer")).toHaveValue("Dexcom");
+      await expect.element(page.getByRole("button", { name: "Add device" })).toBeEnabled();
+    });
+
+    it("shows why the server refused the device, and keeps the form", async () => {
+      createDevice.mockRejectedValueOnce({
+        status: 400,
+        body: { message: "That device already exists" },
+      });
+      catalogCurrent = [
+        {
+          id: "dexcom-g7",
+          name: "Dexcom G7",
+          manufacturer: "Dexcom",
+          category: "CGM",
+          cgm: { hasSeparateTransmitter: false },
+        },
+      ];
+      await render(PatientDeviceManager, { variant: "inline" });
+
+      await page.getByRole("button", { name: "Add device" }).click();
+      await page.getByRole("combobox", { name: "Device" }).click();
+      await page.getByRole("option", { name: /Dexcom G7/ }).click();
+      await page.getByRole("button", { name: "Add device" }).click();
+
+      await expect
+        .element(page.getByRole("alert"))
+        .toMatchTextContent("That device already exists");
+      await expect.element(page.getByLabelText("Manufacturer")).toHaveValue("Dexcom");
+    });
+  });
+});
