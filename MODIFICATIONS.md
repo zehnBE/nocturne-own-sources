@@ -68,5 +68,7 @@ Files changed from that upstream commit (A added, M modified, D deleted):
 - M `tests/Unit/Nocturne.API.Tests/Services/Entries/EntryServiceTests.cs`
 - M `tests/Unit/Nocturne.API.Tests/Services/ServiceCacheTests.cs`
 
+`.github/workflows` is not included: this repository runs no CI.
+
 The vendored library `src/Web/vendor/water-ui` carries no licence, so its 773 files are deleted; the package
 `src/Web/vendor/water-ui/packages/water-ui` replaces it with own code under the AGPL-3.0.
