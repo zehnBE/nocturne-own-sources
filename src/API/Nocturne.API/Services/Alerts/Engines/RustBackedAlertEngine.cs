@@ -94,10 +94,17 @@ internal sealed class RustBackedAlertEngine(
         var trackerState = await trackerRepository.GetTrackerStateAsync(rule.Id, ct);
         var arrivals = await ReadArrivalsAsync(trackerState?.Answer, context, ct);
 
+        // Auto-resolve off re-arms a rule, so a rule that waits for its re-arm keeps its tree when the read of
+        // the deleted rules failed.
+        var deletedRules = context.DeletedAlertRulesUnread && trackerState?.AwaitingRearm == true
+            ? null
+            : context.DeletedAlertRules;
+
         var (response, result) = errors.Track("evaluate", () =>
         {
             var response = RustAlertEngine.Evaluate(
-                RustEnvelopeMapper.BuildRule(ruleRow, opening: trackerState?.ActiveExcursionId is null),
+                RustEnvelopeMapper.BuildRule(
+                    ruleRow, opening: trackerState?.ActiveExcursionId is null, deletedRules: deletedRules),
                 RustEnvelopeMapper.BuildContext(context),
                 now,
                 RustEnvelopeMapper.BuildTimers(timers.FirstTrue),
@@ -132,7 +139,7 @@ internal sealed class RustBackedAlertEngine(
         // since the snapshot was loaded.
         var write = await ExcursionTransitionWriter.ApplyAsync(
             trackerRepository, logger, rule.Id, trackerState, decision, AlertRuleConditions.Of(ruleRow), now, ct,
-            result.AutoResolved, result.TimerOps, RecordedNextChange(rule, result, context), result.HeldTooLong,
+            result.AutoResolved, result.TimerOps, RecordedNextChange(rule, result, context, now), result.HeldTooLong,
             new AnswerDecision(
                 result.AcknowledgementEnded,
                 result.Renotify is { AfterGap: true },
@@ -159,6 +166,35 @@ internal sealed class RustBackedAlertEngine(
                 .ToList() ?? [],
             MetBy = RustEnvelopeMapper.MetByFromWire(result.MetBy),
         };
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> HoldsAsync(AlertRuleSnapshot rule, SensorContext context, CancellationToken ct)
+    {
+        using var lease = await gate.AcquireAsync(rule.Id, ct);
+
+        if (await trackerRepository.GetRuleAsync(rule.Id, ct) is not { } ruleRow
+            || await trackerRepository.GetTrackerStateAsync(rule.Id, ct) is not { ActiveExcursionId: not null } state)
+            return false;
+        var timers = notTrueFloor.Raise(await trackerRepository.Timers.GetAllForRuleAsync(rule.Id, ct));
+
+        try
+        {
+            var result = errors.Track("evaluate", () => RustAlertEngine.GetRuleResult(
+                RustAlertEngine.Evaluate(
+                    RustEnvelopeMapper.BuildRule(ruleRow, deletedRules: context.DeletedAlertRules),
+                    RustEnvelopeMapper.BuildContext(context),
+                    timeProvider.GetUtcNow().UtcDateTime,
+                    RustEnvelopeMapper.BuildTimers(timers.FirstTrue),
+                    RustEnvelopeMapper.BuildTracker(state),
+                    notTrue: RustEnvelopeMapper.BuildTimers(timers.NotTrue))));
+            return result is { Skipped: false, Root: true, AutoResolved: false };
+        }
+        catch (RustAlertEngineException ex)
+        {
+            logger.LogDebug(ex, "Alert rule {AlertRuleId} cannot be evaluated, so whether it still holds is not known", rule.Id);
+            return false;
+        }
     }
 
     /// <summary>How long one batch of readings can take to store.</summary>
@@ -189,16 +225,23 @@ internal sealed class RustBackedAlertEngine(
     }
 
     /// <summary>
-    /// The next change to record for <paramref name="rule"/>: only one that
-    /// <see cref="RuleTrees.WaitsForNextChange"/> is ever read, so no other is written, and none
-    /// from a library that does not report it (<see cref="RustAlertEngine.ReportsNextChange()"/>).
+    /// The next change to record for <paramref name="rule"/>: only one of a rule that
+    /// <see cref="RuleTrees.WaitsForNextChange"/> or <see cref="RuleTrees.FollowsTargetRange"/> is ever
+    /// read, so no other is written, and none
+    /// from a library that does not report it (<see cref="RustAlertEngine.ReportsNextChange()"/>). A
+    /// target range that could have moved between the context's read and <paramref name="now"/> is a change
+    /// already due, which the engine does not report, since the context names no later one.
     /// </summary>
-    private NextChange? RecordedNextChange(AlertRuleSnapshot rule, RustRuleResult result, SensorContext context)
+    private NextChange? RecordedNextChange(
+        AlertRuleSnapshot rule, RustRuleResult result, SensorContext context, DateTime now)
     {
         try
         {
-            return LibraryReportsNextChange() && RuleTrees.WaitsForNextChange(rule)
-                ? new NextChange(result.NextChangeAt, NextChange.GlucoseOf(context))
+            return LibraryReportsNextChange()
+                   && (RuleTrees.WaitsForNextChange(rule) || RuleTrees.FollowsTargetRange(rule))
+                ? new NextChange(
+                    context.TargetRangeHoldsUntil is { } until && until <= now ? until : result.NextChangeAt,
+                    NextChange.GlucoseOf(context))
                 : null;
         }
         catch (RustAlertEngineException ex)
@@ -236,6 +279,9 @@ internal sealed class RustBackedAlertEngine(
         SensorContext context,
         CancellationToken ct)
     {
+        if (RuleReferenceResolver.ReadsDeletedRule(RuleTrees.SnoozeLeaves(conditions), context.DeletedAlertRules))
+            return false;
+
         using var lease = await gate.AcquireAsync(ruleId, ct);
 
         var response = await ExcursionTransitionWriter.EvaluateUnderLockAsync(
@@ -265,7 +311,9 @@ internal sealed class RustBackedAlertEngine(
         CancellationToken ct)
     {
         var state = await trackerRepository.GetTrackerStateAsync(rule.Id, ct);
-        if (!RustAuxiliaryEvaluation.AttemptsAutoResolve(rule, state))
+        if (!RustAuxiliaryEvaluation.AttemptsAutoResolve(rule, state)
+            || RuleReferenceResolver.ReadsDeletedRule(
+                RuleTrees.AutoResolveLeaves(rule.AutoResolveParams), context.DeletedAlertRules))
             return new ExcursionTransition(ExcursionTransitionType.None);
 
         var now = timeProvider.GetUtcNow().UtcDateTime;

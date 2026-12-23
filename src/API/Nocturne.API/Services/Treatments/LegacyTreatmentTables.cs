@@ -248,6 +248,18 @@ internal interface ILegacyTreatmentTable
 internal interface ILegacyKeyedTreatmentTable : ILegacyTreatmentTable
 {
     LegacyKeyedRecords Records { get; }
+
+    /// <summary>
+    /// <see cref="ILegacyTreatmentTable.LiveByCorrelationAsync"/>, only the records before <paramref name="before"/> and,
+    /// when it is given, not before <paramref name="from"/>.
+    /// </summary>
+    Task<IReadOnlyList<FetchedRecord>> LiveByCorrelationBeforeAsync(
+        NocturneDbContext context,
+        IReadOnlyCollection<Guid> correlationIds,
+        DateTime? from,
+        DateTime before,
+        CancellationToken ct
+    );
 }
 
 /// <summary>What to do with the repository of one keyed table, whose record type the caller does not name.</summary>
@@ -499,6 +511,31 @@ internal sealed class LegacyTreatmentTable<TRecord, TEntity>(
         var ids = correlationIds.Select(id => (Guid?)id).ToList();
         return await LiveAsync(
             context, e => ids.Contains(EF.Property<Guid?>(e, nameof(IV4Record.CorrelationId))), ct);
+    }
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<FetchedRecord>> LiveByCorrelationBeforeAsync(
+        NocturneDbContext context,
+        IReadOnlyCollection<Guid> correlationIds,
+        DateTime? from,
+        DateTime before,
+        CancellationToken ct
+    )
+    {
+        var ids = correlationIds.Select(id => (Guid?)id).ToList();
+        return context.LookUpPlannedForAsync<IReadOnlyList<FetchedRecord>>(
+            ids.Count,
+            async token =>
+            [
+                .. (await Table(context)
+                    .AsNoTracking()
+                    .ExcludeDuplicates()
+                    .InWindow(from, null)
+                    .Where(e => e.Timestamp < before
+                        && ids.Contains(EF.Property<Guid?>(e, nameof(IV4Record.CorrelationId))))
+                    .ToListAsync(token)).Select(Fetch),
+            ],
+            ct);
     }
 
     /// <inheritdoc />
@@ -1021,6 +1058,16 @@ internal sealed class LegacyProfileActivationTable : ILegacyKeyedTreatmentTable
     ) => Task.FromResult<IReadOnlyList<FetchedRecord>>([]);
 
     /// <inheritdoc />
+    /// <remarks>An activation is never a meal's partner.</remarks>
+    public Task<IReadOnlyList<FetchedRecord>> LiveByCorrelationBeforeAsync(
+        NocturneDbContext context,
+        IReadOnlyCollection<Guid> correlationIds,
+        DateTime? from,
+        DateTime before,
+        CancellationToken ct
+    ) => Task.FromResult<IReadOnlyList<FetchedRecord>>([]);
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<FetchedRecord>> LiveByTreatmentKeyAsync(
         NocturneDbContext context,
         IReadOnlyCollection<string> treatmentKeys,
@@ -1109,6 +1156,18 @@ internal static class LegacyTreatmentTables
                 TargetBottom = (double?)metadata.TryReadDecimal("targetBottom"),
                 Reason = metadata.TryReadString("reason"),
                 Units = metadata.TryReadString("units"),
+            }),
+        new(StateSpanCategory.LoopSuspension,
+            StateSpanOrigin.WrittenFromTreatment,
+            (_, metadata) => new Treatment
+            {
+                EventType = TreatmentTypes.OpenApsOffline,
+                Duration = UploadedDuration(metadata),
+                DurationIsUploaded = UploadedDuration(metadata) is not null,
+                DurationInMilliseconds = (long?)metadata.TryReadDecimal(ProfileSpanMetadata.DurationInMillisecondsKey),
+                OriginalDuration = (long?)metadata.TryReadDecimal(ProfileSpanMetadata.OriginalDurationKey),
+                Reason = metadata.TryReadString("reason"),
+                AdditionalProperties = UploadedFields(metadata, OfflineMarkers.UploadedFields),
             }),
     ];
 
@@ -1382,6 +1441,18 @@ internal static class LegacyTreatmentTables
         return await carbs.LongCountAsync(ct) - await pairedMeals.LongCountAsync(ct);
     }
 
+    /// <summary>
+    /// The times of the newest <paramref name="count"/> boluses and temp basals reads show in the window, bounds
+    /// inclusive, newest first.
+    /// </summary>
+    internal static IQueryable<DateTime> NewestDoseTimes(NocturneDbContext context, DateTime? from, DateTime? to, int count)
+    {
+        return Newest(context.Boluses).Concat(Newest(context.TempBasals)).OrderByDescending(at => at).Take(count);
+
+        IQueryable<DateTime> Newest<TEntity>(IQueryable<TEntity> rows) where TEntity : class, IObservationTimestamped, IDuplicateFlagged =>
+            rows.AsNoTracking().ExcludeDuplicates().InWindow(from, to).Select(e => e.Timestamp).OrderByDescending(at => at).Take(count);
+    }
+
     private static IQueryable<TEntity> VisibleInWindow<TEntity>(IQueryable<TEntity> rows, DateTime? from, DateTime? to)
         where TEntity : V4TimeSeriesEntityBase, IDuplicateFlagged =>
         rows.AsNoTracking().ExcludeDuplicates().InWindow(from, to);
@@ -1423,7 +1494,7 @@ internal static class LegacyTreatmentTables
                 Timeshift = span.UploadedTimeshift,
                 Reason = metadata.TryReadString("reason"),
                 OriginalProfileName = span.OriginalProfileName,
-                OriginalDuration = (int?)span.OriginalDuration,
+                OriginalDuration = span.OriginalDuration,
             };
         }
 
@@ -1450,6 +1521,7 @@ internal static class LegacyTreatmentTables
         treatment.UtcOffset = (int?)metadata.TryReadDecimal(StateSpanMetadataExtensions.UtcOffsetKey);
         UploadedPumpFields.RestoreFromMetadata(treatment, metadata);
         TreatmentClientId.RestoreFromMetadata(treatment, metadata);
+        UploadedRest.RestoreFromMetadata(treatment, metadata);
     }
 
     /// <summary>The models of <see cref="All"/>.</summary>
@@ -1735,6 +1807,8 @@ internal static class LegacyTreatmentTables
                 ?? TreatmentTypes.MealBolus,
             Mills = bolus.Mills,
             Insulin = bolus.Insulin,
+            Programmed = bolus.Programmed,
+            Unabsorbed = bolus.Unabsorbed,
             PreBolus = TreatmentUploadedPreBolus.Of(bolus.AdditionalProperties),
             Carbs = carb.Carbs,
             FoodType = TreatmentFood.DeriveFoodType(foods),
@@ -1749,6 +1823,7 @@ internal static class LegacyTreatmentTables
             Automatic = bolus.Automatic,
         };
         BolusUploadedFields.Restore(treatment, bolus);
+        UploadedRest.RestoreCarbs(treatment, carb);
         return treatment;
     }
 
@@ -1764,6 +1839,8 @@ internal static class LegacyTreatmentTables
             EventType = TreatmentUploadedEventType.Of(bolus.AdditionalProperties) ?? TreatmentTypes.CorrectionBolus,
             Mills = bolus.Mills,
             Insulin = bolus.Insulin,
+            Programmed = bolus.Programmed,
+            Unabsorbed = bolus.Unabsorbed,
             PreBolus = TreatmentUploadedPreBolus.Of(bolus.AdditionalProperties),
             DataSource = bolus.DataSource,
             SyncIdentifier = bolus.SyncIdentifier,
@@ -1803,6 +1880,7 @@ internal static class LegacyTreatmentTables
         };
         UploadedAppFields.RestoreAll(treatment, carb.AdditionalProperties, carb.App, carb.Device);
         UploadedPumpFields.RestoreWithPumpId(treatment, carb.AdditionalProperties);
+        UploadedRest.Restore(treatment, carb.AdditionalProperties);
         return treatment;
     }
 
@@ -1844,6 +1922,7 @@ internal static class LegacyTreatmentTables
         };
         UploadedAppFields.RestoreAll(treatment, bgCheck.AdditionalProperties, bgCheck.App, bgCheck.Device);
         UploadedPumpFields.RestoreWithPumpId(treatment, bgCheck.AdditionalProperties);
+        UploadedRest.Restore(treatment, bgCheck.AdditionalProperties);
         return treatment;
     }
 
@@ -1871,6 +1950,7 @@ internal static class LegacyTreatmentTables
         };
         UploadedAppFields.RestoreAll(treatment, note.AdditionalProperties, note.App, note.Device);
         UploadedPumpFields.RestoreWithPumpId(treatment, note.AdditionalProperties);
+        UploadedRest.Restore(treatment, note.AdditionalProperties);
         return treatment;
     }
 
@@ -1893,6 +1973,7 @@ internal static class LegacyTreatmentTables
         };
         UploadedAppFields.RestoreAll(treatment, deviceEvent.AdditionalProperties, deviceEvent.App, deviceEvent.Device);
         UploadedPumpFields.RestoreWithPumpId(treatment, deviceEvent.AdditionalProperties);
+        UploadedRest.Restore(treatment, deviceEvent.AdditionalProperties);
         return treatment;
     }
 
@@ -1928,6 +2009,7 @@ internal static class LegacyTreatmentTables
         UploadedAppFields.RestoreAll(treatment, bc.AdditionalProperties, bc.App, bc.Device);
         UploadedPumpFields.RestoreWithPumpId(treatment, bc.AdditionalProperties);
         UploadedSyncIdentifier.Restore(treatment, bc.AdditionalProperties);
+        UploadedRest.Restore(treatment, bc.AdditionalProperties);
         return treatment;
     }
 }

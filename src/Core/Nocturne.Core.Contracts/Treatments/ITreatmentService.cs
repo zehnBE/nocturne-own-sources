@@ -326,6 +326,21 @@ public interface ITreatmentService
         DateTime from, DateTime? storedAfter, int count, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Takes back what the pump suspends and resumes among <paramref name="deviceEventIds"/>, device events already
+    /// deleted, and their deleted copies did to the pump suspensions: a suspend's suspension goes, and a resume's ends
+    /// at the next record that ends it.
+    /// </summary>
+    /// <remarks>The delete is committed, so this is not cancelled with its request, and a failure is logged.</remarks>
+    Task SettleDeletedPumpEventsAsync(IReadOnlyCollection<Guid> deviceEventIds);
+
+    /// <summary>
+    /// Folds the pump suspends and resumes among <paramref name="deviceEventIds"/>, device events already restored, and
+    /// their copies into the pump suspensions.
+    /// </summary>
+    /// <remarks>As <see cref="SettleDeletedPumpEventsAsync"/>, it is not cancelled, and a failure is logged.</remarks>
+    Task FoldRestoredPumpEventsAsync(IReadOnlyCollection<Guid> deviceEventIds);
+
+    /// <summary>
     /// Folds the stored events <paramref name="deviceEventIds"/> names, of those
     /// <see cref="GetPumpSuspensionInputsAsync"/> lists, into the <see cref="StateSpanCategory.PumpMode"/>
     /// suspension spans again as one upload, as their decomposition folded them, and writes what changed.
@@ -337,6 +352,21 @@ public interface ITreatmentService
     Task<IReadOnlyDictionary<string, DateTime>> ReplayPumpSuspensionsAsync(
         IReadOnlyCollection<Guid> deviceEventIds, WriteOrigin origin,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Folds <paramref name="stored"/>, device events a connector just wrote, into the pump suspensions as one upload:
+    /// those the fold reads (<see cref="PumpSuspensionEvents.Reads"/>), in the order given. Events folded before write
+    /// nothing.
+    /// </summary>
+    Task FoldPumpSuspensionsAsync(IReadOnlyList<DeviceEvent> stored, WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Moves what <paramref name="redated"/>, device events of a connector about to be written at another time than they
+    /// are stored at, gave the pump suspensions: the start of a span its suspend opened, and an end or a start a resume
+    /// gave. A time a person set stays. Call it before the events are written, since it reads the times they are stored
+    /// at; run again after them it moves nothing.
+    /// </summary>
+    Task MovePumpSuspensionsAsync(IReadOnlyCollection<DeviceEvent> redated, WriteOrigin origin, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Delete multiple treatments with optional filtering

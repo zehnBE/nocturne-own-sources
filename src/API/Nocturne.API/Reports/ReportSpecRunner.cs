@@ -225,7 +225,7 @@ internal sealed class ReportSpecRunner(IReportDatasetRegistry registry, TimeProv
         var bound = panel.Bindings!.Columns ?? [];
         var colours = bound.Select(name => catalogue.Single(f => f.Name == name).ColorField).OfType<string>()
             .Where(name => catalogue.Any(f => f.Name == name));
-        var companions = catalogue.Where(f => f.Companion).Select(f => f.Name);
+        var companions = catalogue.Where(f => f.Companion && f.Name != ReportField.StartsRunField).Select(f => f.Name);
         var fields = bound.Concat(colours).Concat(companions).Distinct(StringComparer.Ordinal)
             .Where(name => !omitted.Contains(name))
             .Select(name => Labelled(catalogue.Single(f => f.Name == name).ResolveUnit(useMmol, run.Context.A1cMmolMol), output))
@@ -243,6 +243,7 @@ internal sealed class ReportSpecRunner(IReportDatasetRegistry registry, TimeProv
             Bindings = panel.Bindings,
             Status = ReportPanelStatus.Ok,
             Window = output.Window ?? new ReportWindow(from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds()),
+            Periods = output.Periods,
             Fields = fields,
             Rows = [.. output.Rows.Select(row => (IReadOnlyDictionary<string, object?>)names.ToDictionary(n => n, n => row.GetValueOrDefault(n)))],
             Thresholds = output.Thresholds ?? (fields.Any(f => f.GlucoseScale) ? ReportThresholds.Of(null, useMmol) : null),
@@ -619,7 +620,12 @@ internal sealed class ReportSpecRunner(IReportDatasetRegistry registry, TimeProv
         var colours = boundNames.Select(n => catalogue.FirstOrDefault(f => f.Name == n)?.ColorField).OfType<string>();
         var drawnNames = layer.Mark == ReportMark.Spans ? boundNames : valueNames;
         var companions = catalogue.Where(f => f.Companion).Select(f => f.Name)
-            .Where(n => n != ReportField.SentenceField || dataset.RowSentenceAbout is not { } about || ReportAbout.DrawnBy(about, drawnNames));
+            .Where(n => n switch
+            {
+                ReportField.SentenceField => dataset.RowSentenceAbout is not { } about || ReportAbout.DrawnBy(about, drawnNames),
+                ReportField.StartsRunField => catalogue.Any(f => f.RunField == n && drawnNames.Contains(f.Name)),
+                _ => true,
+            });
         var fields = boundNames.Concat(colours).Concat(companions).Distinct(StringComparer.Ordinal)
             .Where(n => !omitted.Contains(n))
             .Select(n => Labelled(catalogue.Single(f => f.Name == n).ResolveUnit(useMmol, run.Context.A1cMmolMol), output))

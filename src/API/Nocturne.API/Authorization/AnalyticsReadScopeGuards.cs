@@ -81,6 +81,7 @@ internal static class ChartDataReadScopeGuard
             data.BasalInjectionMarkers = [];
             data.OverrideSpans = [];
             data.TemporaryTargetSpans = [];
+            data.PumpModeSpans.RemoveAll(s => s.Category == StateSpanCategory.LoopSuspension);
             data.TempBasalSpans = [];
             data.BasalDeliverySpans = [];
             data.DefaultBasalRate = null;
@@ -410,6 +411,7 @@ internal static class WidgetSummaryReadScopeGuard
             Mills = reading.Mills,
             Noise = reading.Noise,
             Status = reading.Status,
+            OutsideSensorRange = reading.OutsideSensorRange,
         };
 
     /// <summary>The detail of a figure a device reported; null for a calculated one, which a share is not served.</summary>
