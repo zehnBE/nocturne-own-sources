@@ -4,10 +4,12 @@ using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Models.Requests.V4;
 using Nocturne.API.Services.Caching;
+using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.V4;
 using Nocturne.Core.Contracts.V4;
+using Nocturne.Infrastructure.Data;
 
 namespace Nocturne.API.Controllers.V4.Base;
 
@@ -34,6 +36,7 @@ namespace Nocturne.API.Controllers.V4.Base;
 /// <seealso cref="IV4Record"/>
 /// <seealso cref="IV4Repository{TModel}"/>
 /// <seealso cref="RequireDeclaredWriteScopeAttribute"/>
+[SendsTreatmentsUpstream]
 public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateRequest, TRepository>(TRepository repository)
     : V4ReadOnlyControllerBase<TModel, TRepository>(repository), IWriteScopedController
     where TModel : class, IV4Record
@@ -53,6 +56,12 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// How <see cref="CreateBulk"/> names this controller's records when it rejects a payload.
     /// </summary>
     protected abstract V4BulkNaming BulkNaming { get; }
+
+    /// <summary>
+    /// Whether a created record that names no group gets a <see cref="IV4Record.CorrelationId"/> of its own, so
+    /// that a later record can join it.
+    /// </summary>
+    protected virtual bool MintsGroup => false;
 
     /// <summary>
     /// Maps a create request DTO to the domain model.
@@ -84,6 +93,9 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// A record whose `(dataSource, syncIdentifier)` is held by a record the owner deleted is
     /// refused with `409 Conflict` — deleting a record stops that record's source from
     /// re-uploading it. Restore it from `GET deleted` instead.
+    ///
+    /// A credential limited to the last 24 hours is refused with `409 Conflict` when the pair is held by
+    /// a record older than that and the request would move the record into the last 24 hours.
     /// </remarks>
     [HttpPost]
     [RemoteForm]
@@ -95,6 +107,7 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     public virtual async Task<ActionResult<TModel>> Create([FromBody] TCreateRequest request, CancellationToken ct = default)
     {
         var model = MapCreateToModel(request);
+        await MintGroupsAsync([model], ct);
 
         if (await OnBeforeCreateAsync(model, request, ct) is { } result)
             return result;
@@ -125,6 +138,9 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// type — calibrations, meter readings and bolus calculations — inserts, as does any item not
     /// carrying both halves of the pair.
     ///
+    /// A credential limited to the last 24 hours cannot move an older record into them: such an
+    /// item is left out, and a request that writes nothing because of it is refused with `409 Conflict`.
+    ///
     /// The payload is validated as a whole — an empty body, more than the cap, an item with an unset
     /// `timestamp`, an item supplying `syncIdentifier` without `dataSource`, or an item any registered
     /// validator rejects, all fail the request with `400 Bad Request` before anything is persisted.
@@ -136,6 +152,7 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     [ProducesResponseType(StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public virtual async Task<ActionResult<TModel[]>> CreateBulk(
         [FromBody] IReadOnlyList<TCreateRequest> requests, CancellationToken ct = default)
     {
@@ -146,6 +163,7 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
         var models = new List<TModel>(requests.Count);
         foreach (var request in requests)
             models.Add(MapCreateToModel(request));
+        await MintGroupsAsync(models, ct);
 
         if (await OnBeforeBulkCreateAsync(models, requests, ct) is { } error)
             return error;
@@ -190,6 +208,8 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
         try
         {
             var updated = await Repository.UpdateAsync(id, model, WriteOrigin.Live, ct);
+            if (existing.CorrelationId != updated.CorrelationId)
+                HttpContext?.RequestServices?.GetService<IV4TreatmentWrites>()?.Regrouped(updated, existing.CorrelationId);
             TenantCacheWriteFootprint.Of(HttpContext)?.AddRange([existing.Timestamp, updated.Timestamp]);
             await EnrichCommittedAsync([updated], ct);
             return Ok(updated);
@@ -214,7 +234,7 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     {
         try
         {
-            await Repository.DeleteAsync(id, WriteOrigin.Live, ct);
+            await DeleteRecordAsync(id, ct);
             return NoContent();
         }
         catch (KeyNotFoundException)
@@ -222,6 +242,13 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
             return NotFound();
         }
     }
+
+    /// <summary>
+    /// Deletes the record. Override where the delete reaches further than the repository.
+    /// </summary>
+    /// <exception cref="KeyNotFoundException">No live record has the id.</exception>
+    protected virtual Task DeleteRecordAsync(Guid id, CancellationToken ct) =>
+        Repository.DeleteAsync(id, WriteOrigin.Live, ct);
 
     /// <summary>
     /// Lists soft-deleted records available for restoration, ordered by deletion date (newest
@@ -318,6 +345,8 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     {
         var result = await Repository.BulkRestoreAsync(ids, WriteOrigin.Live, ct);
         TenantCacheWriteFootprint.Of(HttpContext)?.AddRange(result.Restored.Select(r => r.Timestamp));
+        foreach (var restored in result.Restored)
+            await OnAfterRestoreAsync(restored, ct);
         await EnrichCommittedAsync([.. result.Restored], ct);
         return Ok(result);
     }
@@ -330,6 +359,23 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// <param name="ct">Cancellation token. A cancellation of the request is not swallowed.</param>
     protected Task EnrichCommittedAsync(IReadOnlyCollection<TModel> records, CancellationToken ct)
         => CommittedWriteEnrichment.RunAsync(this, records, () => OnBeforeReturnAsync(records, ct), ct);
+
+    /// <summary>
+    /// Gives each of <paramref name="models"/> that names no group one of its own (<see cref="MintsGroup"/>). A record
+    /// sent again by its sync key stays without one: it says nothing of its group, so the stored row keeps the one it
+    /// is in, with what a person added to it.
+    /// </summary>
+    private async Task MintGroupsAsync(IReadOnlyCollection<TModel> models, CancellationToken ct)
+    {
+        if (!MintsGroup || models.Where(m => m.CorrelationId is null).ToList() is not { Count: > 0 } unnamed)
+            return;
+
+        var stored = Repository is ISyncKeyedRepository<TModel> keyed
+            ? (await keyed.OfStoredGroupsAsync(unnamed, ct)).ToHashSet(ReferenceEqualityComparer.Instance)
+            : [];
+        foreach (var model in unnamed.Where(m => !stored.Contains(m)))
+            model.CorrelationId = Guid.CreateVersion7();
+    }
 
     /// <summary>
     /// Records in <paramref name="footprint"/> the stored timestamps of the rows a create of
@@ -420,7 +466,8 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// </returns>
     protected virtual async Task<TModel[]> WriteBulkAsync(
         IReadOnlyList<TCreateRequest> requests, IReadOnlyList<TModel> models, CancellationToken ct)
-        => (await Repository.BulkCreateAsync(models, WriteOrigin.Live, ct)).ToArray();
+        => [.. await StoreRefusal.LeaveOutClampRefusalsAsync(
+            models, async batch => await Repository.BulkCreateAsync(batch, WriteOrigin.Live, ct))];
 
     /// <summary>
     /// Hook called after a bulk create. Runs <see cref="OnAfterCreateAsync"/> once per written record,

@@ -109,6 +109,7 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
         FindQuery find, int count, int skip, CancellationToken ct,
         bool descending = true, ReadSortField sort = ReadSortField.Time)
     {
+        find = find.WithStoredDevice();
         if (ModifiedSearch.CursorFor(find, sort, descending) is { } after)
             return await GetModifiedAfterAsync(find, count, skip, after, sort, descending, ct);
 
@@ -154,6 +155,7 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
     /// <inheritdoc />
     public async Task<long> CountMatchingAsync(FindQuery find, CancellationToken ct)
     {
+        find = find.WithStoredDevice();
         if (!find.TryGetTimeWindow(out var from, out var to, UpperBoundPadding))
             return 0;
 

@@ -1,6 +1,7 @@
 using Nocturne.Core.Clinical.LoopAnalysis;
 using Nocturne.Core.Models.LoopAnalysis;
 using Nocturne.Core.Models.V4;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.Core.Clinical.Tests.LoopAnalysis;
 
@@ -542,6 +543,20 @@ public class LoopHealthCalculatorTests
     }
 
     [Fact]
+    public void AnExtendedBolusDeliveredAsATempBasal_IsPumpActivityAndNoZeroTemp()
+    {
+        var from = Day0;
+        var result = Calculate(from, from + 4 * Hour, delivered:
+        [
+            new(from, from + Hour, 2.0, BasalDeliveryOrigin.ExtendedBolus),
+            new(from + Hour, from + 4 * Hour, 1.0, BasalDeliveryOrigin.Inferred),
+        ]);
+
+        result.Activity.Pump!.Percent.Should().Be(25);
+        result.ZeroDelivery!.ManualZeroTemp.Percent.Should().Be(0);
+    }
+
+    [Fact]
     public void AutomaticBoluses_AreCountedPerDayAndSized()
     {
         var from = Day0;
@@ -773,18 +788,9 @@ public class LoopHealthCalculatorTests
     [Fact]
     public void DayDates_AreGregorian_WhateverTheProcessCulture()
     {
-        var culture = System.Globalization.CultureInfo.CurrentCulture;
-        try
-        {
-            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("th-TH");
-
-            Calculate(Day0, Day0 + 24 * Hour, cycles: EveryFiveMinutes(Day0, Day0 + 24 * Hour, t => Cycle(t)))
-                .Days.Select(d => d.Date).Should().Equal("2024-06-10");
-        }
-        finally
-        {
-            System.Globalization.CultureInfo.CurrentCulture = culture;
-        }
+        using var _ = new CultureScope("th-TH");
+        Calculate(Day0, Day0 + 24 * Hour, cycles: EveryFiveMinutes(Day0, Day0 + 24 * Hour, t => Cycle(t)))
+            .Days.Select(d => d.Date).Should().Equal("2024-06-10");
     }
 
     [Fact]
