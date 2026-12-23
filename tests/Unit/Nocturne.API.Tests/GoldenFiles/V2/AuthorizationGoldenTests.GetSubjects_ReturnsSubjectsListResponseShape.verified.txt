@@ -1,0 +1,15 @@
+﻿{
+  StatusCode: 200,
+  ContentType: application/json; charset=utf-8,
+  Body: [
+    {
+      name: Pump uploader,
+      roles: [
+        api:entries:read
+      ],
+      accessToken: ,
+      created: {Scrubbed},
+      modified: {Scrubbed}
+    }
+  ]
+}

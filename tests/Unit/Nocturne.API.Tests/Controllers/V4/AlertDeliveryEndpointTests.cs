@@ -1,0 +1,273 @@
+using FluentAssertions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Nocturne.API.Authorization;
+using Nocturne.API.Attributes;
+using Nocturne.API.Controllers.V4.Monitoring;
+using Nocturne.API.Controllers.V4.Platform;
+using Nocturne.API.Services.Platform;
+using Nocturne.API.Services.Relay;
+using Nocturne.API.Tests.Infrastructure;
+using Nocturne.API.Tests.Services.Relay;
+using Nocturne.Core.Contracts.Alerts;
+using Nocturne.Core.Models.Authorization;
+using Nocturne.Infrastructure.Data;
+using Nocturne.Infrastructure.Data.Services;
+using Nocturne.Tests.Shared.Infrastructure;
+using Xunit;
+
+namespace Nocturne.API.Tests.Controllers.V4;
+
+[Trait("Category", "Unit")]
+public class AlertDeliveryEndpointTests
+{
+    private readonly Mock<INocturneDbContextFactory> _contextFactoryMock = new();
+    private readonly Mock<IAlertAcknowledgementService> _acknowledgementServiceMock = new();
+    private readonly Mock<IAlertDeliveryService> _deliveryServiceMock = new();
+    private readonly SettableTenantAccessor _tenantAccessor = new();
+    private readonly Mock<ILogger<AlertsController>> _loggerMock = new();
+    private readonly Mock<IRelayDiscordNotice> _relayDiscord = new();
+
+    private AlertsController CreateController()
+    {
+        var controller = new AlertsController(
+            _contextFactoryMock.Object,
+            _acknowledgementServiceMock.Object,
+            _deliveryServiceMock.Object,
+            Mock.Of<IAlertSnoozeService>(),
+            _tenantAccessor,
+            _loggerMock.Object, time: TimeProvider.System);
+
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext()
+        };
+
+        return controller;
+    }
+
+    [Fact]
+    public async Task MarkDelivered_CallsService_WithCorrectParams()
+    {
+        // Arrange
+        var deliveryId = Guid.NewGuid();
+        var request = new MarkDeliveredRequest
+        {
+            PlatformMessageId = "msg-123",
+            PlatformThreadId = "thread-456",
+        };
+        var controller = CreateController();
+
+        // Act
+        var result = await controller.MarkDelivered(deliveryId, request, _relayDiscord.Object, CancellationToken.None);
+
+        // Assert
+        result.Should().BeOfType<NoContentResult>();
+        _deliveryServiceMock.Verify(
+            s => s.MarkDeliveredAsync(deliveryId, "msg-123", "thread-456", It.IsAny<CancellationToken>()),
+            Times.Once);
+        _relayDiscord.Verify(n => n.ClearAsync(deliveryId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task MarkFailed_CallsService_WithCorrectParams()
+    {
+        // Arrange
+        var deliveryId = Guid.NewGuid();
+        var request = new MarkFailedRequest { Error = "timeout" };
+        var controller = CreateController();
+
+        // Act
+        var result = await controller.MarkFailed(deliveryId, request, _relayDiscord.Object, CancellationToken.None);
+
+        // Assert
+        result.Should().BeOfType<NoContentResult>();
+        _deliveryServiceMock.Verify(
+            s => s.MarkFailedAsync(deliveryId, "timeout", It.IsAny<CancellationToken>()),
+            Times.Once);
+        _relayDiscord.Verify(n => n.RaiseAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task MarkFailed_for_an_account_the_relay_holds_no_link_for_tells_its_member()
+    {
+        var deliveryId = Guid.NewGuid();
+        var request = new MarkFailedRequest { Error = "not linked", RelayError = RelayProtocol.ChatErrors.NotLinked };
+
+        var result = await CreateController().MarkFailed(deliveryId, request, _relayDiscord.Object, CancellationToken.None);
+
+        result.Should().BeOfType<NoContentResult>();
+        _deliveryServiceMock.Verify(s => s.MarkFailedAsync(deliveryId, "not linked", It.IsAny<CancellationToken>()), Times.Once);
+        _relayDiscord.Verify(n => n.RaiseAsync(deliveryId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task MarkFailed_with_a_platform_message_records_that_message_failed()
+    {
+        var deliveryId = Guid.NewGuid();
+        var request = new MarkFailedRequest { Error = "window closed", PlatformMessageId = "wamid.1" };
+        var controller = CreateController();
+
+        var result = await controller.MarkFailed(deliveryId, request, _relayDiscord.Object, CancellationToken.None);
+
+        result.Should().BeOfType<NoContentResult>();
+        _deliveryServiceMock.Verify(
+            s => s.MarkSentMessageFailedAsync(deliveryId, "wamid.1", "window closed", It.IsAny<CancellationToken>()),
+            Times.Once);
+        _deliveryServiceMock.Verify(
+            s => s.MarkFailedAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [Fact]
+    public async Task GetPendingDeliveries_ReturnsMatchingDeliveries()
+    {
+        // This endpoint queries the DbContext directly, so a full test requires
+        // an in-memory database. We verify the controller can be instantiated
+        // and the endpoint signature is correct. Integration tests cover the query logic.
+
+        // Arrange
+        var controller = CreateController();
+
+        // The endpoint requires a real DbContext for the query.
+        // Verify the method exists and accepts the expected parameters.
+        var method = typeof(AlertsController).GetMethod("GetPendingDeliveries");
+        method.Should().NotBeNull();
+        method!.ReturnType.Should().Be(typeof(Task<ActionResult<List<PendingDeliveryResponse>>>));
+    }
+
+    [Fact]
+    public async Task GetDeliveryPayload_ReadsBackThePayloadTheDeliveryWasDispatchedWith()
+    {
+        var tenant = Guid.CreateVersion7();
+        var ctx = new NocturneDbContext(new DbContextOptionsBuilder<NocturneDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options) { TenantId = tenant };
+        var payload = new Nocturne.Core.Models.AlertPayload
+        {
+            Kind = Nocturne.Core.Models.Alerts.AlertPayloadKind.Excursion,
+            AlertType = Nocturne.Core.Models.Alerts.AlertConditionType.Threshold,
+            RuleName = "Urgent low",
+            Severity = Nocturne.Core.Models.Alerts.AlertRuleSeverity.Critical,
+            SubjectName = "Alex",
+            GlucoseValue = 54,
+            Trend = "SingleDown",
+            TrendRate = -2.0m,
+            ReadingTimestamp = new DateTime(2026, 11, 26, 3, 0, 0, DateTimeKind.Utc),
+            ExcursionId = Guid.CreateVersion7(),
+            InstanceId = Guid.CreateVersion7(),
+            TenantId = tenant,
+            ActiveExcursionCount = 1,
+        };
+        var delivery = new Nocturne.Infrastructure.Data.Entities.AlertDeliveryEntity
+        {
+            Id = Guid.CreateVersion7(),
+            TenantId = tenant,
+            AlertInstanceId = Guid.CreateVersion7(),
+            ChannelType = Nocturne.Core.Models.Alerts.ChannelType.WhatsAppDm,
+            Destination = "61400000000",
+            Payload = System.Text.Json.JsonSerializer.Serialize(payload),
+            Status = "delivered",
+        };
+        ctx.AlertDeliveries.Add(delivery);
+        await ctx.SaveChangesAsync();
+
+        var found = await new AlertsController(
+            new TestNocturneDbContextFactory(ctx),
+            _acknowledgementServiceMock.Object,
+            _deliveryServiceMock.Object,
+            Mock.Of<IAlertSnoozeService>(),
+            _tenantAccessor,
+            _loggerMock.Object, time: TimeProvider.System).GetDeliveryPayload(delivery.Id, CancellationToken.None);
+        var missing = await new AlertsController(
+            new TestNocturneDbContextFactory(ctx),
+            _acknowledgementServiceMock.Object,
+            _deliveryServiceMock.Object,
+            Mock.Of<IAlertSnoozeService>(),
+            _tenantAccessor,
+            _loggerMock.Object, time: TimeProvider.System).GetDeliveryPayload(Guid.CreateVersion7(), CancellationToken.None);
+
+        found.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeEquivalentTo(payload);
+        missing.Result.Should().BeOfType<NotFoundResult>();
+    }
+
+    [Fact]
+    public void GetDeliveryPayload_RequiresAlertsReadWrite()
+    {
+        typeof(AlertsController).GetMethod(nameof(AlertsController.GetDeliveryPayload))!
+            .GetCustomAttributes(typeof(RequireScopeAttribute), inherit: true)
+            .Cast<RequireScopeAttribute>()
+            .Should().ContainSingle().Which.RequiredScopes.Should().Equal(Scope.AlertsReadWrite);
+    }
+
+    [Fact]
+    public void GetPendingDeliveries_RequiresAlertsReadWrite()
+    {
+        var gate = typeof(AlertsController).GetMethod(nameof(AlertsController.GetPendingDeliveries))!
+            .GetCustomAttributes(typeof(RequireScopeAttribute), inherit: true)
+            .Cast<RequireScopeAttribute>()
+            .Should().ContainSingle().Subject;
+
+        gate.RequiredScopes.Should().Equal(Scope.AlertsReadWrite);
+    }
+
+    [Fact]
+    public void GetPendingDeliveries_RefusesAnAlertsReadOnlyCaller()
+    {
+        Authorize(new HashSet<string> { Scope.AlertsRead }).Should().BeOfType<ScopeForbiddenResult>();
+    }
+
+    [Fact]
+    public void GetPendingDeliveries_RefusesAGuestLinkCaller()
+    {
+        var guestScopes = Scope.Normalize(
+            Scope.ValidateGrantScopes(Scope.AllowedGuestScopes, OAuthGrantTypes.Guest));
+
+        guestScopes.Should().Contain(Scope.AlertsRead);
+        Authorize(guestScopes).Should().BeOfType<ScopeForbiddenResult>();
+    }
+
+    [Theory]
+    [InlineData(Scope.AlertsReadWrite)]
+    [InlineData(Scope.FullAccess)]
+    public void GetPendingDeliveries_AdmitsAnAlertsReadWriteCaller(string scope)
+    {
+        Authorize(new HashSet<string> { scope }).Should().BeNull();
+    }
+
+    private static IActionResult? Authorize(IReadOnlySet<string> grantedScopes) =>
+        ActionGate.Evaluate(
+            typeof(AlertsController),
+            nameof(AlertsController.GetPendingDeliveries),
+            grantedScopes,
+            new AuthContext { IsAuthenticated = true });
+
+    [Fact]
+    public async Task Heartbeat_Returns200()
+    {
+        // Arrange
+        await using var rig = new RelayRig();
+        var health = new RelayHealthService(rig.Store, rig.Entitlements, rig.Time, NullLogger<RelayHealthService>.Instance);
+        var controller = new SystemController(
+            new BotHealthService(TimeProvider.System), TestRelayGate.Off, rig.Store, health, NullLogger<SystemController>.Instance);
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new DefaultHttpContext()
+        };
+
+        var request = new HeartbeatRequest
+        {
+            Service = "discord-bot",
+            Platforms = ["discord"]
+        };
+
+        // Act
+        var result = await controller.Heartbeat(request, CancellationToken.None);
+
+        // Assert
+        result.Should().BeOfType<OkResult>();
+    }
+}

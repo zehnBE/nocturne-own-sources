@@ -1,0 +1,406 @@
+using System.Globalization;
+using System.Text;
+using Microsoft.Extensions.Logging;
+using Nocturne.API.Services.Audit;
+using Nocturne.API.Services.V4;
+using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.Treatments;
+using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Models;
+using Nocturne.Core.Contracts.Repositories;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Infrastructure.Data.Mappers;
+
+namespace Nocturne.API.Services.Treatments;
+
+/// <summary>
+/// Domain service implementation for <see cref="Food"/> operations.
+/// On a <see cref="FoodWriteMode.Native"/> create or update, sanitizes food records via
+/// <see cref="IDocumentProcessingService"/> and on create deduplicates by a composite key built from all food properties.
+/// </summary>
+/// <seealso cref="IFoodService"/>
+/// <seealso cref="IFoodRepository"/>
+/// <seealso cref="IDocumentProcessingService"/>
+public class FoodService : IFoodService
+{
+    private readonly IFoodRepository _food;
+    private readonly IDocumentProcessingService _documentProcessingService;
+    private readonly IDataEventSink<Food> _events;
+    private readonly IAuditContext _auditContext;
+    private readonly ILogger<FoodService> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of <see cref="FoodService"/>.
+    /// </summary>
+    /// <param name="food">The food repository for data access.</param>
+    /// <param name="documentProcessingService">Service for HTML sanitization of food fields.</param>
+    /// <param name="events">The event sink for broadcasting create/update/delete events.</param>
+    /// <param name="auditContext">The scope's audit actor, attributed to the system for the deletes an <c>isValid: false</c> upload makes.</param>
+    /// <param name="logger">The logger instance.</param>
+    /// <exception cref="ArgumentNullException">Thrown when any required parameter is <see langword="null"/>.</exception>
+    public FoodService(
+        IFoodRepository food,
+        IDocumentProcessingService documentProcessingService,
+        IDataEventSink<Food> events,
+        IAuditContext auditContext,
+        ILogger<FoodService> logger
+    )
+    {
+        _food =
+            food ?? throw new ArgumentNullException(nameof(food));
+        _documentProcessingService =
+            documentProcessingService
+            ?? throw new ArgumentNullException(nameof(documentProcessingService));
+        _events =
+            events
+            ?? throw new ArgumentNullException(nameof(events));
+        _auditContext = auditContext ?? throw new ArgumentNullException(nameof(auditContext));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    }
+
+    /// <inheritdoc />
+    public async Task<IEnumerable<Food>> GetFoodAsync(
+        string? find = null,
+        int count = 100,
+        int skip = 0,
+        CancellationToken cancellationToken = default
+    )
+    {
+        // Stryker disable once Statement,String : a debug trace line, not behaviour
+        _logger.LogDebug(
+            "Getting food records with find: {Find}, count: {Count}, skip: {Skip}",
+            find,
+            count,
+            skip
+        );
+        return await _food.SearchFoodAsync(find, count, skip, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<Food?> GetFoodByIdAsync(
+        string id,
+        CancellationToken cancellationToken = default
+    )
+    {
+        // Stryker disable once Statement,String : a debug trace line, not behaviour
+        _logger.LogDebug("Getting food record by ID: {Id}", id);
+        return await _food.GetFoodByIdAsync(id, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<BulkWrite<Food>> CreateFoodAsync(
+        IEnumerable<Food> foods,
+        FoodWriteMode mode,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var foodList = foods.Where(f => f != null).ToList();
+        _logger.LogDebug("Creating {Count} food records", foodList.Count);
+
+        var processed = ProcessFoodDocuments(foodList).ToList();
+        if (!processed.Any(f => f.IsValid == false))
+            return [.. await PersistCreatedAsync(processed, cancellationToken)];
+
+        return await CreateWithInvalidAsync(processed, announce: true, cancellationToken);
+
+        IEnumerable<Food> ProcessFoodDocuments(IEnumerable<Food> documents)
+        {
+            var processed = new List<Food>();
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var food in documents)
+            {
+                if (mode == FoodWriteMode.Legacy)
+                {
+                    _documentProcessingService.PurifyDocument(food);
+                    processed.Add(food);
+                    continue;
+                }
+
+                if (!TrySanitizeFood(food))
+                {
+                    _logger.LogWarning("Skipping food entry {Id} whose name is empty after sanitizing", food.Id);
+                    continue;
+                }
+
+                var dedupKey = BuildDedupKey(food);
+                if (!seenKeys.Add(dedupKey))
+                {
+                    _logger.LogDebug("Skipping duplicate food entry with key {Key}", dedupKey);
+                    continue;
+                }
+
+                processed.Add(food);
+            }
+
+            return processed;
+        }
+
+        string BuildDedupKey(Food food)
+        {
+            var builder = new StringBuilder();
+            if (!string.IsNullOrWhiteSpace(food.Id))
+            {
+                builder.Append(food.Id).Append('|');
+            }
+
+            builder
+                .Append(food.Type)
+                .Append('|')
+                .Append(food.Name)
+                .Append('|')
+                .Append(food.Category)
+                .Append('|')
+                .Append(food.Subcategory)
+                .Append('|')
+                .Append(food.Unit)
+                .Append('|')
+                .Append(food.Portion.ToString(CultureInfo.InvariantCulture))
+                .Append('|')
+                .Append(food.Carbs.ToString(CultureInfo.InvariantCulture))
+                .Append('|')
+                .Append(food.Fat.ToString(CultureInfo.InvariantCulture))
+                .Append('|')
+                .Append(food.Protein.ToString(CultureInfo.InvariantCulture))
+                .Append('|')
+                .Append(food.Energy.ToString(CultureInfo.InvariantCulture))
+                .Append('|')
+                .Append(food.Gi)
+                .Append('|')
+                .Append(food.Position)
+                .Append('|')
+                .Append(food.HideAfterUse)
+                .Append('|')
+                .Append(food.Hidden);
+
+            if (food.Foods?.Count > 0)
+            {
+                foreach (
+                    var quickPick in food.Foods.OrderBy(
+                        f => f.Name,
+                        StringComparer.OrdinalIgnoreCase
+                    )
+                )
+                {
+                    builder
+                        .Append('|')
+                        .Append(quickPick.Name)
+                        .Append(':')
+                        .Append(quickPick.Unit)
+                        .Append(':')
+                        .Append(quickPick.Portion.ToString(CultureInfo.InvariantCulture))
+                        .Append(':')
+                        .Append(quickPick.Portions.ToString(CultureInfo.InvariantCulture))
+                        .Append(':')
+                        .Append(quickPick.Carbs.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+
+            return builder.ToString();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<Food> CreateNativeFoodAsync(Food food, CancellationToken cancellationToken = default)
+    {
+        if (!TrySanitizeFood(food))
+        {
+            throw new FoodNameRequiredException();
+        }
+
+        var created = await PersistCreatedAsync([food], cancellationToken);
+        return created.First();
+    }
+
+    /// <inheritdoc />
+    public async Task ImportFoodAsync(IReadOnlyList<Food> foods, CancellationToken cancellationToken = default)
+    {
+        if (foods.Count == 0)
+            return;
+
+        _documentProcessingService.PurifyDocuments(foods);
+
+        await CreateWithInvalidAsync([.. foods], announce: false, cancellationToken);
+    }
+
+    /// <summary>
+    /// Creates <paramref name="processed"/>, settling the foods sent with <c>isValid: false</c> by
+    /// <see cref="InvalidUploads{TUpload}"/>: one whose id a live food holds deletes it, and one whose id
+    /// no food holds is stored already deleted. A food is named only by its id.
+    /// </summary>
+    /// <param name="announce">Whether the writes and deletes are broadcast and told to <see cref="IDataEventSink{T}"/>.</param>
+    /// <returns>Each food as stored, or as given where it wrote nothing.</returns>
+    private async Task<BulkWrite<Food>> CreateWithInvalidAsync(
+        List<Food> processed, bool announce, CancellationToken cancellationToken)
+    {
+        var ids = processed.Where(f => f.IsValid == false && !string.IsNullOrEmpty(f.Id)).Select(f => f.Id!).ToList();
+        var stored = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var (id, isDeleted) in await _food.GetStoredIdsAsync(ids, cancellationToken))
+            stored[StoredKey(id)] = isDeleted;
+
+        var indexed = processed.Select((food, index) => (Food: food, Index: index)).ToList();
+        var sorted = await InvalidUploads<(Food Food, int Index)>.SortAsync(indexed, indexed, new(
+            f => string.IsNullOrEmpty(f.Food.Id) ? null : f.Food.Id,
+            f => f.Index,
+            f => f.Food.IsValid,
+            (f, valid) => f.Food.IsValid = valid,
+            f => stored.TryGetValue(StoredKey(f.Food.Id!), out var deleted) && !deleted,
+            _ => true,
+            (unstored, _) => Task.FromResult<IReadOnlySet<string>>(
+                unstored.Where(id => stored.GetValueOrDefault(StoredKey(id))).ToHashSet(StringComparer.Ordinal)),
+            Key: StoredKey), cancellationToken);
+
+        var served = new Dictionary<Food, Food>(ReferenceEqualityComparer.Instance);
+        var invalidated = new HashSet<Food>(ReferenceEqualityComparer.Instance);
+        using (SystemAuditScope.Push(_auditContext, keepWriter: true))
+        {
+            foreach (var (food, _) in sorted.Invalidating.DistinctBy(f => StoredKey(f.Food.Id!), StringComparer.Ordinal))
+            {
+                var deleted = announce
+                    ? await DeleteFoodAsync(food.Id!, cancellationToken)
+                    : await _food.DeleteFoodAsync(food.Id!, WriteOrigin.Backfill, cancellationToken);
+                if (deleted)
+                    invalidated.Add(food);
+            }
+
+            var storedDeleted = sorted.StoredDeleted.Select(f => f.Food).ToList();
+            if (storedDeleted.Count > 0)
+            {
+                foreach (var (food, row) in storedDeleted.Zip(await _food.StoreDeletedAsync(storedDeleted, cancellationToken)))
+                    served[food] = row;
+            }
+        }
+
+        var writing = sorted.Writing.Select(f => f.Food).ToList();
+        if (writing.Count > 0)
+        {
+            var rows = announce
+                ? await PersistCreatedAsync(writing, cancellationToken)
+                : await _food.CreateFoodAsync(writing, WriteOrigin.Backfill, cancellationToken);
+            foreach (var (food, row) in writing.Zip(rows))
+                served[food] = row;
+        }
+
+        return new BulkWrite<Food>([.. processed.Select(f => served.GetValueOrDefault(f, f))], 0)
+        {
+            Invalidated = [.. processed.Where(invalidated.Contains)],
+        };
+    }
+
+    private static string StoredKey(string id) => RecordIdKey.ParseIdToGuid(id).ToString();
+
+    private async Task<List<Food>> PersistCreatedAsync(List<Food> processedList, CancellationToken cancellationToken)
+    {
+        var createdFoods = await _food.CreateFoodAsync(processedList, WriteOrigin.Live, cancellationToken);
+        var resultList = createdFoods.ToList();
+
+        await _events.OnCreatedAsync([.. resultList.GroupBy(f => f.Id, StringComparer.Ordinal).Select(g => g.Last())], cancellationToken);
+
+        // Stryker disable once Statement,String : a debug trace line, not behaviour
+        _logger.LogDebug("Successfully created {Count} food records", resultList.Count);
+        return resultList;
+    }
+
+    private bool TrySanitizeFood(Food food)
+    {
+        _documentProcessingService.PurifyDocument(food);
+        food.Type = Trimmed(food.Type, "food");
+        food.Category = Trimmed(food.Category);
+        food.Subcategory = Trimmed(food.Subcategory);
+        food.Name = Trimmed(food.Name);
+        if (food.Name.Length == 0)
+        {
+            return false;
+        }
+
+        food.Unit = Trimmed(food.Unit);
+        food.ApplyUnitAndGiDefaults();
+
+        if (food.Foods == null || food.Foods.Count == 0)
+        {
+            return true;
+        }
+
+        foreach (var quickPick in food.Foods)
+        {
+            quickPick.Name = Trimmed(quickPick.Name);
+            quickPick.Unit = Trimmed(quickPick.Unit);
+        }
+
+        return true;
+    }
+
+    private static string Trimmed(string? value, string defaultValue = "")
+    {
+        var trimmed = value?.Trim();
+        return string.IsNullOrEmpty(trimmed) ? defaultValue : trimmed;
+    }
+
+    /// <inheritdoc />
+    public async Task<Food?> UpdateFoodAsync(
+        string id,
+        Food food,
+        FoodWriteMode mode,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (mode == FoodWriteMode.Native && !TrySanitizeFood(food))
+        {
+            throw new FoodNameRequiredException();
+        }
+
+        // Stryker disable once Statement,String : a debug trace line, not behaviour
+        _logger.LogDebug("Updating food record with ID: {Id}", id);
+
+        var updatedFood = await _food.UpdateFoodAsync(id, food, cancellationToken);
+
+        if (updatedFood != null)
+        {
+            await _events.OnUpdatedAsync(updatedFood, cancellationToken);
+            // Stryker disable once Statement,String : a debug trace line, not behaviour
+            _logger.LogDebug("Successfully updated food record with ID: {Id}", id);
+        }
+
+        return updatedFood;
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> DeleteFoodAsync(
+        string id,
+        CancellationToken cancellationToken = default
+    )
+    {
+        // Stryker disable once Statement,String : a debug trace line, not behaviour
+        _logger.LogDebug("Deleting food record with ID: {Id}", id);
+
+        var existing = await _food.GetFoodByIdAsync(id, cancellationToken);
+        var deleted = await _food.DeleteFoodAsync(id, WriteOrigin.Live, cancellationToken);
+
+        if (deleted)
+        {
+            await _events.OnDeletedAsync(existing, cancellationToken);
+            // Stryker disable once Statement,String : a debug trace line, not behaviour
+            _logger.LogDebug("Successfully deleted food record with ID: {Id}", id);
+        }
+
+        return deleted;
+    }
+
+    /// <inheritdoc />
+    public async Task<long> BulkDeleteFoodAsync(
+        string? find,
+        CancellationToken cancellationToken = default
+    )
+    {
+        // Stryker disable once Statement,String : a debug trace line, not behaviour
+        _logger.LogDebug("Bulk deleting food records matching: {Find}", find);
+
+        var deletedCount = await _food.BulkDeleteFoodAsync(find, cancellationToken);
+
+        await _events.OnBulkDeletedAsync(deletedCount, cancellationToken);
+
+        return deletedCount;
+    }
+}

@@ -1,0 +1,408 @@
+import { render } from "vitest-browser-svelte";
+import { page } from "vitest/browser";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { GlycemicVariabilityStatus, TimeZoneUnavailableReason } from "#lib/api/index.js";
+import { deferredQuery, remoteQueryError } from "#lib/test-stubs/remote-resource.js";
+import { page as pageState } from "$app/state";
+import { reactiveFields } from "#lib/test-stubs/reactive-fields.svelte.js";
+
+const statistics = vi.hoisted(() => ({
+  resolve: (_stats: unknown) => {},
+  failure: undefined as unknown,
+  reads: 0,
+}));
+const store = reactiveFields({});
+
+vi.mock("#lib/stores/realtime-store.svelte.js", async () => {
+  const { tenantThresholds } = await import("#lib/test-stubs/tenant-thresholds.js");
+  return {
+    getRealtimeStore: () => store,
+    tryGetRealtimeStore: () => store,
+    tenantChartThresholds: tenantThresholds(),
+  };
+});
+vi.mock("#lib/api/generated/statistics.generated.remote.js", () => ({
+  getMultiPeriodStatistics: () => {
+    statistics.reads++;
+    if (statistics.failure) return remoteQueryError(statistics.failure);
+    const held = deferredQuery<unknown>();
+    statistics.resolve = held.settle;
+    return held.query;
+  },
+}));
+
+import { afterHydration } from "#lib/utils/after-hydration.js";
+import { ARRIVAL_LIMIT_MS } from "#lib/utils/served-with-document.js";
+import WithTooltipProvider from "#lib/test-stubs/WithTooltipProvider.test-stub.svelte";
+import WidgetContainerHarness from "./WidgetContainerHarness.test.svelte";
+import TirChartWidget from "./TirChartWidget.svelte";
+import TddWidget from "./TddWidget.svelte";
+import DailySummaryWidget from "./DailySummaryWidget.svelte";
+
+const stats = {
+  lastDay: {
+    entryCount: 288,
+    analytics: {
+      basicStats: { count: 288, mean: 144, min: 60, max: 260 },
+      glycemicVariability: {
+        coefficientOfVariation: 40,
+        coefficientOfVariationStatus: GlycemicVariabilityStatus.Moderate,
+      },
+      timeInRange: {
+        percentages: { veryLow: 1, low: 3, target: 70, high: 20, veryHigh: 6 },
+      },
+    },
+    insulinDelivery: {
+      manualBolusPerDay: 18,
+      automaticBolusPerDay: 0,
+      totalBasalPerDay: 22,
+      tdd: 40,
+    },
+    treatmentSummary: { dailyCarbs: 120 },
+  },
+  last90Days: {
+    periodDays: 90,
+    entryCount: 25000,
+    analytics: {
+      timeInRange: {
+        percentages: { veryLow: 1, low: 2, target: 68, high: 22, veryHigh: 7 },
+      },
+    },
+    insulinDelivery: {
+      manualBolusPerDay: 16,
+      automaticBolusPerDay: 0,
+      totalBasalPerDay: 24,
+      tdd: 40,
+    },
+    treatmentSummary: { dailyCarbs: 111 },
+  },
+};
+
+const withMicroboluses = structuredClone(stats);
+withMicroboluses.lastDay.insulinDelivery.automaticBolusPerDay = 6;
+withMicroboluses.last90Days.insulinDelivery.automaticBolusPerDay = 5;
+
+const unreliable = { meetsReliabilityCriteria: false, daysOfData: 1, recommendedMinimumDays: 14 };
+const withoutZone = {
+  lastDay: {
+    ...stats.lastDay,
+    reliability: unreliable,
+    analytics: {
+      ...stats.lastDay.analytics,
+      timeZoneUnavailableReason: TimeZoneUnavailableReason.NotConfigured,
+    },
+  },
+  last90Days: { ...stats.last90Days, reliability: unreliable },
+};
+
+const cellHeight = (container: HTMLElement) =>
+  container.querySelector("section")!.getBoundingClientRect().height;
+
+describe("stat widgets", () => {
+  afterEach(() => {
+    statistics.failure = undefined;
+    statistics.reads = 0;
+    pageState.data = {};
+  });
+
+  describe("in a document that came with statistics", () => {
+    const show = async (served: unknown, servedAt = Date.now()) => {
+      pageState.data = { statistics: served, servedAt };
+      await render(WidgetContainerHarness, { props: { component: TddWidget, wide: true } });
+    };
+    const total = () => page.getByText("40.0", { exact: true });
+
+    it("shows them and reads none", async () => {
+      await show(stats);
+
+      await expect.element(total()).toBeVisible();
+      expect(statistics.reads).toBe(0);
+    });
+
+    it("waits for the ones still on their way", async () => {
+      let arrive: (stats: unknown) => void = () => {};
+      await show(new Promise((resolve) => (arrive = resolve)));
+      expect(total().elements()).toHaveLength(0);
+
+      arrive(stats);
+
+      await expect.element(total()).toBeVisible();
+      expect(statistics.reads).toBe(0);
+    });
+
+    it.each([
+      ["the server could not read them", () => Promise.resolve(null)],
+      ["the stream failed", () => Promise.reject(new Error("cut"))],
+    ])("reads them when %s", async (_name, served) => {
+      await show(served());
+      await vi.waitFor(() => expect(statistics.reads).toBe(1));
+
+      statistics.resolve(stats);
+
+      await expect.element(total()).toBeVisible();
+    });
+
+    it("reads them when the connection dropped before they came", async () => {
+      // Work an earlier test left queued would get a fake timer and hold the queue for good.
+      await new Promise<void>((resolve) => afterHydration(resolve));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await show(new Promise(() => {}));
+        await vi.advanceTimersByTimeAsync(ARRIVAL_LIMIT_MS);
+
+        expect(statistics.reads).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("replaces the ones of an old document, as a restored tab shows", async () => {
+      await show(stats, Date.now() - 86_400_000);
+
+      await vi.waitFor(() => expect(statistics.reads).toBe(1));
+      expect(total().elements()).toHaveLength(0);
+    });
+  });
+
+  it.each([
+    ["Time in range", TirChartWidget, "in range", stats],
+    ["Total daily dose", TddWidget, "Basal", stats],
+    ["Total Daily Dose with microboluses", TddWidget, "Auto", withMicroboluses],
+  ])(
+    "%s keeps its height when its statistics arrive, in three columns and in one",
+    async (_name, Widget, loadedText, data) => {
+      for (const [width, wide] of [
+        [1440, true],
+        [375, false],
+      ] as const) {
+        await page.viewport(width, 900);
+        const { container, unmount } = await render(WidgetContainerHarness, {
+          props: { component: Widget, wide },
+        });
+        const skeletonHeight = cellHeight(container);
+
+        statistics.resolve(data);
+        await expect.element(page.getByText(loadedText, { exact: true })).toBeVisible();
+
+        expect(cellHeight(container)).toBe(skeletonHeight);
+        unmount();
+      }
+    }
+  );
+
+  it("Time in range draws a bar beside the other widgets and a column when they stack", async () => {
+    for (const [width, wide] of [
+      [1440, true],
+      [375, false],
+    ] as const) {
+      await page.viewport(width, 900);
+      const { container, unmount } = await render(WidgetContainerHarness, {
+        props: { component: TirChartWidget, wide },
+      });
+      statistics.resolve(stats);
+      await expect.element(page.getByText("in range", { exact: true })).toBeVisible();
+
+      // The chart hydrates after the text beside it.
+      const tallest = () =>
+        Math.max(
+          0,
+          ...[...container.querySelectorAll("svg")]
+            .filter((svg) => svg.checkVisibility())
+            .map((svg) => svg.getBoundingClientRect().height)
+        );
+      await expect.poll(tallest).toBeGreaterThan(wide ? 0 : 100);
+      if (wide) expect(tallest()).toBeLessThanOrEqual(24);
+      await expect
+        .poll(() =>
+          page
+            .getByText("1% Very low")
+            .elements()
+            .some((el) => el.checkVisibility())
+        )
+        .toBe(!wide);
+      unmount();
+    }
+  });
+
+  it("Total Daily Dose shows an Auto row only for accounts with automatic boluses", async () => {
+    await page.viewport(1440, 900);
+    const { unmount } = await render(TddWidget);
+    statistics.resolve(stats);
+    await expect.element(page.getByText("Basal", { exact: true })).toBeVisible();
+    expect(
+      page
+        .getByText("Auto", { exact: true })
+        .elements()
+        .filter((el) => el.checkVisibility({ visibilityProperty: true }))
+    ).toHaveLength(0);
+    unmount();
+
+    await render(TddWidget);
+    statistics.resolve(withMicroboluses);
+    await expect.element(page.getByText("Auto", { exact: true })).toBeVisible();
+  });
+
+  it.each([
+    ["Time in range", TirChartWidget],
+    ["Total daily dose", TddWidget],
+  ])(
+    "%s says days are UTC days only for the period whose data has no time zone",
+    async (_name, Widget) => {
+      await page.viewport(1440, 900);
+      await render(WithTooltipProvider, { props: { component: Widget } });
+      statistics.resolve(withoutZone);
+
+      await expect.element(page.getByRole("button", { name: "Counted on UTC days" })).toBeVisible();
+      await expect
+        .element(page.getByText("Days of data are counted on UTC days."))
+        .not.toBeInTheDocument();
+
+      await page.getByRole("button", { name: "Last 24h" }).click();
+
+      await expect.element(page.getByText("90-Day Avg", { exact: true })).toBeVisible();
+      await expect
+        .element(page.getByRole("button", { name: "Counted on UTC days" }))
+        .not.toBeInTheDocument();
+    }
+  );
+
+  it("Total Daily Dose labels its 24-hour view Last 24h", async () => {
+    await page.viewport(1440, 900);
+    await render(TddWidget);
+    statistics.resolve(stats);
+
+    await expect.element(page.getByRole("button", { name: "Last 24h" })).toBeVisible();
+    await expect.element(page.getByText("Today", { exact: true })).not.toBeInTheDocument();
+  });
+
+  it("Total Daily Dose shows the backend's per-day figures as given, without dividing them", async () => {
+    await page.viewport(1440, 900);
+    await render(TddWidget);
+    statistics.resolve(stats);
+
+    await expect.element(page.getByText("18.0 U", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("22.0 U", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("120 g", { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "Last 24h" }).click();
+
+    await expect.element(page.getByText("16.0 U", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("24.0 U", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("111 g", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("40.0", { exact: true })).toBeVisible();
+  });
+
+  it("Last 24h summary keeps its height when its statistics arrive, in three columns and in one", async () => {
+    for (const width of [1440, 375]) {
+      await page.viewport(width, 900);
+      const { container, unmount } = await render(DailySummaryWidget);
+      const skeletonHeight = cellHeight(container);
+
+      statistics.resolve(stats);
+      await expect.element(page.getByText("readings")).toBeVisible();
+
+      expect(cellHeight(container)).toBe(skeletonHeight);
+      unmount();
+    }
+  });
+
+  it("Last 24h summary shows the backend's figures as given, with no figure of its own", async () => {
+    await page.viewport(1440, 900);
+    await render(DailySummaryWidget);
+    statistics.resolve(stats);
+
+    await expect.element(page.getByText("144", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("↓ 60", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("↑ 260", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("70%", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("Moderate (40% CV)")).toBeVisible();
+    await expect.element(page.getByText("288 readings")).toBeVisible();
+  });
+
+  it.each([
+    [GlycemicVariabilityStatus.Stable, 30, "Stable (30% CV)"],
+    [GlycemicVariabilityStatus.Moderate, 40, "Moderate (40% CV)"],
+    [GlycemicVariabilityStatus.Variable, 55, "Variable (55% CV)"],
+  ])("Last 24h summary renders the served %s variability status", async (status, cv, text) => {
+    await page.viewport(1440, 900);
+    await render(DailySummaryWidget);
+    statistics.resolve({
+      lastDay: {
+        ...stats.lastDay,
+        analytics: {
+          ...stats.lastDay.analytics,
+          glycemicVariability: { coefficientOfVariation: cv, coefficientOfVariationStatus: status },
+        },
+      },
+    });
+
+    await expect.element(page.getByText(text)).toBeVisible();
+  });
+
+  it("Last 24h summary shows the served status even when it disagrees with the figure", async () => {
+    await page.viewport(1440, 900);
+    await render(DailySummaryWidget);
+    statistics.resolve({
+      lastDay: {
+        ...stats.lastDay,
+        analytics: {
+          ...stats.lastDay.analytics,
+          glycemicVariability: {
+            coefficientOfVariation: 10,
+            coefficientOfVariationStatus: GlycemicVariabilityStatus.Variable,
+          },
+        },
+      },
+    });
+
+    await expect.element(page.getByText("Variable (10% CV)")).toBeVisible();
+  });
+
+  it("Last 24h summary says so when the last 24 hours hold no readings", async () => {
+    await page.viewport(1440, 900);
+    await render(DailySummaryWidget);
+    statistics.resolve({ lastDay: { entryCount: 0, analytics: { basicStats: { count: 0 } } } });
+
+    await expect.element(page.getByText("No data in the last 24h")).toBeVisible();
+  });
+
+  it.each([
+    ["Time in range", TirChartWidget, "Could not load the time in range."],
+    ["Total daily dose", TddWidget, "Could not load the total daily dose."],
+    ["Last 24h summary", DailySummaryWidget, "Could not load the daily summary."],
+  ])("%s says what did not load when its statistics failed", async (_name, Widget, message) => {
+    statistics.failure = new Error("down");
+    await render(Widget);
+
+    await expect
+      .element(page.getByRole("status"))
+      .toMatchTextContent(`${message} Reload the page to try again.`);
+  });
+
+  it.each([
+    ["Time in range", TirChartWidget],
+    ["Total daily dose", TddWidget],
+    ["Last 24h summary", DailySummaryWidget],
+  ])("%s reports no failure to a viewer whose access has no statistics", async (_name, Widget) => {
+    statistics.failure = { status: 403, body: { message: "Forbidden" } };
+    await render(Widget);
+
+    await expect.element(page.getByText("Not available with your access")).toBeVisible();
+    expect(page.getByRole("status").elements()).toHaveLength(0);
+  });
+
+  it.each([
+    ["Time in range", TirChartWidget, "No data available"],
+    ["Total daily dose", TddWidget, "No data in the last 24h"],
+    ["Last 24h summary", DailySummaryWidget, "No data in the last 24h"],
+  ])(
+    "%s shows its empty state, not an error, when the statistics hold nothing",
+    async (_name, Widget, empty) => {
+      await render(Widget);
+      statistics.resolve({ lastDay: { entryCount: 0 } });
+
+      await expect.element(page.getByText(empty)).toBeVisible();
+      expect(page.getByRole("status").elements()).toHaveLength(0);
+    }
+  );
+});

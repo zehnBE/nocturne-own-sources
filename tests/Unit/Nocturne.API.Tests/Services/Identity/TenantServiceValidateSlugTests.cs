@@ -1,0 +1,64 @@
+using Nocturne.API.Services.Identity;
+using Nocturne.API.Tests.Infrastructure;
+using Nocturne.Tests.Shared.Infrastructure;
+
+namespace Nocturne.API.Tests.Services.Identity;
+
+/// <summary>
+/// A slug becomes the first DNS label of the tenant's host, and a label is at most 63 characters.
+/// </summary>
+[Trait("Category", "Unit")]
+public sealed class TenantServiceValidateSlugTests : IDisposable
+{
+    private readonly SqliteTestDatabase _db = TestDbContextFactory.CreateSqlite();
+
+    private TenantService Service() => TestTenantService.Build(_db.ContextFactory.AsNocturneFactory());
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(63)]
+    public async Task ValidateSlugAsync_AcceptsSlugUpToOneDnsLabel(int length)
+    {
+        var result = await Service().ValidateSlugAsync(new string('a', length));
+
+        result.IsValid.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(64)]
+    public async Task ValidateSlugAsync_RejectsSlugOutsideThreeToSixtyThreeCharacters(int length)
+    {
+        var result = await Service().ValidateSlugAsync(new string('a', length));
+
+        result.IsValid.Should().BeFalse();
+        result.Message.Should().Contain("3-63 characters");
+    }
+
+    [Fact]
+    public async Task ValidateSlugAsync_RejectsAReservedSlug()
+    {
+        var result = await Service().ValidateSlugAsync("dev");
+
+        result.IsValid.Should().BeFalse();
+        result.Message.Should().Be("This name is reserved");
+    }
+
+    [Fact]
+    public async Task ValidateSlugAsync_AcceptsAReservedSlugWhenAllowed()
+    {
+        var result = await Service().ValidateSlugAsync("dev", allowReserved: true);
+
+        result.IsValid.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ValidateSlugAsync_StillRejectsAMalformedSlugWhenReservedIsAllowed()
+    {
+        var result = await Service().ValidateSlugAsync("d", allowReserved: true);
+
+        result.IsValid.Should().BeFalse();
+    }
+
+    public void Dispose() => _db.Dispose();
+}

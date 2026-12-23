@@ -1,0 +1,359 @@
+<script lang="ts">
+  import { missingSettingLabels } from "#lib/utils/missing-therapy-setting.svelte.js";
+  import type { GlucoseThresholds, MissingTherapySetting } from "@nocturne/charts/core";
+  import { formatInsulinToCarbRatio, bgText, typedPercent } from "#lib/utils/formatting.js";
+  import * as Dialog from "#lib/components/ui/dialog/index.js";
+  import { Badge } from "#lib/components/ui/badge/index.js";
+  import { Item } from "#lib/components/ui/item/index.js";
+  import Syringe from "@lucide/svelte/icons/syringe";
+  import {
+    bgLabel,
+    formatCarbDisplay,
+    formatInsulinDisplay,
+    formatLocale,
+    time,
+  } from "#lib/utils/formatting.js";
+  import { getDataSourceDisplayName } from "#lib/utils/data-source-display.svelte.js";
+  import { entrySummary } from "#lib/utils/entry-summary.svelte.js";
+  import type { BolusCalculation } from "#lib/api/index.js";
+  import type { MealPeriod } from "@nocturne/charts/core";
+  import { CalculationType } from "#lib/api/index.js";
+  import type { EntryRecord } from "#lib/constants/entry-categories.js";
+  import { entryCategoryName } from "#lib/constants/entry-category-labels.svelte.js";
+  import { ENTRY_CATEGORIES } from "#lib/constants/entry-categories.js";
+  import { getAll as getBolusCalculations } from "#lib/api/generated/bolusCalculations.generated.remote.js";
+  import { carbMarkerName } from "../meal-period-labels.svelte";
+  import { useApsPrediction } from "./aps-prediction.svelte";
+  import { inspectionSearchWindow } from "./inspection-window";
+  import InspectionChart from "./InspectionChart.svelte";
+  import type { GlucoseUnits } from "#lib/stores/appearance-store.svelte.js";
+  import InspectionFooter from "./InspectionFooter.svelte";
+
+  interface Props {
+    glucoseUnits?: GlucoseUnits;
+    open: boolean;
+    timestamp: Date;
+    bolusInsulin?: number;
+    bolusType?: string;
+    bolusDataSource?: string;
+    carbGrams?: number;
+    carbLabel?: string;
+    carbMealPeriod?: MealPeriod;
+    carbDataSource?: string;
+    entry?: EntryRecord | null;
+    correlatedRecords?: EntryRecord[];
+    iob?: number;
+    noInsulinActionTime?: boolean;
+    cob?: number;
+    cobMissingSettings?: readonly MissingTherapySetting[];
+    glucoseValue?: number;
+    glucoseData: { time: Date; sgv: number; color: string; startsRun?: boolean }[];
+    /** Null while the person's are not known. */
+    thresholds: GlucoseThresholds | null;
+    hasGlucoseContext: boolean;
+    hasDeliveryContext: boolean;
+    onClose: () => void;
+    onNavigateGlucose?: () => void;
+    onNavigateDelivery?: () => void;
+    onEditEntry?: () => void;
+  }
+
+  let {
+    open = $bindable(),
+    timestamp,
+    bolusInsulin,
+    bolusType,
+    bolusDataSource,
+    carbGrams,
+    carbLabel,
+    carbMealPeriod,
+    carbDataSource,
+    entry: _entry,
+    correlatedRecords,
+    iob,
+    noInsulinActionTime = false,
+    cob,
+    cobMissingSettings = [],
+    glucoseValue,
+    glucoseData,
+    thresholds,
+    hasGlucoseContext,
+    hasDeliveryContext,
+    onClose,
+    onNavigateGlucose,
+    onNavigateDelivery,
+    onEditEntry,
+    glucoseUnits,
+  }: Props = $props();
+
+  const bolusSourceName = $derived(getDataSourceDisplayName(bolusDataSource));
+  const carbName = $derived(carbMarkerName({ label: carbLabel, mealPeriod: carbMealPeriod }));
+  const carbSourceName = $derived(getDataSourceDisplayName(carbDataSource));
+  // Show a single "Source" row if both come from the same source, otherwise per-treatment sources
+  const unifiedSourceName = $derived(
+    bolusSourceName && carbSourceName && bolusSourceName === carbSourceName ? bolusSourceName : null
+  );
+
+  let bolusCalc: BolusCalculation | null = $state(null);
+
+  const aps = useApsPrediction(
+    () => open,
+    () => timestamp
+  );
+
+  // Build the treatment header summary
+  const treatmentSummary = $derived.by(() => {
+    const parts: string[] = [];
+    if (bolusInsulin != null) {
+      const units = formatInsulinDisplay(bolusInsulin);
+      parts.push(bolusType ? `${units}U ${bolusType}` : `${units}U bolus`);
+    }
+    if (carbGrams != null) {
+      let carbText = `${formatCarbDisplay(carbGrams)}g carbs`;
+      if (carbName) carbText += ` (${carbName})`;
+      parts.push(carbText);
+    }
+    return parts.join(" + ");
+  });
+
+  // Build the chart center label
+  const chartLabel = $derived.by(() => {
+    if (bolusInsulin != null && carbGrams != null) {
+      return `${formatInsulinDisplay(bolusInsulin)}U + ${formatCarbDisplay(carbGrams)}g`;
+    }
+    if (bolusInsulin != null) return `${formatInsulinDisplay(bolusInsulin)}U bolus`;
+    if (carbGrams != null) return `${formatCarbDisplay(carbGrams)}g carbs`;
+    return undefined;
+  });
+
+  // Calculation type badge styling
+  const calcTypeBadgeVariant = $derived.by(() => {
+    switch (bolusCalc?.calculationType) {
+      case CalculationType.Suggested:
+        return "info" as const;
+      case CalculationType.Manual:
+        return "warning" as const;
+      case CalculationType.Automatic:
+        return "success" as const;
+      default:
+        return "secondary" as const;
+    }
+  });
+
+  // Fetch the bolus calculation behind the treatment on open
+  $effect(() => {
+    if (!open) return;
+    bolusCalc = null;
+    let cancelled = false;
+    const { from, to } = inspectionSearchWindow(timestamp);
+    getBolusCalculations({ from, to, limit: 1, sort: "timestamp_desc" })
+      .then((result) => {
+        if (!cancelled && result?.data?.length) {
+          bolusCalc = result.data[0];
+        }
+      })
+      .catch(() => {
+        /* Bolus calculation data is optional */
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+</script>
+
+<Dialog.Root bind:open>
+  <Dialog.Content class="max-w-lg max-h-[85vh] overflow-y-auto print:hidden">
+    <Dialog.Header>
+      <Dialog.Title class="flex items-center gap-3 flex-wrap">
+        {#if bolusInsulin != null}
+          <Badge variant={ENTRY_CATEGORIES.bolus.badge}>
+            <Syringe class="mr-1 h-3.5 w-3.5" />
+            {formatInsulinDisplay(bolusInsulin)}U{bolusType ? ` ${bolusType}` : ""}
+          </Badge>
+        {/if}
+        {#if carbGrams != null}
+          <Badge variant={ENTRY_CATEGORIES.carbs.badge}>
+            {formatCarbDisplay(carbGrams)}g{carbName ? ` ${carbName}` : " carbs"}
+          </Badge>
+        {/if}
+      </Dialog.Title>
+      <Dialog.Description>
+        {time(timestamp, { seconds: true })}
+        &mdash;
+        {timestamp.toLocaleDateString(formatLocale(), {
+          month: "short",
+          day: "numeric",
+        })}
+        {#if treatmentSummary}
+          <span class="block text-xs mt-1">{treatmentSummary}</span>
+        {/if}
+      </Dialog.Description>
+    </Dialog.Header>
+
+    <!-- Context row: IOB, COB, glucose, source -->
+    {#if
+      iob != null ||
+      noInsulinActionTime ||
+      cob != null ||
+      cobMissingSettings.length > 0 ||
+      glucoseValue != null ||
+      bolusSourceName ||
+      carbSourceName
+    }
+      <div class="grid grid-cols-2 gap-x-4 gap-y-2 text-sm py-3">
+        {#if glucoseValue != null}
+          <span class="text-muted-foreground">BG at time</span>
+          <span class="font-medium">
+            {bgText(glucoseValue, glucoseUnits)} {bgLabel(glucoseUnits)}
+          </span>
+        {/if}
+
+        {#if iob != null}
+          <span class="text-muted-foreground">IOB</span>
+          <span class="font-medium">{iob.toFixed(1)} U</span>
+        {:else if noInsulinActionTime}
+          <span class="text-muted-foreground">IOB</span>
+          <span class="font-medium">{missingSettingLabels(["insulin_action_time"])}</span>
+        {/if}
+
+        {#if cob != null && cob > 0}
+          <span class="text-muted-foreground">COB</span>
+          <span class="font-medium">{cob.toFixed(0)} g</span>
+        {:else if cob == null && cobMissingSettings.length > 0}
+          <span class="text-muted-foreground">COB</span>
+          <span class="font-medium">
+            {missingSettingLabels(cobMissingSettings)}
+          </span>
+        {/if}
+
+        {#if unifiedSourceName}
+          <span class="text-muted-foreground">Source</span>
+          <span class="font-medium">{unifiedSourceName}</span>
+        {:else}
+          {#if bolusSourceName}
+            <span class="text-muted-foreground">Bolus source</span>
+            <span class="font-medium">{bolusSourceName}</span>
+          {/if}
+          {#if carbSourceName}
+            <span class="text-muted-foreground">Carb source</span>
+            <span class="font-medium">{carbSourceName}</span>
+          {/if}
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Decision audit section (conditional on bolus calculation) -->
+    {#if bolusCalc}
+      <div class="py-3">
+        <p class="text-xs font-medium text-muted-foreground mb-2 uppercase tracking-wide">
+          Decision audit
+        </p>
+        <div class="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
+          {#if bolusCalc.bloodGlucoseInput != null}
+            <span class="text-muted-foreground">BG input</span>
+            <span class="font-medium">
+              {bgText(bolusCalc.bloodGlucoseInput, glucoseUnits)}
+              {bgLabel(glucoseUnits)}
+              {#if bolusCalc.bloodGlucoseInputSource}
+                <span class="text-xs text-muted-foreground">
+                  ({bolusCalc.bloodGlucoseInputSource})
+                </span>
+              {/if}
+            </span>
+          {/if}
+
+          {#if bolusCalc.carbInput != null}
+            <span class="text-muted-foreground">Carb input</span>
+            <span class="font-medium">{bolusCalc.carbInput} g</span>
+          {/if}
+
+          {#if bolusCalc.carbRatio != null}
+            <span class="text-muted-foreground">ICR</span>
+            <span class="font-medium">{formatInsulinToCarbRatio(bolusCalc.carbRatio)}</span>
+          {/if}
+
+          {#if bolusCalc.insulinRecommendation != null}
+            <span class="text-muted-foreground">Recommended</span>
+            <span class="font-medium">{bolusCalc.insulinRecommendation.toFixed(2)} U</span>
+          {/if}
+
+          {#if bolusCalc.insulinProgrammed != null}
+            <span class="text-muted-foreground">Programmed</span>
+            <span class="font-medium">{bolusCalc.insulinProgrammed.toFixed(2)} U</span>
+          {/if}
+
+          {#if bolusCalc.insulinOnBoard != null}
+            <span class="text-muted-foreground">IOB correction</span>
+            <span class="font-medium">{bolusCalc.insulinOnBoard.toFixed(2)} U</span>
+          {/if}
+
+          {#if bolusCalc.calculationType}
+            <span class="text-muted-foreground">Calculation type</span>
+            <span>
+              <Badge variant={calcTypeBadgeVariant}>
+                {bolusCalc.calculationType}
+              </Badge>
+            </span>
+          {/if}
+
+          {#if bolusCalc.splitNow != null && bolusCalc.splitExt != null}
+            <span class="text-muted-foreground">Split bolus</span>
+            <span class="font-medium">
+              {typedPercent(bolusCalc.splitNow)} now / {typedPercent(bolusCalc.splitExt)} ext
+            </span>
+          {/if}
+
+          {#if bolusCalc.preBolus != null && bolusCalc.preBolus > 0}
+            <span class="text-muted-foreground">Pre-bolus</span>
+            <span class="font-medium">{bolusCalc.preBolus} min</span>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    <InspectionChart
+      {glucoseUnits}
+      {glucoseData}
+      centerTime={timestamp}
+      predictionData={aps.predictionData}
+      {thresholds}
+      beforeMs={15 * 60 * 1000}
+      afterMs={3 * 60 * 60 * 1000}
+      label={chartLabel}
+    />
+
+    <!-- Related entries (conditional) -->
+    {#if correlatedRecords && correlatedRecords.length > 0}
+      <div class="py-3">
+        <p class="text-xs font-medium text-muted-foreground mb-2 uppercase tracking-wide">
+          Related entries
+        </p>
+        <div class="space-y-2">
+          {#each correlatedRecords as record, i (record.data.id ?? `${record.data.mills}-${i}`)}
+            {@const category = ENTRY_CATEGORIES[record.kind]}
+            <Item variant="muted">
+              <div class="flex-1">
+                <div class="font-medium text-sm">
+                  {entrySummary(record)}
+                </div>
+                <div class="text-xs text-muted-foreground">
+                  {record.data.mills ? time(record.data.mills) : ""}
+                </div>
+              </div>
+              <Badge variant={category.badge}>
+                {entryCategoryName(record.kind)}
+              </Badge>
+            </Item>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <InspectionFooter
+      onNavigateGlucose={hasGlucoseContext ? onNavigateGlucose : undefined}
+      onNavigateDelivery={hasDeliveryContext ? onNavigateDelivery : undefined}
+      {onEditEntry}
+      {onClose}
+    />
+  </Dialog.Content>
+</Dialog.Root>

@@ -1,0 +1,24 @@
+namespace Nocturne.Core.Models;
+
+/// <summary>
+/// A manually-entered lab HbA1c result, used only to compare against the computed eHbA1c
+/// estimate — never fed into that calculation.
+/// </summary>
+public class LabHbA1cResult
+{
+    /// <summary>Primary key.</summary>
+    public Guid Id { get; set; }
+
+    /// <summary>Calendar date the blood was drawn.</summary>
+    public DateOnly MeasuredAt { get; set; }
+
+    /// <summary>Lab-reported HbA1c in DCCT/NGSP percent.</summary>
+    public double ValuePercent { get; set; }
+
+    public A1cDisplayValue A1cDisplay => A1cDisplayValue.FromPercent(ValuePercent);
+
+    /// <summary>Optional free-text note (e.g. lab name).</summary>
+    public string? Note { get; set; }
+
+    public DateTime CreatedAt { get; set; }
+}

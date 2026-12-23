@@ -1,0 +1,133 @@
+using System.Diagnostics;
+using Nocturne.Core.Contracts.Notifications;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Alerts;
+
+namespace Nocturne.API.Services.Alerts.Providers;
+
+/// <summary>
+/// Delivery channel that surfaces an alert as an in-app notification (bell/toast).
+/// Persists through <see cref="IInAppNotificationService"/> so the notification
+/// outlives the SignalR push and remains in the user's notification list until they
+/// acknowledge, dismiss, or the excursion auto-archives on resolve.
+/// </summary>
+/// <remarks>
+/// The notification's <c>type</c> is the discriminator <see cref="InAppNotificationType.AlertFiring"/> and
+/// <c>sourceId</c> is the excursion id. <c>CreateNotificationAsync</c> does NOT dedupe by
+/// (type, sourceId), so each escalation step appends a fresh row — the user sees one
+/// notification per step. The pair is consumed by <c>AlertActionHandler</c> (action
+/// archival on ack/dismiss) and by <c>ExcursionResolutionHandler</c>
+/// (<c>ArchiveBySourceAsync</c> on close, which clears the most-recently-active row per
+/// recipient).
+/// </remarks>
+internal sealed class InAppProvider(
+    IInAppNotificationService notificationService,
+    ILogger<InAppProvider> logger)
+{
+    /// <summary>Every notification type an excursion or a notice can create.</summary>
+    public static readonly IReadOnlyList<InAppNotificationType> AllNotificationTypes =
+    [
+        InAppNotificationType.AlertFiring,
+        InAppNotificationType.AlertUnevaluable,
+        InAppNotificationType.AlertHeld,
+    ];
+
+    /// <summary>The type of the notifications the excursion, or notice, of <paramref name="rule"/> created.</summary>
+    public static InAppNotificationType NotificationTypeFor(ExcursionRuleSnapshot rule) =>
+        rule.IsUnevaluableNotice ? InAppNotificationType.AlertUnevaluable
+        : rule.IsHeldNotice ? InAppNotificationType.AlertHeld
+        : InAppNotificationType.AlertFiring;
+
+    private static InAppNotificationType NotificationTypeFor(AlertPayloadKind kind) => kind switch
+    {
+        AlertPayloadKind.Unevaluable or AlertPayloadKind.PartlyUnevaluable or AlertPayloadKind.RepeatUnevaluable
+            or AlertPayloadKind.NoLevelZeroChannel or AlertPayloadKind.ForecastOff => InAppNotificationType.AlertUnevaluable,
+        AlertPayloadKind.Held or AlertPayloadKind.HeldClosed => InAppNotificationType.AlertHeld,
+        _ => InAppNotificationType.AlertFiring,
+    };
+
+    private static string? NoticeSubtitle(AlertPayloadKind kind) => kind switch
+    {
+        AlertPayloadKind.Unevaluable => NotificationLabel.AlertUnevaluableSubtitle.ToWireString(),
+        AlertPayloadKind.PartlyUnevaluable => NotificationLabel.AlertPartlyUnevaluableSubtitle.ToWireString(),
+        AlertPayloadKind.RepeatUnevaluable => NotificationLabel.AlertRepeatUnevaluableSubtitle.ToWireString(),
+        AlertPayloadKind.NoLevelZeroChannel => NotificationLabel.AlertNoLevelZeroChannelSubtitle.ToWireString(),
+        AlertPayloadKind.Held => NotificationLabel.AlertHeldSubtitle.ToWireString(),
+        AlertPayloadKind.HeldClosed => NotificationLabel.AlertHeldClosedSubtitle.ToWireString(),
+        AlertPayloadKind.ForecastOff => NotificationLabel.AlertForecastOffSubtitle.ToWireString(),
+        _ => null,
+    };
+
+    /// <summary>The metadata key the web app reads to name the setting a <see cref="AlertPayloadKind.ForecastOff"/> notice is about.</summary>
+    internal const string MissingSettingMetadata = "missingSetting";
+
+    /// <summary>What a notice carries beyond its subtitle: the missing setting of a forecast notice, by its wire name.</summary>
+    private static Dictionary<string, object>? NoticeMetadata(AlertPayload payload) =>
+        payload.MissingSetting is { } missing
+            ? new Dictionary<string, object> { [MissingSettingMetadata] = EnumWireNames<MissingTherapySetting>.Of(missing) }
+            : null;
+
+    private static readonly List<NotificationActionDto> AlertActions = new()
+    {
+        new NotificationActionDto { ActionId = NotificationActionId.Ack.ToWireString(), Label = NotificationLabel.Acknowledge.ToWireString() },
+        new NotificationActionDto { ActionId = NotificationActionId.Dismiss.ToWireString(), Label = NotificationLabel.Dismiss.ToWireString() },
+    };
+
+    /// <summary>
+    /// Creates the notification for the subject <paramref name="destination"/> names. False when it
+    /// names no subject: nothing is created, so there is no one the alert reached.
+    /// </summary>
+    public async Task<bool> SendAsync(string destination, AlertPayload payload, CancellationToken ct)
+    {
+        if (!Guid.TryParse(destination, out var subjectId))
+        {
+            logger.LogWarning("InApp delivery for instance {InstanceId} names no subject", payload.InstanceId);
+            return false;
+        }
+
+        var userId = subjectId.ToString();
+
+        var notice = payload.Kind.IsNotice();
+        var urgency = payload.Severity.ToUrgency();
+
+        await notificationService.CreateNotificationAsync(
+            userId: userId,
+            type: NotificationTypeFor(payload.Kind),
+            title: payload.RuleName,
+            category: NotificationCategory.Alert,
+            urgency: urgency,
+            subtitle: notice ? NoticeSubtitle(payload.Kind) : BuildSubtitle(payload),
+            sourceId: payload.ExcursionId.ToString(),
+            actions: notice ? null : AlertActions,
+            metadata: notice ? NoticeMetadata(payload) : null,
+            cancellationToken: ct);
+
+        logger.LogDebug(
+            "InApp notification created for instance {InstanceId} (user {UserId}, urgency {Urgency})",
+            payload.InstanceId, userId, urgency);
+        return true;
+    }
+
+    private static string? BuildSubtitle(AlertPayload payload)
+    {
+        if (payload.GlucoseValue is null) return null;
+        var arrow = TrendArrow(payload.TrendRate);
+        return arrow is null
+            ? $"{payload.GlucoseValue:0}"
+            : $"{payload.GlucoseValue:0} {arrow}";
+    }
+
+    private static string? TrendArrow(decimal? trendRate) => trendRate is { } rate
+        ? DirectionExtensions.FromRate(rate) switch
+        {
+            Direction.DoubleUp => "↑↑",
+            Direction.SingleUp => "↑",
+            Direction.FortyFiveUp => "↗",
+            Direction.Flat => "→",
+            Direction.FortyFiveDown => "↘",
+            Direction.SingleDown => "↓",
+            Direction.DoubleDown => "↓↓",
+            _ => throw new UnreachableException(),
+        }
+        : null;
+}

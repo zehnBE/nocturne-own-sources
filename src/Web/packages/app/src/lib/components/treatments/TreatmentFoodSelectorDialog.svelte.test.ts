@@ -1,0 +1,133 @@
+import { remoteQuery } from "#lib/test-stubs/remote-resource.js";
+import { render } from "vitest-browser-svelte";
+import { page } from "vitest/browser";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+
+let favoriteFoods: unknown[] = [];
+let recentFoods: unknown[] = [];
+let allFoods: unknown[] = [];
+
+const { addFavorite, toastError } = vi.hoisted(() => ({
+  addFavorite: vi.fn(),
+  toastError: vi.fn(),
+}));
+vi.mock("svelte-sonner", () => ({ toast: { error: toastError, success: vi.fn() } }));
+
+vi.mock("#lib/api/generated/foods.generated.remote.js", () => ({
+  getFoods: () => remoteQuery(() => allFoods),
+  getFavorites: () => remoteQuery(() => favoriteFoods),
+  getRecentFoods: () => remoteQuery(() => recentFoods),
+  createFood: vi.fn(),
+  updateFood: vi.fn(),
+  addFavorite,
+  removeFavorite: vi.fn(),
+}));
+
+import TreatmentFoodSelectorDialog from "./TreatmentFoodSelectorDialog.svelte";
+
+const toast = { _id: "f1", type: "food", name: "Toast", carbs: 15, portion: 1, unit: "slice" };
+
+async function renderDialog(onSubmit = vi.fn()) {
+  await render(TreatmentFoodSelectorDialog, {
+    props: { open: true, onOpenChange: vi.fn(), onSubmit, totalCarbs: 60, unspecifiedCarbs: 30 },
+  });
+  return onSubmit;
+}
+
+describe("TreatmentFoodSelectorDialog", () => {
+  beforeEach(() => {
+    favoriteFoods = [];
+    recentFoods = [];
+    allFoods = [];
+    addFavorite.mockReset();
+    toastError.mockReset();
+  });
+
+  it("opens with nothing selected and the add button disabled", async () => {
+    await renderDialog();
+
+    await expect.element(page.getByRole("heading", { name: "Add food" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Add food" })).toBeDisabled();
+  });
+
+  it("adds a recent food by one portion", async () => {
+    recentFoods = [toast];
+    allFoods = [toast];
+    const onSubmit = await renderDialog();
+
+    await page.getByRole("option", { name: /Toast/ }).click();
+
+    const add = page.getByRole("button", { name: "Add food" });
+    await expect.element(add).toBeEnabled();
+    await add.click();
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ foodId: "f1", portions: 1 });
+    expect(onSubmit.mock.calls[0][1]).toBe("Toast");
+  });
+
+  it("logs carbs without saving a food, with the search text as the note", async () => {
+    const onSubmit = await renderDialog();
+
+    await page.getByPlaceholder("Search foods...").fill("Birthday cake");
+    await page.getByRole("option", { name: "Log without saving food" }).click();
+
+    await expect.element(page.getByText(/Log carbs without creating a food entry/)).toBeVisible();
+    const log = page.getByRole("button", { name: "Log carbs" });
+    await expect.element(log).toBeDisabled();
+
+    await page.getByLabelText("Carbs (g)").fill("40");
+    await expect.element(log).toBeEnabled();
+    await log.click();
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      foodId: undefined,
+      carbs: 40,
+      note: "Birthday cake",
+    });
+    expect(onSubmit.mock.calls[0][1]).toBe("Birthday cake");
+  });
+
+  describe("the favourite star", () => {
+    async function selectToast() {
+      recentFoods = [toast];
+      allFoods = [toast];
+      await renderDialog();
+      await page.getByRole("option", { name: /Toast/ }).click();
+    }
+
+    const star = () => page.getByRole("button", { name: /to favorites$|from favorites$/ });
+
+    it("sends one call for a double click, and disables the star while it runs", async () => {
+      let finish: () => void = () => {};
+      addFavorite.mockReturnValue(new Promise<void>((resolve) => (finish = resolve)));
+      await selectToast();
+      await expect.element(star()).toHaveAccessibleName("Add to favorites");
+
+      const button = star().element();
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+      await expect.element(star()).toBeDisabled();
+      expect(addFavorite).toHaveBeenCalledTimes(1);
+
+      finish();
+      await expect.element(star()).toBeEnabled();
+      await expect.element(star()).toHaveAccessibleName("Remove from favorites");
+      expect(addFavorite).toHaveBeenCalledTimes(1);
+    });
+
+    it("says so once when the call fails", async () => {
+      addFavorite.mockRejectedValue(new Error("down"));
+      await selectToast();
+
+      await star().click();
+
+      await vi.waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(toastError).toHaveBeenCalledWith("Failed to update favorite");
+      await expect.element(star()).toHaveAccessibleName("Add to favorites");
+      await expect.element(star()).toHaveAttribute("aria-pressed", "false");
+    });
+  });
+});

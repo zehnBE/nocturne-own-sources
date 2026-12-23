@@ -1,0 +1,167 @@
+using Microsoft.Extensions.Logging;
+using Nocturne.Connectors.Glooko.Configurations;
+using Nocturne.Connectors.Glooko.Models;
+using Nocturne.Core.Models;
+using Nocturne.Connectors.Core.Utilities;
+
+namespace Nocturne.Connectors.Glooko.Mappers;
+
+public class GlookoSystemEventMapper
+{
+    private static readonly ConnectorLegacyIds LegacyIds = ConnectorLegacyIds.For<GlookoConnectorConfiguration>();
+
+    private readonly string _connectorSource;
+    private readonly ILogger _logger;
+    private readonly GlookoTimeMapper _timeMapper;
+
+    public GlookoSystemEventMapper(
+        string connectorSource,
+        GlookoTimeMapper timeMapper,
+        ILogger logger)
+    {
+        _connectorSource = connectorSource ?? throw new ArgumentNullException(nameof(connectorSource));
+        _timeMapper = timeMapper ?? throw new ArgumentNullException(nameof(timeMapper));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    }
+
+    public List<SystemEvent> TransformV3ToSystemEvents(GlookoV3GraphResponse graphData)
+    {
+        var events = new List<SystemEvent>();
+
+        if (graphData?.Series == null)
+            return events;
+
+        var series = graphData.Series;
+
+        if (series.PumpAlarm != null)
+            foreach (var alarm in ConnectorFaults.NonNullRecords(series.PumpAlarm, _logger, _connectorSource, "V3 pumpAlarm"))
+            {
+                var timestamp = _timeMapper.GetCorrectedGlookoTime(alarm.X);
+
+                // Glooko populates the graph point's `name` (e.g. "Occlusion", "Low Battery") and
+                // `alarmSeverity`; the older `alarmType`/`data.alarmCode`/`label` fields are absent on
+                // this payload, so reading only those produced an Info "Unknown alarm" for every alarm
+                // and lost occlusion/battery hazards entirely. Prefer the real fields, keep the legacy
+                // ones as fallbacks, and fall back to the keyword heuristic only when severity is absent.
+                var name = alarm.Name ?? alarm.Label ?? alarm.AlarmType;
+                var eventType = !string.IsNullOrWhiteSpace(alarm.AlarmSeverity)
+                    ? MapAlarmSeverity(alarm.AlarmSeverity)
+                    : DetermineAlarmEventType(alarm.Name ?? alarm.AlarmType, alarm.Data?.AlarmCode);
+
+                events.Add(
+                    new SystemEvent
+                    {
+                        OriginalId = LegacyIds.Of("alarm", alarm.X),
+                        EventType = eventType,
+                        Category = SystemEventCategory.Pump,
+                        Code = name ?? alarm.Data?.AlarmCode,
+                        Description =
+                            name
+                            ?? alarm.Data?.AlarmDescription
+                            ?? "Unknown alarm",
+                        Mills = timestamp.ToMills(),
+                        Metadata = new Dictionary<string, object>
+                        {
+                            { "severity", alarm.AlarmSeverity ?? "unknown" },
+                            { "alarmType", alarm.AlarmType ?? "" },
+                            { "label", alarm.Label ?? "" }
+                        }
+                    }
+                );
+            }
+
+        _logger.LogInformation(
+            "[{ConnectorSource}] Transformed {Count} system events from v3 data",
+            _connectorSource,
+            events.Count
+        );
+
+        return events;
+    }
+
+    /// <summary>
+    /// Maps the SSV2 <c>pumps/alarms</c> feed to <see cref="SystemEvent"/>s — the SSV2 counterpart to the
+    /// v3 graph's <c>pumpAlarm</c> series. Severity comes straight from the record's <c>alarm_severity</c>
+    /// (rather than the v3 path's keyword heuristic); the alarm code is its <c>value</c>. Keyed on the
+    /// stable Glooko guid (raw-timestamp fallback) and skips soft-deleted records.
+    /// </summary>
+    public List<SystemEvent> TransformSsv2AlarmsToSystemEvents(IEnumerable<GlookoSsv2Alarm>? alarms)
+    {
+        var events = new List<SystemEvent>();
+        if (alarms == null) return events;
+
+        foreach (var alarm in ConnectorFaults.NonNullRecords(alarms, _logger, _connectorSource, "SSV2 alarm"))
+        {
+            try
+            {
+                if (alarm.SoftDeleted || string.IsNullOrWhiteSpace(alarm.PumpTimestamp)) continue;
+
+                var raw = _timeMapper.GetRawGlookoDate(alarm.PumpTimestamp, null);
+                var timestamp = _timeMapper.GetCorrectedGlookoTime(raw);
+                var code = alarm.Value ?? alarm.AlarmType;
+
+                var key = !string.IsNullOrEmpty(alarm.Guid)
+                    ? LegacyIds.Of("ssv2_alarm", alarm.Guid)
+                    : LegacyIds.Of("ssv2_alarm_raw", alarm.PumpTimestamp, code);
+
+                events.Add(new SystemEvent
+                {
+                    OriginalId = key,
+                    EventType = MapAlarmSeverity(alarm.AlarmSeverity),
+                    Category = SystemEventCategory.Pump,
+                    Code = code,
+                    Description = code ?? "Unknown alarm",
+                    Mills = timestamp.ToMills(),
+                    Metadata = new Dictionary<string, object>
+                    {
+                        { "severity", alarm.AlarmSeverity ?? "unknown" },
+                        { "alarmType", alarm.AlarmType ?? "" }
+                    }
+                });
+            }
+            catch (Exception ex) when (ConnectorFaults.IsMalformedRecord(ex))
+            {
+                _logger.LogWarning(ex, "[{ConnectorSource}] Skipped malformed SSV2 alarm {Guid}", _connectorSource, alarm.Guid);
+            }
+        }
+
+        _logger.LogInformation(
+            "[{ConnectorSource}] Transformed {Count} system events from SSV2 alarms", _connectorSource, events.Count);
+
+        return events;
+    }
+
+    private static SystemEventType MapAlarmSeverity(string? severity) =>
+        (severity ?? string.Empty).ToLowerInvariant() switch
+        {
+            "hazard" => SystemEventType.Hazard,
+            "warning" => SystemEventType.Warning,
+            "info" or "information" or "informational" => SystemEventType.Info,
+            _ => SystemEventType.Alarm
+        };
+
+    private static SystemEventType DetermineAlarmEventType(string? alarmType, string? alarmCode)
+    {
+        var type = (alarmType ?? "").ToUpperInvariant();
+        var code = (alarmCode ?? "").ToUpperInvariant();
+
+        if (
+            type.Contains("OCCLUSION")
+            || type.Contains("EMPTY")
+            || code.Contains("OCCLUSION")
+            || code.Contains("EMPTY")
+        )
+            return SystemEventType.Alarm;
+
+        if (
+            type.Contains("LOW")
+            || type.Contains("SENSOR")
+            || type.Contains("BATTERY")
+            || code.Contains("LOW")
+            || code.Contains("SENSOR")
+        )
+            return SystemEventType.Warning;
+
+        return SystemEventType.Info;
+    }
+}

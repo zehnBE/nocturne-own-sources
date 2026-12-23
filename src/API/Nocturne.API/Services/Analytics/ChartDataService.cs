@@ -1,0 +1,466 @@
+using Nocturne.API.Helpers;
+using Nocturne.API.Services.ChartData;
+using Nocturne.Core.Clinical.Statistics;
+using Nocturne.Core.Clinical.Treatments;
+using Nocturne.Core.Contracts.Analytics;
+using Nocturne.Core.Contracts.Repositories;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+
+namespace Nocturne.API.Services.Analytics;
+
+/// <summary>
+/// Service that orchestrates all data fetching and computation for the dashboard chart.
+/// Executes a sequential pipeline of <see cref="IChartDataStage"/> instances, each populating
+/// the shared <see cref="ChartDataContext"/>, then assembles the final <see cref="DashboardChartData"/>
+/// DTO via <see cref="IChartDataAssembler"/>.
+/// </summary>
+/// <seealso cref="IChartDataService"/>
+/// <seealso cref="IChartDataStage"/>
+/// <seealso cref="IChartDataAssembler"/>
+/// <seealso cref="ChartDataContext"/>
+public class ChartDataService : IChartDataService
+{
+    internal const int TempBasalQueryLimit = 131072;
+
+    private readonly IEnumerable<IChartDataStage> _pipeline;
+    private readonly IChartDataAssembler _assembler;
+    private readonly IBasalSeriesBuilder _basalSeriesBuilder;
+    private readonly ITempBasalRepository _tempBasalRepository;
+    private readonly IBolusRepository _bolusRepository;
+    private readonly IStateSpanRepository _stateSpanRepository;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger<ChartDataService> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of <see cref="ChartDataService"/>.
+    /// </summary>
+    /// <param name="pipeline">The ordered sequence of <see cref="IChartDataStage"/> stages to execute.</param>
+    /// <param name="assembler">The assembler that converts the completed context into the final DTO.</param>
+    /// <param name="basalSeriesBuilder">Builds basal delivery series from temp basals and profile rates.</param>
+    /// <param name="tempBasalRepository">Repository for fetching temp basal records.</param>
+    /// <param name="bolusRepository">Repository for the boluses that end a pump suspension still open.</param>
+    /// <param name="stateSpanRepository">Repository for fetching the override spans that scale the scheduled basal.</param>
+    /// <param name="timeProvider">The clock a temp basal still running stops at.</param>
+    /// <param name="logger">The logger instance.</param>
+    public ChartDataService(
+        IEnumerable<IChartDataStage> pipeline,
+        IChartDataAssembler assembler,
+        IBasalSeriesBuilder basalSeriesBuilder,
+        ITempBasalRepository tempBasalRepository,
+        IBolusRepository bolusRepository,
+        IStateSpanRepository stateSpanRepository,
+        TimeProvider timeProvider,
+        ILogger<ChartDataService> logger
+    )
+    {
+        _pipeline = pipeline;
+        _assembler = assembler;
+        _basalSeriesBuilder = basalSeriesBuilder;
+        _tempBasalRepository = tempBasalRepository;
+        _bolusRepository = bolusRepository;
+        _stateSpanRepository = stateSpanRepository;
+        _timeProvider = timeProvider;
+        _logger = logger;
+    }
+
+    /// <inheritdoc />
+    public async Task<DashboardChartData> GetDashboardChartDataAsync(
+        long startTime,
+        long endTime,
+        int intervalMinutes,
+        bool includeHealthSeries,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var context = new ChartDataContext
+        {
+            StartTime = startTime,
+            EndTime = endTime,
+            IntervalMinutes = intervalMinutes,
+            IncludeHealthSeries = includeHealthSeries,
+        };
+
+        foreach (var stage in _pipeline)
+        {
+            context = await stage.ExecuteAsync(context, cancellationToken);
+        }
+
+        return _assembler.Assemble(context);
+    }
+
+    /// <inheritdoc />
+    public async Task<List<BasalPoint>> GetBasalSeriesAsync(
+        long startTime,
+        long endTime,
+        CancellationToken cancellationToken = default
+    )
+    {
+        return await _basalSeriesBuilder.BuildAsync(
+            await GetDisplayTempBasalsAsync(startTime, endTime, cancellationToken),
+            startTime,
+            endTime,
+            await ScheduledBasal.OverridesAsync(_stateSpanRepository, startTime, endTime, cancellationToken),
+            cancellationToken
+        );
+    }
+
+    /// <inheritdoc />
+    public async Task<BasalSeriesResponse> GetBasalSeriesWithAxisAsync(
+        long startTime,
+        long endTime,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var points = await GetBasalSeriesAsync(startTime, endTime, cancellationToken);
+        return new BasalSeriesResponse { Points = points, MaxBasalRate = BasalAxis.MaxRate(points) };
+    }
+
+    /// <inheritdoc />
+    public async Task<List<BasalDeliverySpanDto>> GetBasalDeliverySpansAsync(
+        long startTime,
+        long endTime,
+        CancellationToken cancellationToken = default
+    ) => MapBasalDeliverySpans(await GetDisplayTempBasalsAsync(startTime, endTime, cancellationToken));
+
+    #region Internal Helpers
+
+    private async Task<List<TempBasal>> GetDisplayTempBasalsAsync(
+        long startTime,
+        long endTime,
+        CancellationToken cancellationToken
+    )
+    {
+        var window = new ChartDataContext { StartTime = startTime, EndTime = endTime }.SeriesWindow;
+        var tempBasals = (await _tempBasalRepository.GetAsync(
+            from: window.TempBasalReadStart.ToUtcDateTime(),
+            to: endTime.ToUtcDateTime(),
+            device: null,
+            source: null,
+            limit: TempBasalQueryLimit,
+            offset: 0,
+            descending: false,
+            ct: cancellationToken
+        )).ToList();
+        var suspensions = await StatisticsService.ReadPumpSuspensionsAsync(
+            _stateSpanRepository, _tempBasalRepository, _bolusRepository, window.InsulinReadStart.ToUtcDateTime(), endTime.ToUtcDateTime(), cancellationToken);
+        return SelectDisplayTempBasals(
+            tempBasals, suspensions, startTime, endTime, _timeProvider.GetUtcNow().ToUnixTimeMilliseconds());
+    }
+
+    /// <summary>
+    /// The delivered pieces (<see cref="StatisticsService.ClipOverlappingTempBasals"/>) of
+    /// <paramref name="tempBasals"/> and <paramref name="suspensions"/> that overlap the window. <paramref name="tempBasals"/> must reach back before the window, so a record
+    /// cancelled before it is cut by the record that cancelled it. A temp still running counts to
+    /// <paramref name="nowMills"/>, or to <paramref name="endTime"/> when that comes first: the
+    /// live chart asks for a window that ends ahead of now.
+    /// </summary>
+    internal static List<TempBasal> SelectDisplayTempBasals(
+        IEnumerable<TempBasal> tempBasals,
+        PumpSuspensions suspensions,
+        long startTime,
+        long endTime,
+        long nowMills
+    ) =>
+        StatisticsService.ClipOverlappingTempBasals(tempBasals, suspensions, Math.Min(endTime, nowMills))
+            .Where(tb => tb.StartMills <= endTime && tb.EndMills > startTime)
+            .ToList();
+
+    /// <summary>
+    /// The chart points of <paramref name="readings"/>, which <paramref name="runs"/>
+    /// (<see cref="GlucoseGaps.Mark"/> of the same readings in time order) marks as starting a run.
+    /// </summary>
+    internal static List<GlucosePointDto> BuildGlucoseData(
+        List<SensorGlucose> readings,
+        GlucoseRuns? runs = null
+    )
+    {
+        var sorted = readings.OrderBy(r => r.Mills).ToList();
+        var runStarts = runs?.Starts ?? new bool[sorted.Count];
+
+        return sorted
+            .Select((r, i) => new GlucosePointDto
+            {
+                Time = r.Mills,
+                Sgv = r.Mgdl,
+                Direction = r.Direction?.ToWireString(),
+                DataSource = r.DataSource ?? r.Device,
+                StartsRun = runStarts[i],
+            })
+            .ToList();
+    }
+
+    internal static List<BolusMarkerDto> BuildBolusMarkers(List<Bolus> boluses)
+    {
+        var sorted = boluses.Where(b => b.Insulin > 0).OrderBy(b => b.Mills).ToList();
+
+        return sorted
+            .Select(b => new BolusMarkerDto
+            {
+                Time = b.Mills,
+                Insulin = b.Insulin,
+                TreatmentId = b.LegacyId ?? b.Id.ToString(),
+                BolusType = MapV4BolusType(b.BolusType, b.Automatic),
+                IsOverride = false,
+                DataSource = b.DataSource ?? b.Device,
+            })
+            .ToList();
+    }
+
+    internal static List<CarbMarkerDto> BuildCarbMarkers(
+        List<CarbIntake> carbIntakes,
+        TimeZoneInfo? zone
+    )
+    {
+        var sorted = carbIntakes.Where(c => c.Carbs > 0).OrderBy(c => c.Mills).ToList();
+
+        return sorted
+            .Select(c => new CarbMarkerDto
+            {
+                Time = c.Mills,
+                Carbs = c.Carbs,
+                MealPeriod = GetMealPeriod(c.Mills, zone),
+                TreatmentId = c.LegacyId ?? c.Id.ToString(),
+                IsOffset = false,
+                DataSource = c.DataSource ?? c.Device,
+            })
+            .ToList();
+    }
+
+    internal static List<DeviceEventMarkerDto> BuildDeviceEventMarkers(
+        List<DeviceEvent> deviceEvents
+    )
+    {
+        var sorted = deviceEvents.OrderBy(e => e.Mills).ToList();
+
+        return sorted
+            .Select(e => new DeviceEventMarkerDto
+            {
+                Time = e.Mills,
+                EventType = e.EventType,
+                Notes = e.Notes,
+                TreatmentId = e.LegacyId ?? e.Id.ToString(),
+                Color = ChartColorMapper.FromDeviceEvent(e.EventType),
+                Renewal = DeviceRenewals.KindOf(e.EventType),
+                IsInferred = e.IsInferred,
+            })
+            .ToList();
+    }
+
+    internal static List<BgCheckMarkerDto> BuildBgCheckMarkers(List<BGCheck> bgChecks)
+    {
+        var sorted = bgChecks.Where(b => b.Mgdl > 0).OrderBy(b => b.Mills).ToList();
+
+        return sorted
+            .Select(b => new BgCheckMarkerDto
+            {
+                Time = b.Mills,
+                Glucose = b.Mgdl,
+                GlucoseType = b.GlucoseType?.ToString(),
+                TreatmentId = b.LegacyId ?? b.Id.ToString(),
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// Maps v4 BolusType enum to the chart BolusType enum.
+    /// The v4 model uses a simpler BolusType (Normal, Square, Dual) plus an Automatic flag,
+    /// while the chart uses a more granular BolusType derived from legacy event type strings.
+    /// </summary>
+    internal static Nocturne.Core.Models.BolusType MapV4BolusType(
+        Nocturne.Core.Models.V4.BolusType? v4Type,
+        bool automatic
+    )
+    {
+        if (automatic)
+            return Nocturne.Core.Models.BolusType.AutomaticBolus;
+
+        return v4Type switch
+        {
+            Nocturne.Core.Models.V4.BolusType.Square => Nocturne.Core.Models.BolusType.ComboBolus,
+            Nocturne.Core.Models.V4.BolusType.Dual => Nocturne.Core.Models.BolusType.ComboBolus,
+            _ => Nocturne.Core.Models.BolusType.Bolus,
+        };
+    }
+
+    internal static List<BasalDeliverySpanDto> MapBasalDeliverySpans(
+        List<TempBasal> tempBasals
+    )
+    {
+        return WithPieceIds(tempBasals.Where(tb => tb.DeliveredRate() is not null))
+            .Select(piece =>
+            {
+                var (tb, id) = piece;
+                var origin = tb.Origin.ToDeliveryOrigin();
+                return new BasalDeliverySpanDto
+                {
+                    Id = id,
+                    StartMills = tb.StartMills,
+                    EndMills = tb.EndMills,
+                    Rate = tb.DeliveredRate()!.Value,
+                    Origin = origin,
+                    Source = tb.DataSource,
+                    FillColor = ChartColorMapper.FillFromBasalOrigin(origin),
+                    StrokeColor = ChartColorMapper.StrokeFromBasalOrigin(origin),
+                };
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// When the pump of a status was last in contact: the status's pump clock, or its upload time when it
+    /// reports none. A pump clock ahead of the upload is wrong, since the pump cannot have reported later.
+    /// </summary>
+    internal static long PumpContactMills(PumpSnapshot pump) =>
+        UploaderTimestamp.ParseUtcDateTime(pump.Clock) is { } clock
+            ? Math.Min(clock.ToMills(), pump.Mills)
+            : pump.Mills;
+
+    /// <summary>
+    /// The later of the newest pump status's contact (<see cref="PumpContactMills"/>) and
+    /// the end of the newest temp basal, or the start of an open one. A pump running its scheduled
+    /// basal has no temp basal to show for it, which AAPS leaves for long stretches while its
+    /// devicestatus keeps reporting the pump every loop, so the temp basals alone date the pump's
+    /// last contact to whenever the last one ended.
+    /// </summary>
+    internal static long? LastPumpSyncMills(IEnumerable<TempBasal> tempBasals, PumpSnapshot? latestPump)
+    {
+        long? latest = null;
+        foreach (var tb in tempBasals)
+        {
+            var end = tb.EndMills ?? tb.StartMills;
+            if (latest is null || end > latest)
+                latest = end;
+        }
+
+        if (latestPump is not null)
+        {
+            var contact = PumpContactMills(latestPump);
+            if (latest is null || contact > latest)
+                latest = contact;
+        }
+
+        return latest;
+    }
+
+    internal static List<ChartStateSpanDto> MapTempBasalSpans(
+        List<TempBasal> tempBasals
+    )
+    {
+        return WithPieceIds(tempBasals.Where(tb => tb.Origin.ToDeliveryOrigin() == BasalDeliveryOrigin.Manual))
+            .Select(piece => new ChartStateSpanDto
+            {
+                Id = piece.Id,
+                Category = StateSpanCategory.PumpMode, // Rendered in dedicated tempBasalSpans list; category is informational
+                State = "TempBasal",
+                StartMills = piece.Tb.StartMills,
+                EndMills = piece.Tb.EndMills,
+                Color = ChartColor.InsulinTempBasal,
+                Metadata = PercentageOf(piece.Tb),
+            })
+            .ToList();
+    }
+
+    /// <summary>
+    /// The percentage a temp basal was set to as a pump shows it (50 is half), beside its rate where that is known;
+    /// null for one set as a rate.
+    /// </summary>
+    private static Dictionary<string, object>? PercentageOf(TempBasal tempBasal)
+    {
+        if ((tempBasal.ReportedPercent ?? tempBasal.Percent) is not { } percent)
+            return null;
+
+        var metadata = new Dictionary<string, object> { ["percent"] = 100 + percent };
+        if (tempBasal.DeliveredRate() is { } rate)
+            metadata["rate"] = rate;
+        return metadata;
+    }
+
+    /// <summary>
+    /// Each delivered piece with its span id: the piece that starts its record gets the record's id,
+    /// and any later piece of a record that a winning stream interrupts gets that id with the piece's
+    /// start. The id depends only on the piece, not on the window it is served in, since the chart
+    /// joins responses by id.
+    /// </summary>
+    private static IEnumerable<(TempBasal Tb, string Id)> WithPieceIds(IEnumerable<TempBasal> pieces)
+    {
+        foreach (var tb in pieces)
+        {
+            var id = tb.LegacyId ?? tb.Id.ToString();
+            yield return (tb, tb.StartMills == tb.RecordStartMills ? id : $"{id}:{tb.StartMills}");
+        }
+    }
+
+    internal static List<SystemEventMarkerDto> MapSystemEvents(
+        IEnumerable<SystemEvent>? systemEvents
+    )
+    {
+        return (systemEvents ?? Enumerable.Empty<SystemEvent>())
+            .Select(e => new SystemEventMarkerDto
+            {
+                Id = e.Id ?? "",
+                Time = e.Mills,
+                EventType = e.EventType,
+                Category = e.Category,
+                Code = e.Code,
+                Description = e.Description,
+                Color = ChartColorMapper.FromSystemEvent(e.EventType),
+            })
+            .ToList();
+    }
+
+    internal static List<TrackerMarkerDto> MapTrackerMarkers(
+        IEnumerable<TrackerDefinition> trackerDefs,
+        IEnumerable<TrackerInstance> trackerInstances,
+        long startTime,
+        long endTime
+    )
+    {
+        var defsList = trackerDefs.ToList();
+        return trackerInstances
+            .Where(i => i.ExpectedEndAt.HasValue)
+            .Where(i =>
+            {
+                var expectedMills = i.ExpectedEndAt!.Value.ToMills();
+                return expectedMills >= startTime && expectedMills <= endTime;
+            })
+            .Select(i =>
+            {
+                var def = defsList.FirstOrDefault(d => d.Id == i.DefinitionId);
+                var category = def?.Category ?? TrackerCategory.Custom;
+                var expectedMills = i.ExpectedEndAt!.Value.ToMills();
+
+                return new TrackerMarkerDto
+                {
+                    Id = i.Id.ToString(),
+                    DefinitionId = i.DefinitionId.ToString(),
+                    Name = def?.Name ?? "Tracker",
+                    Category = category,
+                    Time = expectedMills,
+                    Icon = def?.Icon,
+                    Color = ChartColorMapper.FromTracker(category),
+                };
+            })
+            .OrderBy(m => m.Time)
+            .ToList();
+    }
+
+    internal static MealPeriod? GetMealPeriod(long mills, TimeZoneInfo? zone)
+    {
+        if (zone is null)
+            return null;
+
+        var time = TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeMilliseconds(mills), zone);
+        return time.Hour switch
+        {
+            >= 5 and < 11 => MealPeriod.Breakfast,
+            >= 11 and < 15 => MealPeriod.Lunch,
+            >= 15 and < 17 => MealPeriod.Snack,
+            >= 17 and < 21 => MealPeriod.Dinner,
+            _ => MealPeriod.LateNight,
+        };
+    }
+
+    #endregion
+}

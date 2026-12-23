@@ -1,0 +1,310 @@
+import {
+  BasalDeliveryOrigin,
+  type ChartBasalPoint,
+  type SeriesFinders,
+  type GlucosePoint,
+  type InspectedGlucose,
+  type SeriesPoint,
+  type MealPeriod,
+  type MissingTherapySetting,
+} from "@nocturne/charts";
+import { noBasalScheduleLabel } from "../chart-labels.svelte.js";
+import type { GlucoseUnits } from "#lib/stores/appearance-store.svelte.js";
+import { bgLabel, formatCarbDisplay, formatInsulinDisplay, bgText } from "#lib/utils/formatting.js";
+
+// ===== Types =====
+
+export type InspectionDialog = "picker" | "glucose" | "delivery" | "treatment" | null;
+
+export interface InspectionContext {
+  iob?: number;
+  /** The server's reason `iob` is unknown. */
+  noInsulinActionTime: boolean;
+  cob?: number;
+  /** The settings whose absence left `cob` unknown, as the server gave them. */
+  cobMissingSettings?: readonly MissingTherapySetting[];
+  basalRate?: number;
+  scheduledBasalRate?: number;
+  basalOrigin?: BasalDeliveryOrigin;
+  pumpMode?: string;
+  overrideState?: string;
+  profileName?: string;
+  activityStates?: string[];
+  isStaleBasal: boolean;
+  nearbyBolus?: {
+    insulin?: number;
+    bolusType?: string;
+    treatmentId?: string;
+    dataSource?: string;
+  };
+  nearbyCarbs?: {
+    carbs?: number;
+    label?: string;
+    mealPeriod?: MealPeriod;
+    treatmentId?: string;
+    dataSource?: string;
+  };
+  nearbyBgCheck?: {
+    glucose: number;
+  };
+  previousGlucoseValue?: number;
+  dataSource?: string;
+}
+
+export interface InspectionPickerOption {
+  type: "glucose" | "delivery" | "treatment";
+  label: string;
+  preview: string;
+}
+
+export interface PointInspection {
+  readonly timestamp: Date | null;
+  readonly glucosePoint: InspectedGlucose | null;
+  readonly context: InspectionContext | null;
+  readonly activeDialog: InspectionDialog;
+  readonly pickerOptions: InspectionPickerOption[];
+  /**
+   * The fingerstick reading near the point, in the person's unit; it has no view of its own to
+   * open.
+   */
+  readonly bgCheckSummary: string | null;
+  inspect(time: Date, glucosePoint: InspectedGlucose, dataSource?: string): void;
+  inspectFromTrack(time: Date): void;
+  selectDialog(type: "glucose" | "delivery" | "treatment"): void;
+  navigateTo(type: "glucose" | "delivery" | "treatment"): void;
+  close(): void;
+}
+
+/** Series data getters needed for context gathering */
+export interface InspectionSeriesData {
+  iobData: () => SeriesPoint[];
+  noInsulinActionTime: () => boolean;
+  cobData: () => SeriesPoint[];
+  cobMissingSettings: () => readonly MissingTherapySetting[];
+  basalData: () => ChartBasalPoint[];
+}
+
+// ===== Factory =====
+
+export function createPointInspection(
+  finders: SeriesFinders,
+  glucoseData: () => GlucosePoint[],
+  seriesData: InspectionSeriesData,
+  glucoseUnits: () => GlucoseUnits | undefined = () => undefined,
+  /**
+   * Opens the picker even at a point with only glucose to inspect, because the picker offers more
+   * than inspection there (logging an entry at that time).
+   */
+  alwaysPick: () => boolean = () => false,
+  /** The chart is on a public share. */
+  shared: () => boolean = () => false
+): PointInspection {
+  let timestamp = $state<Date | null>(null);
+  let glucosePoint = $state<InspectedGlucose | null>(null);
+  let context = $state<InspectionContext | null>(null);
+  let activeDialog = $state<InspectionDialog>(null);
+
+  const pickerOptions = $derived.by((): InspectionPickerOption[] => {
+    if (!context || !glucosePoint) return [];
+
+    const opts: InspectionPickerOption[] = [];
+
+    const reading = `${bgText(glucosePoint.sgv, glucoseUnits())} ${bgLabel(glucoseUnits())}`;
+    opts.push({
+      type: "glucose",
+      label: "Glucose",
+      preview: glucosePoint.invalid ? `Sensor error, ${reading}` : reading,
+    });
+
+    if (context.basalRate != null) {
+      const rate = context.basalRate ?? 0;
+      const mode = context.pumpMode ?? "Basal";
+      opts.push({
+        type: "delivery",
+        label: "Delivery",
+        preview: `${mode}, ${rate.toFixed(2)} U/hr`,
+      });
+    } else if (context.basalOrigin === BasalDeliveryOrigin.Unknown) {
+      opts.push({
+        type: "delivery",
+        label: "Delivery",
+        preview: noBasalScheduleLabel(shared()),
+      });
+    }
+
+    if (context.nearbyBolus || context.nearbyCarbs) {
+      const parts: string[] = [];
+      if (context.nearbyBolus?.insulin) {
+        parts.push(`${formatInsulinDisplay(context.nearbyBolus.insulin)}U`);
+      }
+      if (context.nearbyCarbs?.carbs) {
+        parts.push(`${formatCarbDisplay(context.nearbyCarbs.carbs)}g`);
+      }
+      opts.push({
+        type: "treatment",
+        label: "Treatment",
+        preview: parts.join(" + ") || "Treatment",
+      });
+    }
+
+    return opts;
+  });
+
+  const bgCheckSummary = $derived(
+    context?.nearbyBgCheck
+      ? `${bgText(context.nearbyBgCheck.glucose, glucoseUnits())} ${bgLabel(glucoseUnits())}`
+      : null
+  );
+
+  function gatherContext(time: Date, point: InspectedGlucose, dataSource?: string): void {
+    timestamp = time;
+    glucosePoint = point;
+
+    const basal = finders.findBasalValue(seriesData.basalData(), time);
+    const iobVal = finders.findSeriesValue(seriesData.iobData(), time);
+    const cobVal = finders.findSeriesValue(seriesData.cobData(), time);
+    const pumpMode = finders.findActivePumpMode(time);
+    const override = finders.findActiveOverride(time);
+    const profile = finders.findActiveProfile(time);
+    const activities = finders.findActiveActivities(time);
+    const basalDelivery = finders.findActiveBasalDelivery(time);
+    const nearbyBol = finders.findNearbyBolus(time);
+    const nearbyCarb = finders.findNearbyCarbs(time);
+    const nearbyCheck = finders.findNearbyBgCheck(time);
+    const prevPoint = finders.findPreviousGlucose(time);
+    const isStale = finders.isStaleBasalTime(time);
+
+    context = {
+      iob: iobVal?.value ?? undefined,
+      noInsulinActionTime: iobVal?.value == null && seriesData.noInsulinActionTime(),
+      cob: cobVal?.value ?? undefined,
+      cobMissingSettings: cobVal?.value == null ? seriesData.cobMissingSettings() : undefined,
+      basalRate: basal ? basal.rate : basalDelivery?.rate,
+      scheduledBasalRate: basal?.scheduledRate,
+      basalOrigin: basal?.origin ?? basalDelivery?.origin,
+      pumpMode: pumpMode?.state,
+      overrideState: override?.state,
+      profileName: profile?.state,
+      activityStates: activities?.map((a) => a.state ?? "").filter(Boolean),
+      isStaleBasal: isStale,
+      nearbyBolus: nearbyBol
+        ? {
+            insulin: nearbyBol.insulin,
+            bolusType: nearbyBol.bolusType,
+            treatmentId: nearbyBol.treatmentId,
+            dataSource: nearbyBol.dataSource,
+          }
+        : undefined,
+      nearbyCarbs: nearbyCarb
+        ? {
+            carbs: nearbyCarb.carbs,
+            label: nearbyCarb.label,
+            mealPeriod: nearbyCarb.mealPeriod,
+            treatmentId: nearbyCarb.treatmentId,
+            dataSource: nearbyCarb.dataSource,
+          }
+        : undefined,
+      nearbyBgCheck: nearbyCheck ? { glucose: nearbyCheck.glucose } : undefined,
+      // A delta from an invalid reading measures the sensor's error, not a change in glucose.
+      previousGlucoseValue: point.invalid ? undefined : prevPoint?.sgv,
+      dataSource,
+    };
+
+    // Determine available contexts and decide which dialog to open
+    const hasDelivery = basal != null || basalDelivery != null;
+    const hasTreatment = nearbyBol != null || nearbyCarb != null;
+
+    if (!hasDelivery && !hasTreatment && nearbyCheck == null && !alwaysPick()) {
+      activeDialog = "glucose";
+    } else {
+      activeDialog = "picker";
+    }
+  }
+
+  function inspect(time: Date, point: InspectedGlucose, dataSource?: string): void {
+    gatherContext(time, point, dataSource);
+  }
+
+  function inspectFromTrack(time: Date): void {
+    const nearest = finders.findSeriesValue(glucoseData(), time);
+    const point = nearest
+      ? { sgv: nearest.sgv, color: nearest.color }
+      : { sgv: 0, color: "var(--color-muted)" };
+    gatherContext(time, point, nearest?.dataSource);
+  }
+
+  function selectDialog(type: "glucose" | "delivery" | "treatment"): void {
+    activeDialog = type;
+  }
+
+  function navigateTo(type: "glucose" | "delivery" | "treatment"): void {
+    activeDialog = type;
+  }
+
+  function close(): void {
+    activeDialog = null;
+    timestamp = null;
+    glucosePoint = null;
+    context = null;
+  }
+
+  return {
+    get timestamp() {
+      return timestamp;
+    },
+    get glucosePoint() {
+      return glucosePoint;
+    },
+    get context() {
+      return context;
+    },
+    get activeDialog() {
+      return activeDialog;
+    },
+    get pickerOptions() {
+      return pickerOptions;
+    },
+    get bgCheckSummary() {
+      return bgCheckSummary;
+    },
+    inspect,
+    inspectFromTrack,
+    selectDialog,
+    navigateTo,
+    close,
+  };
+}
+
+/**
+ * Opens the dialog `activeDialog` names and closes the others. A dialog that drops its own `open`
+ * while still active (dismissed, or its import failed) closes the inspection, so the next inspect
+ * is a real change and opens it again.
+ *
+ * Call during component initialization: the watcher is an `$effect`.
+ */
+export function syncInspectionDialogs(
+  inspection: () => PointInspection | undefined,
+  dialogs: Record<"glucose" | "delivery" | "treatment", { open: boolean }>
+): void {
+  let last: InspectionDialog = null;
+
+  $effect(() => {
+    const current = inspection();
+    const active = current?.activeDialog ?? null;
+    // Read on every run, so a dialog dropping its `open` re-runs this.
+    const shown = {
+      picker: true,
+      glucose: dialogs.glucose.open,
+      delivery: dialogs.delivery.open,
+      treatment: dialogs.treatment.open,
+    };
+    if (active !== last) {
+      last = active;
+      dialogs.glucose.open = active === "glucose";
+      dialogs.delivery.open = active === "delivery";
+      dialogs.treatment.open = active === "treatment";
+    } else if (active && !shown[active]) {
+      current?.close();
+    }
+  });
+}

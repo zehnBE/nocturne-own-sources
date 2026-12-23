@@ -1,0 +1,58 @@
+{
+  "name": "@nocturne/bridge",
+  "version": "1.0.0",
+  "description": "WebSocket bridge library for translating SignalR to Socket.IO",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ticket": {
+      "types": "./dist/lib/handshake-ticket.d.ts",
+      "default": "./dist/lib/handshake-ticket.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "clean": "rimraf dist",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm run build",
+    "lint": "eslint .",
+    "lint:ci": "eslint . --max-warnings 0 --report-unused-disable-directives-severity error"
+  },
+  "keywords": [
+    "nightscout",
+    "websocket",
+    "signalr",
+    "socket.io",
+    "bridge"
+  ],
+  "author": "Nocturne Project",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "@microsoft/signalr": "^8.0.0",
+    "socket.io": "^4.7.5",
+    "tough-cookie": "^6.0.1",
+    "winston": "^3.11.0"
+  },
+  "devDependencies": {
+    "@nocturne/eslint-config": "workspace:*",
+    "@types/node": "^20.10.6",
+    "@types/tough-cookie": "^4.0.5",
+    "@vitest/coverage-v8": "5.1.2",
+    "eslint": "^10.3.0",
+    "rimraf": "^5.0.5",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2",
+    "ws": "8.20.1",
+    "@types/ws": "8.18.1",
+    "socket.io-client": "4.8.3"
+  },
+  "engines": {
+    "node": "^24.22.1 || >=26.12.1"
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "isRoot": true,
+  "tools": {
+    "microsoft.dotnet-scaffold-aspnet": {
+      "version": "9.0.1",
+      "commands": [
+        "dotnet-scaffold-aspnet"
+      ],
+      "rollForward": false
+    },
+    "microsoft.dotnet-scaffold-aspire": {
+      "version": "9.0.1",
+      "commands": [
+        "dotnet-scaffold-aspire"
+      ],
+      "rollForward": false
+    },
+    "csharpier": {
+      "version": "1.0.2",
+      "commands": [
+        "csharpier"
+      ],
+      "rollForward": false
+    },
+    "dependify.cli": {
+      "version": "1.8.1",
+      "commands": [
+        "dependify"
+      ],
+      "rollForward": true
+    },
+    "dotnet-ef": {
+      "version": "11.0.0",
+      "commands": [
+        "dotnet-ef"
+      ],
+      "rollForward": false
+    }
+  }
+}

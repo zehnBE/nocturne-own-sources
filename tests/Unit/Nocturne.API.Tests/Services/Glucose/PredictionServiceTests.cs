@@ -1,0 +1,715 @@
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
+using Nocturne.API.Services.Glucose;
+using Nocturne.Core.Clinical.Treatments;
+using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.Entries;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
+using Nocturne.Core.Contracts.Treatments;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
+using Nocturne.Core.Oref;
+using Nocturne.Tests.Shared.Mocks;
+using Npgsql;
+using Xunit;
+using OrefModels = Nocturne.Core.Oref.Models;
+
+namespace Nocturne.API.Tests.Services.Glucose;
+
+public class PredictionServiceTests
+{
+    private readonly Mock<IEntryService> _entries = new();
+
+    private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-03-22T12:00:00Z");
+    private const double SetCarbRatio = 12.5;
+    private const double SetSensitivity = 45;
+
+    private static ISensitivityResolver SensitivitySet() =>
+        Mock.Of<ISensitivityResolver>(s =>
+            s.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())
+            == Task.FromResult<double?>(SetSensitivity));
+
+    [Fact]
+    public async Task OrefUnavailable_Throws_AndReadsNoGlucose()
+    {
+        SeedCurrentEntry();
+        var service = Build(orefVersion: null, status: null);
+
+        var ex = await Assert.ThrowsAsync<NoForecastToGiveException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal("The oref library is not available", ex.Message);
+        _entries.Verify(e => e.GetCurrentEntryAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task NoReadings_AreNoForecastToGive()
+    {
+        SeedCurrentEntry();
+        _entries
+            .Setup(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<Entry>());
+        var service = Build(orefVersion: "test", status: null);
+
+        var ex = await Assert.ThrowsAsync<NoForecastToGiveException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal("No glucose readings available for predictions", ex.Message);
+    }
+
+    [Fact]
+    public async Task OnlyReadingsOfZero_AreNoForecastToGive()
+    {
+        SeedCurrentEntry();
+        _entries
+            .Setup(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new Entry { Sgv = 0, Mgdl = 0, Mills = 1_000_000 } });
+        var service = Build(orefVersion: "test", status: null);
+
+        var ex = await Assert.ThrowsAsync<NoForecastToGiveException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal("No valid glucose readings available", ex.Message);
+    }
+
+    [Fact]
+    public async Task GlucoseStatusNull_Throws_AndReturnsNoCurve()
+    {
+        SeedCurrentEntry();
+        _entries
+            .Setup(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new Entry { Sgv = 150, Mgdl = 150, Mills = 1_000_000 } });
+        var service = Build(orefVersion: "test", status: null);
+
+        var ex = await Assert.ThrowsAsync<NoForecastToGiveException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal("The glucose status could not be calculated", ex.Message);
+        _entries.Verify(e => e.GetCurrentEntryAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    public static TheoryData<double?, double, double?[]> ScheduledBasalCases => new()
+    {
+        // The bolus alone: no basal schedule.
+        { null, 0, [null] },
+        // The bolus, then the temps whose rate is known; the percent temp of unknown rate stays out.
+        { 0.5, 0.5, [null, 2.0, 1.25] },
+    };
+
+    [Theory]
+    [MemberData(nameof(ScheduledBasalCases))]
+    public async Task OrefIsGivenTheDeliveredBasalAndACurrentBasal_WhenABasalScheduleIsInForce(
+        double? scheduledRate, double currentBasal, double?[] rates)
+    {
+        SeedReading();
+        IReadOnlyList<Treatment> treatments =
+        [
+            new() { EventType = TreatmentTypes.CorrectionBolus, Insulin = 1, Mills = 900_000 },
+            new() { EventType = TreatmentTypes.TempBasal, Rate = 9, Duration = 30, Mills = 900_000 },
+        ];
+        var service = Build(
+            "test",
+            new OrefModels.GlucoseStatus { Glucose = 150 },
+            Mock.Of<ITreatmentService>(t =>
+                t.GetTreatmentsByRangeAsync(It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>())
+                == Task.FromResult(treatments)),
+            Mock.Of<IBasalRateResolver>(b =>
+                b.GetBasalRateAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())
+                == Task.FromResult(scheduledRate)),
+            SettingsWithDia().Object,
+            iobCob: Delivered(Temp(15, 5, 2), Temp(10, 5, null), Temp(5, 5, 1.25)),
+            scheduled: scheduledRate);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        service.Profile!.CurrentBasal.Should().Be(currentBasal);
+        service.Treatments!.Select(t => t.Rate).Should().Equal(rates);
+    }
+
+    private static Core.Models.V4.TempBasal Temp(double minutesAgo, double minutes, double? rate) => new()
+    {
+        StartTimestamp = Now.UtcDateTime.AddMinutes(-minutesAgo),
+        EndTimestamp = Now.UtcDateTime.AddMinutes(minutes - minutesAgo),
+        Rate = rate,
+        Device = "loop",
+    };
+
+    /// <summary>The real calculator over a schedule of <paramref name="scheduled"/> U/h, or none.</summary>
+    private static IobCalculator Calculator(double? scheduled) =>
+        new(
+            Mock.Of<ITherapySettingsResolver>(),
+            Mock.Of<ISensitivityResolver>(),
+            (scheduled is { } rate ? MockBasalSegments.Flat(rate) : MockBasalSegments.None()).Object,
+            Mock.Of<IApsSnapshotRepository>(),
+            Mock.Of<IPumpSnapshotRepository>(),
+            MockStateSpans.Empty().Object);
+
+    private static IIobCobReader Delivered(params Core.Models.V4.TempBasal[] tempBasals) =>
+        Mock.Of<IIobCobReader>(r =>
+            r.ReadInputsAsync(It.IsAny<long>(), It.IsAny<CancellationToken>())
+            == Task.FromResult(new IobCobInputs(
+                new List<Core.Models.V4.Bolus>(), tempBasals.ToList(), new List<Core.Models.V4.CarbIntake>(), PumpSuspensions.None)));
+
+    private void SeedReading()
+    {
+        SeedCurrentEntry();
+        _entries
+            .Setup(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new Entry { Sgv = 150, Mgdl = 150, Mills = 1_000_000 } });
+    }
+
+    private static Mock<ITherapySettingsResolver> SettingsWithDia(bool hasData = true)
+    {
+        var therapySettings = new Mock<ITherapySettingsResolver>();
+        therapySettings.Setup(t => t.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(hasData);
+        therapySettings
+            .Setup(t => t.GetDIAAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(4.0);
+        return therapySettings;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NoInsulinActionTime_ThrowsSoThereIsNoForecast(bool hasSettings)
+    {
+        SeedReading();
+        var therapySettings = new Mock<ITherapySettingsResolver>();
+        therapySettings.Setup(t => t.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(hasSettings);
+        var service = Build("test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: therapySettings.Object);
+
+        var ex = await Assert.ThrowsAsync<NoForecastException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal(MissingTherapySetting.InsulinActionTime, ex.Missing);
+        Assert.Equal("No forecast: insulin_action_time is not set.", ex.Message);
+        Assert.Null(service.Profile);
+    }
+
+    [Fact]
+    public async Task WithTherapySettings_TheResolvedTargetsReachOref()
+    {
+        SeedReading();
+        var targets = new Mock<ITargetRangeResolver>();
+        targets.Setup(t => t.GetLowBGTargetAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(90);
+        targets.Setup(t => t.GetHighBGTargetAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(140);
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object,
+            targetRange: targets.Object);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        service.Profile!.MinBg.Should().Be(90);
+        service.Profile.MaxBg.Should().Be(140);
+    }
+
+    [Fact]
+    public async Task NoTherapySettings_AStoredSensitivity_IsForecastWithItAndTheFallbackTargets()
+    {
+        SeedReading();
+        var service = Build("test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia(hasData: false).Object);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        service.Profile!.Sens.Should().Be(SetSensitivity);
+        service.Profile.MinBg.Should().Be(100);
+        service.Profile.MaxBg.Should().Be(120);
+    }
+
+    [Fact]
+    public async Task NoSensitivityAtTheAnchor_ThrowsSoThereIsNoForecast()
+    {
+        SeedReading();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object,
+            sensitivity: Mock.Of<ISensitivityResolver>());
+
+        var ex = await Assert.ThrowsAsync<NoForecastException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal(MissingTherapySetting.Sensitivity, ex.Missing);
+        Assert.Equal("No forecast: sensitivity is not set.", ex.Message);
+        Assert.Null(service.Profile);
+    }
+
+    [Fact]
+    public async Task MissingSetting_IsTheInsulinActionTime_FirstAndWithNoReadingRead()
+    {
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: new Mock<ITherapySettingsResolver>().Object,
+            sensitivity: Mock.Of<ISensitivityResolver>());
+
+        (await service.MissingSettingAsync()).Should().Be(MissingTherapySetting.InsulinActionTime);
+        _entries.Verify(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task MissingSetting_IsNone_WhenTheForecastIsRefusedForTooFewReadings()
+    {
+        SeedCurrentEntry();
+        _entries
+            .Setup(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new Entry { Sgv = 150, Mgdl = 150, Mills = 1_000_000 } });
+        var service = Build(orefVersion: "test", status: null, therapySettings: SettingsWithDia().Object);
+
+        await Assert.ThrowsAsync<NoForecastToGiveException>(() => service.GetPredictionsAsync());
+        (await service.MissingSettingAsync()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task MissingSetting_IsTheSensitivity_WhenOnlyThatIsNotSet()
+    {
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object,
+            sensitivity: Mock.Of<ISensitivityResolver>());
+
+        (await service.MissingSettingAsync()).Should().Be(MissingTherapySetting.Sensitivity);
+    }
+
+    [Fact]
+    public async Task MissingSetting_IsNone_WhenBothAreSet_WithNoCarbRatio()
+    {
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object,
+            carbRatio: Mock.Of<ICarbRatioResolver>());
+
+        (await service.MissingSettingAsync()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task TheSensitivitySetAtTheAnchor_ReachesOref()
+    {
+        SeedReading();
+        var service = Build("test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        service.Profile!.Sens.Should().Be(SetSensitivity);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NoCarbRatio_ForecastsWithNoCarbInputAndNoCob(bool carbsOnBoard)
+    {
+        SeedReading();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, Treatments(carbsOnBoard),
+            therapySettings: SettingsWithDia().Object, carbRatio: Mock.Of<ICarbRatioResolver>(),
+            runThrough: true);
+
+        var forecast = await service.GetPredictionsAsync();
+
+        forecast.Predictions.Default.Should().Equal(OrefOutput.PredictedBg);
+        forecast.Predictions.IobOnly.Should().Equal(OrefOutput.PredBgsIob);
+        forecast.Predictions.Uam.Should().Equal(OrefOutput.PredBgsUam);
+        forecast.Predictions.ZeroTemp.Should().Equal(OrefOutput.PredBgsZt);
+        forecast.Predictions.Cob.Should().BeNull();
+        forecast.Cob.Should().BeNull();
+        service.CobCalculations.Should().Be(0);
+        service.CobSent.Should().Be(0);
+        service.PredictionProfile!.CarbRatio.Should().BeNull();
+        service.Treatments!.Should().OnlyContain(t => t.Carbs == null);
+        forecast.CarbsNotCounted.Should().Be(carbsOnBoard);
+    }
+
+    [Fact]
+    public async Task ASetCarbRatio_SendsTheCarbsAndCobAndKeepsTheCobCurve()
+    {
+        SeedReading();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, Treatments(carbsOnBoard: true),
+            therapySettings: SettingsWithDia().Object, runThrough: true);
+
+        var forecast = await service.GetPredictionsAsync();
+
+        forecast.Predictions.Cob.Should().Equal(OrefOutput.PredBgsCob);
+        forecast.Cob.Should().Be(OrefOutput.Cob);
+        service.CobCalculations.Should().Be(1);
+        service.CobSent.Should().Be(CalculatedCob);
+        service.PredictionProfile!.CarbRatio.Should().Be(SetCarbRatio);
+        service.Treatments!.Select(t => t.Carbs).Should().Contain(40);
+        forecast.CarbsNotCounted.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ASetCarbRatio_WithNoCobFromOref_ReportsTheCalculatedCob()
+    {
+        SeedReading();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, Treatments(carbsOnBoard: true),
+            therapySettings: SettingsWithDia().Object, runThrough: true, orefAnswers: false);
+
+        var forecast = await service.GetPredictionsAsync();
+
+        forecast.Cob.Should().Be(CalculatedCob);
+    }
+
+    [Fact]
+    public async Task NoIobFromOref_IsNoForecastRatherThanAnIobOfZero()
+    {
+        SeedReading();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, Treatments(carbsOnBoard: true),
+            therapySettings: SettingsWithDia().Object, runThrough: true, orefGivesIob: false);
+
+        var ex = await Assert.ThrowsAsync<NoForecastToGiveException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal("oref could not calculate IOB, so there is no forecast", ex.Message);
+        service.PredictionProfile.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task NoCarbRatio_AndOnlyAZeroGramCarbEntry_LeavesNoCarbsUncounted()
+    {
+        SeedReading();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, Treatments(carbsOnBoard: true, carbs: 0),
+            therapySettings: SettingsWithDia().Object, carbRatio: Mock.Of<ICarbRatioResolver>(),
+            runThrough: true);
+
+        var forecast = await service.GetPredictionsAsync();
+
+        forecast.CarbsNotCounted.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task TheCarbRatioSetAtTheAnchor_ReachesOref()
+    {
+        SeedReading();
+        var service = Build("test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        service.Profile!.CarbRatio.Should().Be(SetCarbRatio);
+    }
+
+    public static TheoryData<Exception> StoreFailures => new()
+    {
+        new NpgsqlException("connection refused"),
+        new RetryLimitExceededException("retries exhausted", new NpgsqlException("connection refused")),
+    };
+
+    [Theory]
+    [MemberData(nameof(StoreFailures))]
+    public async Task AStoreFailureReadingTheSettings_IsNoForecastAndNoStandInProfile(Exception failure)
+    {
+        SeedReading();
+        var sensitivity = new Mock<ISensitivityResolver>();
+        sensitivity
+            .Setup(s => s.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(failure);
+        var logger = new Mock<ILogger<PredictionService>>();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object,
+            sensitivity: sensitivity.Object, logger: logger.Object);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => service.GetPredictionsAsync());
+
+        Assert.IsNotType<NoForecastException>(ex);
+        Assert.IsNotType<NoForecastToGiveException>(ex);
+        Assert.Equal("The profile could not be read, so there is no forecast.", ex.Message);
+        Assert.Same(failure, ex.InnerException);
+        VerifyWarned(logger, failure);
+        service.Profile.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task AnUnexpectedFailureReadingTheSettings_Surfaces()
+    {
+        SeedReading();
+        var sensitivity = new Mock<ISensitivityResolver>();
+        sensitivity
+            .Setup(s => s.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ArgumentException("a defect"));
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object, sensitivity: sensitivity.Object);
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal("a defect", ex.Message);
+    }
+
+    [Theory]
+    [MemberData(nameof(StoreFailures))]
+    public async Task AStoreFailureReadingTheInsulin_LeavesOrefOnItsOwnCurve(Exception failure)
+    {
+        SeedReading();
+        var insulins = new Mock<IPatientInsulinRepository>();
+        insulins.Setup(i => i.GetPrimaryBolusInsulinAsync(It.IsAny<CancellationToken>())).ThrowsAsync(failure);
+        var logger = new Mock<ILogger<PredictionService>>();
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object,
+            insulins: insulins.Object, logger: logger.Object);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        VerifyWarned(logger, failure);
+        service.Profile!.Peak.Should().BeNull();
+        service.Profile.Curve.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(55, 55)]
+    [InlineData(0, null)]
+    public async Task TheInsulinsPeak_ReachesOrefOnlyWhenItIsSet(int insulinPeak, int? expected)
+    {
+        SeedReading();
+        var insulins = new Mock<IPatientInsulinRepository>();
+        insulins
+            .Setup(i => i.GetPrimaryBolusInsulinAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Core.Models.V4.PatientInsulin { Dia = 4.0, Peak = insulinPeak });
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object, insulins: insulins.Object);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        service.Profile!.Peak.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(true, "ultra-rapid")]
+    [InlineData(false, null)]
+    public async Task TheBolusInsulinsCurve_ReachesOrefOnlyWhenThereIsOne(bool hasBolusInsulin, string? expected)
+    {
+        SeedReading();
+        var insulins = new Mock<IPatientInsulinRepository>();
+        insulins
+            .Setup(i => i.GetPrimaryBolusInsulinAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(hasBolusInsulin ? new Core.Models.V4.PatientInsulin { Dia = 4.0, Curve = "ultra-rapid" } : null);
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object, insulins: insulins.Object);
+
+        await Assert.ThrowsAsync<StopAtIob>(() => service.GetPredictionsAsync());
+
+        service.Profile!.Curve.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task AnUnexpectedFailureReadingTheInsulin_Surfaces()
+    {
+        SeedReading();
+        var insulins = new Mock<IPatientInsulinRepository>();
+        insulins
+            .Setup(i => i.GetPrimaryBolusInsulinAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ArgumentException("a defect"));
+        var service = Build(
+            "test", new OrefModels.GlucoseStatus { Glucose = 150 }, therapySettings: SettingsWithDia().Object, insulins: insulins.Object);
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => service.GetPredictionsAsync());
+
+        Assert.Equal("a defect", ex.Message);
+    }
+
+    [Fact]
+    public void OrefVersion_IsNullExactlyWhenTheLibraryIsNotLoaded()
+    {
+        var service = Unseamed();
+
+        Assert.Equal(OrefService.IsAvailable(), service.OrefVersion() is not null);
+    }
+
+    [Fact]
+    public void CalculateGlucoseStatus_ReachesTheLibraryOnlyWhenItIsLoaded()
+    {
+        var service = Unseamed();
+
+        var failure = Record.Exception(() => service.CalculateGlucoseStatus([]));
+
+        Assert.Equal(OrefService.IsAvailable(), failure is null);
+    }
+
+    private const double CalculatedCob = 20;
+
+    private static readonly GlucosePredictions OrefOutput = new()
+    {
+        CurrentBg = 150,
+        EventualBg = 90,
+        Iob = 1.5,
+        Cob = 18,
+        PredictedBg = [150, 140, 130],
+        PredBgsIob = [150, 141, 132],
+        PredBgsUam = [150, 145, 140],
+        PredBgsCob = [150, 155, 160],
+        PredBgsZt = [150, 146, 142],
+    };
+
+    private static ITreatmentService Treatments(bool carbsOnBoard, double carbs = 40)
+    {
+        var treatments = new List<Treatment>
+        {
+            new() { EventType = TreatmentTypes.CorrectionBolus, Insulin = 1, Mills = 900_000 },
+        };
+        if (carbsOnBoard)
+            treatments.Add(new Treatment { EventType = TreatmentTypes.CarbCorrection, Carbs = carbs, Mills = 950_000 });
+        return Mock.Of<ITreatmentService>(t =>
+            t.GetTreatmentsByRangeAsync(It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>())
+            == Task.FromResult<IReadOnlyList<Treatment>>(treatments));
+    }
+
+    /// <summary>
+    /// A service that runs through oref's seams to <see cref="OrefOutput"/>, with the carb ratio
+    /// <paramref name="carbRatio"/> or none.
+    /// </summary>
+    internal static TestablePredictionService Forecasting(double? carbRatio)
+    {
+        var entries = new Mock<IEntryService>();
+        entries
+            .Setup(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { new Entry { Sgv = 150, Mgdl = 150, Mills = 1_000_000 } });
+        return new TestablePredictionService(
+            entries.Object,
+            Treatments(carbsOnBoard: true),
+            Delivered(),
+            Calculator(null),
+            Mock.Of<IBasalRateResolver>(),
+            SensitivitySet(),
+            Mock.Of<ICarbRatioResolver>(c =>
+                c.GetCarbRatioAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())
+                == Task.FromResult(carbRatio)),
+            Mock.Of<ITargetRangeResolver>(),
+            SettingsWithDia().Object,
+            Mock.Of<IPatientInsulinRepository>(),
+            new FakeTimeProvider(Now),
+            NullLogger<PredictionService>.Instance)
+        {
+            Version = "test",
+            Status = new OrefModels.GlucoseStatus { Glucose = 150 },
+            RunThrough = true,
+        };
+    }
+
+    private static void VerifyWarned(Mock<ILogger<PredictionService>> logger, Exception failure) =>
+        logger.Verify(
+            l => l.Log(
+                LogLevel.Warning, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), failure,
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+            Times.Once);
+
+    private PredictionService Unseamed() =>
+        new(
+            _entries.Object,
+            Mock.Of<ITreatmentService>(),
+            Delivered(),
+            Calculator(null),
+            Mock.Of<IBasalRateResolver>(),
+            Mock.Of<ISensitivityResolver>(),
+            Mock.Of<ICarbRatioResolver>(),
+            Mock.Of<ITargetRangeResolver>(),
+            Mock.Of<ITherapySettingsResolver>(),
+            Mock.Of<IPatientInsulinRepository>(),
+            new FakeTimeProvider(Now),
+            NullLogger<PredictionService>.Instance);
+
+    /// <summary>A current reading is all a synthetic curve would need, so a service that still built one would return it instead of throwing.</summary>
+    private void SeedCurrentEntry() =>
+        _entries
+            .Setup(e => e.GetCurrentEntryAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Entry { Sgv = 150, Mgdl = 150, Delta = 3, Mills = 1_000_000 });
+
+    private TestablePredictionService Build(
+        string? orefVersion,
+        OrefModels.GlucoseStatus? status,
+        ITreatmentService? treatments = null,
+        IBasalRateResolver? basalRate = null,
+        ITherapySettingsResolver? therapySettings = null,
+        ISensitivityResolver? sensitivity = null,
+        IPatientInsulinRepository? insulins = null,
+        ILogger<PredictionService>? logger = null,
+        ICarbRatioResolver? carbRatio = null,
+        ITargetRangeResolver? targetRange = null,
+        bool runThrough = false,
+        bool orefAnswers = true,
+        bool orefGivesIob = true,
+        IIobCobReader? iobCob = null,
+        double? scheduled = null) =>
+        new(
+            _entries.Object,
+            treatments ?? Mock.Of<ITreatmentService>(t =>
+                t.GetTreatmentsByRangeAsync(It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>())
+                == Task.FromResult<IReadOnlyList<Treatment>>(Array.Empty<Treatment>())),
+            iobCob ?? Delivered(),
+            Calculator(scheduled),
+            basalRate ?? Mock.Of<IBasalRateResolver>(),
+            sensitivity ?? SensitivitySet(),
+            carbRatio ?? Mock.Of<ICarbRatioResolver>(c =>
+                c.GetCarbRatioAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())
+                == Task.FromResult<double?>(SetCarbRatio)),
+            targetRange ?? Mock.Of<ITargetRangeResolver>(),
+            therapySettings ?? Mock.Of<ITherapySettingsResolver>(),
+            insulins ?? Mock.Of<IPatientInsulinRepository>(),
+            new FakeTimeProvider(Now),
+            logger ?? NullLogger<PredictionService>.Instance)
+        {
+            Version = orefVersion,
+            Status = status,
+            RunThrough = runThrough,
+            Output = orefAnswers ? OrefOutput : null,
+            OrefGivesIob = orefGivesIob,
+        };
+
+    internal sealed class TestablePredictionService(
+        IEntryService entries,
+        ITreatmentService treatments,
+        IIobCobReader iobCob,
+        IIobCalculator iobCalculator,
+        IBasalRateResolver basalRate,
+        ISensitivityResolver sensitivity,
+        ICarbRatioResolver carbRatio,
+        ITargetRangeResolver targetRange,
+        ITherapySettingsResolver therapySettings,
+        IPatientInsulinRepository insulins,
+        TimeProvider timeProvider,
+        Microsoft.Extensions.Logging.ILogger<PredictionService> logger)
+        : PredictionService(entries, treatments, iobCob, iobCalculator, basalRate, sensitivity, carbRatio, targetRange,
+            therapySettings, insulins, timeProvider, logger)
+    {
+        public string? Version { get; init; }
+        public OrefModels.GlucoseStatus? Status { get; init; }
+
+        internal override string? OrefVersion() => Version;
+
+        internal override OrefModels.GlucoseStatus? CalculateGlucoseStatus(
+            IEnumerable<OrefModels.GlucoseReading> readings) => Status;
+
+        /// <summary>Whether the run goes past the IOB call to <see cref="Output"/>.</summary>
+        public bool RunThrough { get; init; }
+
+        public OrefModels.OrefProfile? Profile { get; private set; }
+        public List<OrefModels.OrefTreatment>? Treatments { get; private set; }
+        public int CobCalculations { get; private set; }
+        public OrefModels.OrefProfile? PredictionProfile { get; private set; }
+        public double? CobSent { get; private set; }
+
+        /// <summary>Whether oref answers the IOB call.</summary>
+        public bool OrefGivesIob { get; init; } = true;
+
+        /// <summary>What oref answers; null when it answers nothing.</summary>
+        public GlucosePredictions? Output { get; init; } = OrefOutput;
+
+        internal override OrefModels.IobData? CalculateIob(
+            OrefModels.OrefProfile profile, List<OrefModels.OrefTreatment> treatments, DateTimeOffset now)
+        {
+            (Profile, Treatments) = (profile, treatments);
+            if (!RunThrough)
+                throw new StopAtIob();
+            return OrefGivesIob ? new OrefModels.IobData { Iob = 1.5 } : null;
+        }
+
+        internal override OrefModels.CobResult? CalculateCob(
+            OrefModels.OrefProfile profile, List<OrefModels.GlucoseReading> glucose,
+            List<OrefModels.OrefTreatment> treatments, DateTimeOffset now)
+        {
+            CobCalculations++;
+            return new OrefModels.CobResult { Cob = CalculatedCob };
+        }
+
+        internal override GlucosePredictions? GetPredictions(
+            OrefModels.OrefProfile profile, OrefModels.GlucoseStatus glucoseStatus, OrefModels.IobData iobData,
+            OrefModels.CurrentTemp currentTemp, DateTimeOffset now, double cob)
+        {
+            (PredictionProfile, CobSent) = (profile, cob);
+            return Output;
+        }
+    }
+
+    /// <summary>Ends the run at the IOB call, past which only the native library works.</summary>
+    internal sealed class StopAtIob : Exception;
+}

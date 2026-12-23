@@ -1,0 +1,803 @@
+using System.Text.Json;
+using Nocturne.Core.Clinical.LoopAnalysis;
+using Microsoft.Extensions.Logging.Abstractions;
+using Nocturne.API.Services.Analytics;
+using Nocturne.API.Services.Glucose;
+using Nocturne.API.Tests.Infrastructure;
+using Nocturne.API.Tests.TestDoubles;
+using Nocturne.Core.Clinical.Treatments;
+using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Contracts.Glucose;
+using Nocturne.Core.Contracts.Infrastructure;
+using Nocturne.Core.Contracts.Repositories;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
+using Nocturne.Core.Contracts.Treatments;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models.V4;
+using Nocturne.Infrastructure.Data.Repositories;
+using Nocturne.Tests.Shared.Infrastructure;
+using Nocturne.Tests.Shared.Mocks;
+
+namespace Nocturne.API.Tests.Services.Analytics;
+
+public class IobCobReaderTests
+{
+    private readonly List<ApsSnapshot> _snapshots = [];
+    private readonly Mock<IBolusRepository> _boluses = new();
+    private readonly Mock<ITempBasalRepository> _tempBasals = new();
+    private readonly Mock<ICarbIntakeRepository> _carbs = new();
+    private readonly List<Bolus> _storedBoluses = [];
+    private readonly List<TempBasal> _storedTempBasals = [];
+    private readonly List<CarbIntake> _storedCarbs = [];
+    private readonly Mock<ITherapyTimelineResolver> _timelines = new();
+    private readonly Mock<IStateSpanRepository> _stateSpans = MockStateSpans.Empty();
+    private readonly Mock<IApsSnapshotRepository> _seriesAps = new();
+    private readonly Mock<IPumpSnapshotRepository> _seriesPump = new();
+
+    private static readonly TherapySnapshot FlatTherapy = new(
+        dia: 4.0, carbsPerHour: 30.0, timezone: null, ccpPercentage: null, ccpTimeshiftMs: 0,
+        sensitivityEntries: [new ScheduleEntry { TimeAsSeconds = 0, Value = 50.0 }],
+        carbRatioEntries: [new ScheduleEntry { TimeAsSeconds = 0, Value = 10.0 }]);
+
+    public IobCobReaderTests()
+    {
+        _boluses
+            .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<BolusKind?>(), It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((DateTime? from, DateTime? to, string? _, string? _, int limit, int _, bool _, BolusKind? _, DateTime? _, Guid? _, CancellationToken _) =>
+                _storedBoluses
+                    .Where(b => b.Timestamp >= from && b.Timestamp <= to)
+                    .OrderBy(b => b.Timestamp)
+                    .Take(limit)
+                    .ToList()
+                    .AsEnumerable());
+        _tempBasals
+            .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((DateTime? from, DateTime? to, string? _, string? _, int limit, int _, bool descending, CancellationToken _) =>
+                (descending
+                    ? _storedTempBasals.OrderByDescending(t => t.StartTimestamp)
+                    : _storedTempBasals.OrderBy(t => t.StartTimestamp))
+                .Where(t => t.StartTimestamp >= from && t.StartTimestamp <= to)
+                .Take(limit)
+                .ToList()
+                .AsEnumerable());
+        _carbs
+            .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => _storedCarbs.ToList());
+        _timelines
+            .Setup(r => r.BuildAsync(It.IsAny<long>(), It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((long from, long to, string? _, CancellationToken _) =>
+                new TherapyTimeline([new TherapySegment(from, to, FlatTherapy)]));
+        _seriesAps
+            .Setup(r => r.GetIobCobPointsAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        _seriesPump
+            .Setup(r => r.GetIobPointsAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+    }
+
+    private IobCobReader NewReader(string? partition = "full", ICobCalculator? cobCalculator = null) =>
+        NewReader(out _, partition, cobCalculator);
+
+    private IobCobReader NewReader(out IobCalculator iob, string? partition = "full", ICobCalculator? cobCalculator = null)
+    {
+        var aps = new Mock<IApsSnapshotRepository>();
+        aps.Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((DateTime? from, DateTime? to, string? _, string? _, int limit, int _, bool _, CancellationToken _) =>
+                _snapshots
+                    .Where(s => s.Timestamp >= from && s.Timestamp <= to)
+                    .OrderByDescending(s => s.Timestamp)
+                    .Take(limit)
+                    .ToList()
+                    .AsEnumerable());
+        var pump = new Mock<IPumpSnapshotRepository>();
+        pump.Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Enumerable.Empty<PumpSnapshot>());
+
+        var therapy = new Mock<ITherapySettingsResolver>();
+        therapy.Setup(t => t.GetDIAAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(4.0);
+        therapy.Setup(t => t.GetCarbAbsorptionRateAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(30.0);
+        var sensitivity = new Mock<ISensitivityResolver>();
+        sensitivity.Setup(s => s.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(50.0);
+        var carbRatio = new Mock<ICarbRatioResolver>();
+        carbRatio.Setup(c => c.GetCarbRatioAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(10.0);
+
+        iob = new IobCalculator(
+            therapy.Object, sensitivity.Object, MockBasalSegments.Flat(1.0).Object, aps.Object, pump.Object, _stateSpans.Object);
+        var cob = new CobCalculator(
+            iob, sensitivity.Object, carbRatio.Object, therapy.Object, aps.Object);
+
+        return new IobCobReader(
+            iob, cobCalculator ?? cob, _boluses.Object, _tempBasals.Object, _carbs.Object,
+            _timelines.Object, MockBasalSegments.Flat(1.0).Object, _stateSpans.Object, _seriesAps.Object, _seriesPump.Object,
+            TestTenantCache.Create(partition: partition), NullLogger<IobCobReader>.Instance);
+    }
+
+    private void Snapshot(AidAlgorithm algorithm, int minutesAgo, double? iob, double? cob) =>
+        _snapshots.Add(new ApsSnapshot
+        {
+            AidAlgorithm = algorithm,
+            Timestamp = DateTime.UtcNow.AddMinutes(-minutesAgo),
+            Iob = iob,
+            Cob = cob,
+        });
+
+    private static long NowMills => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    private static Task<IobCobReading> Live(IobCobReader reader) => reader.ReadTotalAsync(NowMills, live: true);
+
+    private void VerifyBolusReads(Times times) =>
+        _boluses.Verify(
+            r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<BolusKind?>(), It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()),
+            times);
+
+    [Theory]
+    [InlineData(AidAlgorithm.AndroidAps)]
+    [InlineData(AidAlgorithm.Trio)]
+    [InlineData(AidAlgorithm.OpenAps)]
+    public async Task RecentOrefSnapshot_SuppliesIobAndCob_WithNoTreatments(AidAlgorithm algorithm)
+    {
+        Snapshot(algorithm, 5, iob: 1.254, cob: 23);
+
+        var current = await Live(NewReader());
+
+        current.Iob.Iob.Should().Be(1.254);
+        current.Iob.Display.Should().Be("1.25");
+        current.Iob.Source.Should().Be("OpenAPS");
+        current.Cob!.Cob.Should().Be(23);
+        current.Cob.Source.Should().Be("OpenAPS");
+        current.HasIob.Should().BeTrue();
+        current.HasCob.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DeviceTotals_AreThoseTheLiveTotalPrefers()
+    {
+        Snapshot(AidAlgorithm.Trio, 5, iob: 1.254, cob: 23);
+        _storedBoluses.Add(new Bolus { Timestamp = DateTime.UtcNow.AddMinutes(-30), Insulin = 2 });
+        var reader = NewReader();
+
+        var device = await reader.ReadDeviceTotalsAsync(NowMills);
+        var live = await Live(reader);
+
+        device.Iob.Should().BeEquivalentTo(live.Iob, options => options.Excluding(iob => iob.TreatmentIob));
+        device.Iob.TreatmentIob.Should().BeNull("the boluses are not read");
+        device.Cob.Should().BeEquivalentTo(live.Cob);
+        device.HasIob.Should().BeTrue();
+        device.HasCob.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DeviceTotals_WithNoDevice_AreUnknown_AndNothingIsCalculated()
+    {
+        _storedBoluses.Add(new Bolus { Timestamp = DateTime.UtcNow.AddMinutes(-30), Insulin = 2 });
+        _storedCarbs.Add(new CarbIntake { Timestamp = DateTime.UtcNow.AddMinutes(-30), Carbs = 40 });
+        _storedTempBasals.Add(new TempBasal { StartTimestamp = DateTime.UtcNow.AddHours(-1), Rate = 2 });
+
+        var device = await NewReader().ReadDeviceTotalsAsync(NowMills);
+
+        device.HasIob.Should().BeFalse();
+        device.NoInsulinActionTime.Should().BeFalse();
+        device.HasCob.Should().BeFalse();
+        device.CobMissingSettings.Should().BeNull();
+        VerifyBolusReads(Times.Never());
+    }
+
+    [Fact]
+    public async Task DeviceTotals_HoldTheTempBasalsTheTotalsRead()
+    {
+        foreach (var hoursAgo in new[] { 1, 7, 20, 31, 40 })
+            _storedTempBasals.Add(new TempBasal { StartTimestamp = DateTime.UtcNow.AddHours(-hoursAgo), Rate = 1 });
+        var reader = NewReader();
+        var now = NowMills;
+
+        var device = await reader.ReadDeviceTotalsAsync(now);
+
+        device.Inputs.TempBasals.Should().Equal((await reader.ReadInputsAsync(now)).TempBasals);
+        device.Inputs.TempBasals.Should().NotBeEmpty();
+    }
+
+    [Fact]
+    public async Task SnapshotReportingZero_HasIobAndCob()
+    {
+        Snapshot(AidAlgorithm.Loop, 3, iob: 0, cob: 0);
+
+        var current = await Live(NewReader());
+
+        current.HasIob.Should().BeTrue();
+        current.HasCob.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TreatmentsAlone_HaveIobAndCobOnlyForWhatTheyHold()
+    {
+        _storedBoluses.Add(new Bolus { Timestamp = DateTime.UtcNow.AddMinutes(-30), Insulin = 2 });
+
+        var current = await Live(NewReader());
+
+        current.HasIob.Should().BeTrue();
+        current.HasCob.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task TempBasalThatEndedBeforeTheInsulinWindow_HasNoIob()
+    {
+        _storedTempBasals.Add(new TempBasal
+        {
+            StartTimestamp = DateTime.UtcNow.AddHours(-30),
+            EndTimestamp = DateTime.UtcNow.AddHours(-20),
+            Rate = 1,
+        });
+
+        var current = await Live(NewReader());
+
+        current.Inputs.TempBasals.Should().HaveCount(1);
+        current.HasIob.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task TempBasalStillRunningInTheInsulinWindow_HasIob()
+    {
+        _storedTempBasals.Add(new TempBasal
+        {
+            StartTimestamp = DateTime.UtcNow.AddHours(-12),
+            EndTimestamp = null,
+            Rate = 1,
+        });
+
+        var current = await Live(NewReader());
+
+        current.HasIob.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RecentLoopSnapshot_SuppliesItsValuesAndNamesLoop()
+    {
+        Snapshot(AidAlgorithm.Loop, 3, iob: 0.8, cob: 12);
+
+        var current = await Live(NewReader());
+
+        current.Iob.Iob.Should().Be(0.8);
+        current.Iob.Source.Should().Be("Loop");
+        current.Cob!.Cob.Should().Be(12);
+        current.Cob.Source.Should().Be("Loop");
+    }
+
+    [Fact]
+    public async Task SnapshotOlderThanThirtyMinutes_FallsBackToTreatments()
+    {
+        Snapshot(AidAlgorithm.AndroidAps, 45, iob: 9.99, cob: 99);
+        _storedBoluses.Add(new Bolus { Timestamp = DateTime.UtcNow.AddMinutes(-30), Insulin = 2 });
+
+        var current = await Live(NewReader());
+
+        current.Iob.Source.Should().NotBe("OpenAPS");
+        current.Iob.Iob.Should().BeInRange(0.01, 2);
+        current.Cob!.Cob.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task SnapshotOlderThanTenMinutes_KeepsItsIobAndLosesItsCob()
+    {
+        Snapshot(AidAlgorithm.Trio, 11, iob: 1.5, cob: 99);
+
+        var current = await Live(NewReader());
+
+        current.Iob.ReportedByDevice.Should().BeTrue();
+        current.Iob.Iob.Should().Be(1.5);
+        current.Cob!.ReportedByDevice.Should().BeFalse();
+        current.Cob.Cob.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task NoSnapshotAndNoTreatments_IsZero()
+    {
+        var current = await Live(NewReader());
+
+        current.Iob.Iob.Should().Be(0);
+        current.Iob.Display.Should().Be("0");
+        current.Cob!.Cob.Should().Be(0);
+        current.HasIob.Should().BeFalse();
+        current.HasCob.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ReadsTheLookbacks_EndingAtTheInstant()
+    {
+        var at = NowMills - 3 * 60 * 60 * 1000;
+        var atUtc = DateTimeOffset.FromUnixTimeMilliseconds(at).UtcDateTime;
+
+        await NewReader().ReadInputsAsync(at);
+
+        var insulinFrom = atUtc.AddMilliseconds(-DailyProfileCalculator.ActingMs);
+        var tempFrom = atUtc.AddHours(-32);
+        _boluses.Verify(r => r.GetAsync(
+            insulinFrom, atUtc, null, null, It.IsAny<int>(), 0, false,
+            It.IsAny<BolusKind?>(), It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()), Times.Once);
+        _tempBasals.Verify(r => r.GetAsync(
+            tempFrom, atUtc, null, null, It.IsAny<int>(), 0, false, It.IsAny<CancellationToken>()), Times.Once);
+        _carbs.Verify(r => r.GetAsync(
+            atUtc.AddHours(-IIobCobReader.CarbLookbackHours), atUtc, null, null, It.IsAny<int>(), 0, false,
+            It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task ASuspendRunningForTenHours_GivesTheIobTheChartsNewestTickGives()
+    {
+        var at = NowMills;
+        var suspendStart = DateTimeOffset.FromUnixTimeMilliseconds(at).UtcDateTime.AddHours(-10);
+        var suspend = new TempBasal { StartTimestamp = suspendStart, Rate = 0, ScheduledRate = 1.0 };
+        _storedTempBasals.Add(suspend);
+
+        var read = await NewReader(out var iobCalculator).ReadTotalAsync(at, live: false);
+
+        var snapshot = new TherapySnapshot(
+            dia: 4.0, carbsPerHour: 30.0, timezone: null, ccpPercentage: null, ccpTimeshiftMs: 0,
+            sensitivityEntries: [new ScheduleEntry { TimeAsSeconds = 0, Value = 50.0 }],
+            carbRatioEntries: [new ScheduleEntry { TimeAsSeconds = 0, Value = 10.0 }]);
+        var timeline = new TherapyTimeline([new TherapySegment(at - 24L * 60 * 60 * 1000, at + 1, snapshot)]);
+        var chartTick = IobCobSeries.Build(
+            iobCalculator, Mock.Of<ICobCalculator>(), [], [], [suspend], PumpSuspensions.None, timeline,
+            new ScheduledBasal(MockBasalSegments.Over(at - 24L * 60 * 60 * 1000, at + 1, [new ScheduleEntry { TimeAsSeconds = 0, Value = 1.0 }]), []),
+            null, at, at, at, 5 * 60 * 1000).Single();
+
+        chartTick.Iob.Should().BeLessThan(0);
+        read.Iob.Iob.Should().BeApproximately(chartTick.Iob, 0.001);
+    }
+
+    [Fact]
+    public async Task MoreThanAThousandTempsInTheWindow_StillReadsTheNewest()
+    {
+        var at = NowMills;
+        var atUtc = DateTimeOffset.FromUnixTimeMilliseconds(at).UtcDateTime;
+        for (var i = 0; i < 1200; i++)
+        {
+            _storedTempBasals.Add(new TempBasal
+            {
+                StartTimestamp = atUtc.AddMinutes(-30 - i),
+                EndTimestamp = atUtc.AddMinutes(-29 - i),
+                Rate = 0,
+                ScheduledRate = 1.0,
+            });
+        }
+        var newest = new TempBasal { StartTimestamp = atUtc.AddMinutes(-10), Rate = 0, ScheduledRate = 1.0 };
+        _storedTempBasals.Add(newest);
+
+        var inputs = await NewReader().ReadInputsAsync(at);
+
+        inputs.TempBasals.Should().HaveCount(1201);
+        inputs.TempBasals.Should().Contain(newest);
+    }
+
+    [Fact]
+    public async Task SecondLiveReadWithinAMinute_IsServedFromTheCache()
+    {
+        var reader = NewReader();
+
+        await Live(reader);
+        await Live(reader);
+
+        VerifyBolusReads(Times.Once());
+    }
+
+    [Fact]
+    public async Task ReaderWithoutAPartition_NeverTouchesTheCache()
+    {
+        var reader = NewReader(partition: null);
+
+        await Live(reader);
+        await Live(reader);
+
+        VerifyBolusReads(Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task AFreshRead_SeesASnapshotTheCacheDoesNot_AndTheNextCachedReadIsNoOlder()
+    {
+        var reader = NewReader();
+        Snapshot(AidAlgorithm.Trio, 5, iob: 1.5, cob: 10);
+        await Live(reader);
+        Snapshot(AidAlgorithm.Trio, 0, iob: 2.5, cob: 20);
+
+        var fresh = await reader.ReadFreshTotalAsync(NowMills);
+        var cached = await Live(reader);
+
+        fresh.Iob.Iob.Should().Be(2.5);
+        fresh.Cob!.Cob.Should().Be(20);
+        cached.Should().BeSameAs(fresh);
+        VerifyBolusReads(Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task AFreshReadOfAnEarlierInstant_DoesNotReplaceTheLaterOne()
+    {
+        var reader = NewReader();
+        var now = NowMills;
+
+        var later = await reader.ReadFreshTotalAsync(now);
+        await reader.ReadFreshTotalAsync(now - Minute);
+
+        (await Live(reader)).Should().BeSameAs(later);
+    }
+
+    [Fact]
+    public async Task ACachedReadOvertakenByAFreshOneOfALaterInstant_GivesAndKeepsTheLaterOne()
+    {
+        var slow = new TaskCompletionSource<IEnumerable<Bolus>>();
+        _boluses
+            .SetupSequence(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<BolusKind?>(), It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
+            .Returns(slow.Task)
+            .ReturnsAsync([]);
+        var reader = NewReader();
+        var now = NowMills;
+
+        var overtaken = reader.ReadTotalAsync(now - Minute, live: true);
+        var later = await reader.ReadFreshTotalAsync(now);
+        slow.SetResult([]);
+
+        (await overtaken).Should().BeSameAs(later);
+        (await Live(reader)).Should().BeSameAs(later);
+    }
+
+    [Fact]
+    public async Task AFreshReadWithoutAPartition_LeavesNothingInTheCache()
+    {
+        var reader = NewReader(partition: null);
+
+        var fresh = await reader.ReadFreshTotalAsync(NowMills);
+
+        (await Live(reader)).Should().NotBeSameAs(fresh);
+    }
+
+    [Theory]
+    [InlineData(AidAlgorithm.Loop)]
+    [InlineData(AidAlgorithm.Trio)]
+    public async Task ADeviceTotal_NamesItsAlgorithmAndHowLongItHolds(AidAlgorithm algorithm)
+    {
+        Snapshot(algorithm, 5, iob: 1.5, cob: 10);
+
+        var current = await Live(NewReader());
+
+        var status = _snapshots[0].Mills;
+        current.Iob.DeviceAlgorithm.Should().Be(algorithm);
+        current.Iob.DeviceHoldsUntil.Should().Be(status + 30 * Minute);
+        current.Cob!.DeviceAlgorithm.Should().Be(algorithm);
+        current.Cob.DeviceHoldsUntil.Should().Be(status + 10 * Minute);
+    }
+
+    [Fact]
+    public async Task AReadAtAPastInstant_IsNeverServedFromTheLiveCache()
+    {
+        var reader = NewReader();
+        Snapshot(AidAlgorithm.AndroidAps, 5, iob: 1.5, cob: 10);
+        await Live(reader);
+
+        var past = await reader.ReadTotalAsync(NowMills - 3 * 60 * 60 * 1000, live: false);
+
+        past.Iob.Iob.Should().Be(0);
+        VerifyBolusReads(Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task ACobFailure_LeavesTheIob()
+    {
+        Snapshot(AidAlgorithm.AndroidAps, 5, iob: 1.5, cob: 10);
+        var failing = new Mock<ICobCalculator>();
+        failing
+            .Setup(c => c.CalculateTotalAsync(It.IsAny<List<CarbIntake>>(), It.IsAny<List<Bolus>?>(), It.IsAny<List<TempBasal>?>(), It.IsAny<PumpSuspensions>(), It.IsAny<long>(), It.IsAny<bool>(), It.IsAny<Action<IReadOnlyList<MissingTherapySetting>>?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("cob"));
+
+        var current = await Live(NewReader(cobCalculator: failing.Object));
+
+        current.Iob.Iob.Should().Be(1.5);
+        current.Cob.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task AnUnknownCob_CarriesTheReasonTheCalculatorGave_AndAKnownOrFailedOneCarriesNone()
+    {
+        var unknown = new Mock<ICobCalculator>();
+        unknown
+            .Setup(c => c.CalculateTotalAsync(It.IsAny<List<CarbIntake>>(), It.IsAny<List<Bolus>?>(), It.IsAny<List<TempBasal>?>(), It.IsAny<PumpSuspensions>(), It.IsAny<long>(), It.IsAny<bool>(), It.IsAny<Action<IReadOnlyList<MissingTherapySetting>>?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((CobResult?)null)
+            .Callback((List<CarbIntake> _, List<Bolus>? _, List<TempBasal>? _, PumpSuspensions _, long _, bool _, Action<IReadOnlyList<MissingTherapySetting>>? onUnknown, CancellationToken _) =>
+                onUnknown!([MissingTherapySetting.InsulinActionTime, MissingTherapySetting.CarbRatio, MissingTherapySetting.AbsorptionRate]));
+        var failing = new Mock<ICobCalculator>();
+        failing
+            .Setup(c => c.CalculateTotalAsync(It.IsAny<List<CarbIntake>>(), It.IsAny<List<Bolus>?>(), It.IsAny<List<TempBasal>?>(), It.IsAny<PumpSuspensions>(), It.IsAny<long>(), It.IsAny<bool>(), It.IsAny<Action<IReadOnlyList<MissingTherapySetting>>?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("cob"));
+
+        var withReason = await Live(NewReader(cobCalculator: unknown.Object));
+        var failed = await Live(NewReader(cobCalculator: failing.Object));
+        var known = await Live(NewReader());
+
+        withReason.Cob.Should().BeNull();
+        withReason.CobMissingSettings.Should().Equal([MissingTherapySetting.InsulinActionTime, MissingTherapySetting.CarbRatio, MissingTherapySetting.AbsorptionRate]);
+        failed.CobMissingSettings.Should().BeNull();
+        known.CobMissingSettings.Should().BeNull();
+    }
+
+    private const long Minute = 60 * 1000;
+    private const long Hour = 60 * Minute;
+    private static readonly long SeriesFirstTick = new DateTimeOffset(2024, 1, 15, 10, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+    private static readonly IobCobSeriesWindow Series = new(SeriesFirstTick, SeriesFirstTick + Hour, 5 * Minute);
+
+    private static DateTime Utc(long mills) => DateTimeOffset.FromUnixTimeMilliseconds(mills).UtcDateTime;
+
+    [Fact]
+    public async Task ASeries_CountsAnOpenTempThatBeganTenHoursBeforeTheFirstTick()
+    {
+        _storedTempBasals.Add(new TempBasal
+        {
+            StartTimestamp = Utc(SeriesFirstTick - 10 * Hour),
+            Rate = 0,
+            Origin = TempBasalOrigin.Suspended,
+        });
+
+        var read = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: true);
+
+        read.TempBasals.Should().ContainSingle();
+        read.Ticks[0].BasalIob.Should().BeLessThan(0);
+    }
+
+    [Fact]
+    public async Task ASeries_CountsABolusInsideTheLookBack()
+    {
+        _storedBoluses.Add(new Bolus { Timestamp = Utc(SeriesFirstTick - 210 * Minute), Insulin = 2 });
+
+        var read = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: true);
+
+        read.Ticks[0].BolusIob.Should().BeGreaterThan(0);
+        read.Ticks.Should().HaveCount(13);
+    }
+
+    [Fact]
+    public async Task ASeries_ReadsExactlyTheWindowsBounds()
+    {
+        using var cts = new CancellationTokenSource();
+
+        await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: true, cts.Token);
+
+        var insulinFrom = Utc(SeriesFirstTick - 8 * Hour);
+        var to = Utc(Series.LastTick);
+        _boluses.Verify(r => r.GetAsync(
+            insulinFrom, to, null, null, 5000, 0, false,
+            It.IsAny<BolusKind?>(), It.IsAny<DateTime?>(), It.IsAny<Guid?>(), cts.Token), Times.Once);
+        _tempBasals.Verify(r => r.GetAsync(
+            Utc(SeriesFirstTick - 32 * Hour), to, null, null, ChartDataService.TempBasalQueryLimit, 0, false, cts.Token), Times.Once);
+        _carbs.Verify(r => r.GetAsync(
+            insulinFrom, to, null, null, 5000, 0, false,
+            It.IsAny<DateTime?>(), It.IsAny<Guid?>(), cts.Token), Times.Once);
+        _timelines.Verify(r => r.BuildAsync(
+            SeriesFirstTick - 8 * Hour, Series.LastTick + 1, It.IsAny<string?>(), cts.Token), Times.Once);
+        _stateSpans.Verify(r => r.GetByCategories(
+            It.Is<IEnumerable<StateSpanCategory>>(c => c.SequenceEqual(new[] { StateSpanCategory.Override })),
+            insulinFrom, to, cts.Token), Times.Once);
+        var deviceFrom = Utc(SeriesFirstTick - 30 * Minute);
+        var deviceTo = Utc(Series.LastTick + 5 * Minute);
+        _seriesAps.Verify(r => r.GetIobCobPointsAsync(deviceFrom, deviceTo, cts.Token), Times.Once);
+        _seriesPump.Verify(r => r.GetIobPointsAsync(deviceFrom, deviceTo, cts.Token), Times.Once);
+    }
+
+    [Fact]
+    public async Task ASeriesWithoutCarbs_NeverReadsThem()
+    {
+        _storedCarbs.Add(new CarbIntake { Timestamp = Utc(SeriesFirstTick - Hour), Carbs = 30 });
+
+        var read = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        read.CarbIntakes.Should().BeEmpty();
+        read.Ticks.Should().OnlyContain(t => t.Cob == 0);
+        _carbs.Verify(r => r.GetAsync(
+            It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(),
+            It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task APumpSuspensionNoTempBasalCovers_WithholdsTheScheduledBasal_AsASuspendedTempDoes()
+    {
+        var now = NowMills;
+        var suspendedFrom = now - 2 * Hour;
+        var suspendedTo = now - Hour;
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, suspendedTo));
+        var fromSpan = await NewReader().ReadTotalAsync(now, live: false);
+
+        MockStateSpans.Hold(_stateSpans);
+        _storedTempBasals.Add(new TempBasal
+        {
+            StartTimestamp = Utc(suspendedFrom),
+            EndTimestamp = Utc(suspendedTo),
+            Rate = 0,
+            Origin = TempBasalOrigin.Suspended,
+        });
+        var fromTemp = await NewReader().ReadTotalAsync(now, live: false);
+
+        fromTemp.Iob.BasalIob.Should().BeLessThan(-0.1);
+        fromSpan.Iob.BasalIob.Should().Be(fromTemp.Iob.BasalIob);
+        fromSpan.Iob.Iob.Should().Be(fromTemp.Iob.Iob);
+        fromSpan.HasIob.Should().BeTrue("the suspension is insulin withheld inside the window, as the temp is");
+        fromTemp.HasIob.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Loop says that the pump was suspended for an hour, as <c>pump.suspended</c>. The basal of that hour was not
+    /// delivered, so insulin on board is lower than with the same statuses that do not say.
+    /// </summary>
+    [Fact]
+    public async Task ASuspensionLoopReports_WithholdsTheScheduledBasal()
+    {
+        var now = NowMills;
+
+        MockStateSpans.Hold(_stateSpans, await SpansOfLoopAsync(now, says: true));
+        var said = await NewReader().ReadTotalAsync(now, live: false);
+        MockStateSpans.Hold(_stateSpans, await SpansOfLoopAsync(now, says: false));
+        var unsaid = await NewReader().ReadTotalAsync(now, live: false);
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(now - 2 * Hour, now - Hour));
+        var suspended = await NewReader().ReadTotalAsync(now, live: false);
+
+        said.Iob.BasalIob.Should().BeLessThan(-0.1);
+        said.Iob.BasalIob.Should().Be(suspended.Iob.BasalIob);
+        said.Iob.Iob.Should().Be(suspended.Iob.Iob);
+        (unsaid.Iob.BasalIob ?? 0).Should().Be(0);
+    }
+
+    /// <summary>
+    /// The pump says suspended from 0 to <paramref name="saidUntil"/> hours, then nothing comes until a status that does
+    /// not say expires that. Basal counted before that status still counts after it.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 48)]
+    [InlineData(2, 26)]
+    [InlineData(20, 44)]
+    public async Task ASuspensionThatExpires_DoesNotLowerInsulinOnBoard(int saidUntil, int expiredAfter)
+    {
+        var now = NowMills;
+        var start = now - expiredAfter * Hour - 5 * 60_000;
+        DeviceStatus[] suspended = [.. Enumerable.Range(0, saidUntil + 1).Select(h => LoopStatus(start + h * Hour, true))];
+
+        var open = await SpansOfAsync(suspended);
+        MockStateSpans.Hold(_stateSpans, open);
+        var before = await NewReader().ReadTotalAsync(now, live: false);
+        var expired = await SpansOfAsync([.. suspended, LoopStatus(now, null)]);
+        MockStateSpans.Hold(_stateSpans, expired);
+        var after = await NewReader().ReadTotalAsync(now, live: false);
+
+        open.Should().ContainSingle().Which.EndTimestamp.Should().BeNull();
+        expired.Should().ContainSingle().Which.EndTimestamp.Should().Be(Utc(start + 24 * Hour));
+        (after.Iob.Iob ?? 0).Should().BeGreaterThanOrEqualTo(before.Iob.Iob ?? 0);
+        (after.Iob.BasalIob ?? 0).Should().BeGreaterThanOrEqualTo(before.Iob.BasalIob ?? 0);
+    }
+
+    /// <summary>The spans Loop's statuses leave: the pump suspended from two hours to one hour before <paramref name="now"/>.</summary>
+    private static Task<StateSpan[]> SpansOfLoopAsync(long now, bool says) => SpansOfAsync(
+        LoopStatus(now - 3 * Hour, says ? false : null),
+        LoopStatus(now - 2 * Hour, says ? true : null),
+        LoopStatus(now - Hour, says ? false : null));
+
+    private static DeviceStatus LoopStatus(long mills, bool? suspended) => new()
+    {
+        Id = $"loop-{mills}",
+        Mills = mills,
+        Device = "loop://iPhone",
+        Pump = JsonSerializer.Deserialize<PumpStatus>(
+            suspended is { } said ? $$"""{ "suspended": {{(said ? "true" : "false")}} }""" : "{}"),
+    };
+
+    /// <summary>The pump-mode spans <paramref name="statuses"/>, sent in one upload, leave.</summary>
+    private static async Task<StateSpan[]> SpansOfAsync(params DeviceStatus[] statuses)
+    {
+        using var db = TestDbContextFactory.CreateSqliteWithTenant(Guid.Parse("00000000-0000-0000-0000-000000000001"));
+        await using var context = db.CreateContext();
+        var contexts = new TestNocturneDbContextFactory(context);
+        var audit = new SystemAuditContext();
+        var spans = new StateSpanRepository(contexts, Mock.Of<IDuplicateLinker>(), audit, NullLogger<StateSpanRepository>.Instance);
+        var decomposer = DeviceStatusDecomposerDoubles.Stored(
+            contexts, audit, stateSpans: new StateSpanService(spans, NullLogger<StateSpanService>.Instance));
+
+        await decomposer.DecomposeBatchAsync([.. statuses], null, WriteOrigin.Live);
+        return [.. await spans.GetStateSpansAsync(category: StateSpanCategory.PumpMode)];
+    }
+
+    [Fact]
+    public async Task ASeries_WithholdsTheScheduledBasalOverAPumpSuspensionNoTempBasalCovers()
+    {
+        var suspendedFrom = SeriesFirstTick - 2 * Hour;
+        var suspendedTo = SeriesFirstTick - Hour;
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, suspendedTo));
+        var fromSpan = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        MockStateSpans.Hold(_stateSpans);
+        _storedTempBasals.Add(new TempBasal
+        {
+            StartTimestamp = Utc(suspendedFrom),
+            EndTimestamp = Utc(suspendedTo),
+            Rate = 0,
+            Origin = TempBasalOrigin.Suspended,
+        });
+        var fromTemp = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        fromTemp.Ticks[0].BasalIob.Should().BeLessThan(-0.1);
+        fromSpan.Ticks.Select(t => t.BasalIob).Should().Equal(fromTemp.Ticks.Select(t => t.BasalIob));
+    }
+
+    private TempBasal ScheduledRateTemp(long from, long to) => new()
+    {
+        StartTimestamp = Utc(from),
+        EndTimestamp = Utc(to),
+        Rate = 1.0,
+        Origin = TempBasalOrigin.Algorithm,
+    };
+
+    [Fact]
+    public async Task AnOpenPumpSuspension_EndsAtALaterDelivery_AsIfItsResumeHadArrived()
+    {
+        var now = NowMills;
+        var suspendedFrom = now - 2 * Hour;
+        _storedTempBasals.Add(ScheduledRateTemp(now - Hour, now));
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, null));
+        var open = await NewReader().ReadTotalAsync(now, live: false);
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, now - Hour));
+        var resumed = await NewReader().ReadTotalAsync(now, live: false);
+
+        resumed.Iob.BasalIob.Should().BeLessThan(-0.1);
+        open.Iob.BasalIob.Should().Be(resumed.Iob.BasalIob);
+        open.Iob.Iob.Should().Be(resumed.Iob.Iob);
+    }
+
+    [Fact]
+    public async Task AnOpenPumpSuspension_WithNoLaterDelivery_WithholdsTheScheduledBasalToNow()
+    {
+        var now = NowMills;
+        var suspendedFrom = now - 2 * Hour;
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, null));
+        var open = await NewReader().ReadTotalAsync(now, live: false);
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, now));
+        var toNow = await NewReader().ReadTotalAsync(now, live: false);
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, now - Hour));
+        var forAnHour = await NewReader().ReadTotalAsync(now, live: false);
+
+        open.Iob.BasalIob.Should().Be(toNow.Iob.BasalIob);
+        open.Iob.BasalIob.Should().BeLessThan(forAnHour.Iob.BasalIob!.Value - 0.1);
+    }
+
+    [Fact]
+    public async Task ASeries_EndsAnOpenPumpSuspensionAtALaterDelivery()
+    {
+        var suspendedFrom = SeriesFirstTick - 2 * Hour;
+        _storedTempBasals.Add(ScheduledRateTemp(SeriesFirstTick - Hour, SeriesFirstTick + Hour));
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, null));
+        var open = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, SeriesFirstTick - Hour));
+        var resumed = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        resumed.Ticks[0].BasalIob.Should().BeLessThan(-0.1);
+        open.Ticks.Select(t => t.BasalIob).Should().Equal(resumed.Ticks.Select(t => t.BasalIob));
+    }
+
+    [Fact]
+    public async Task ASeries_WithNoLaterDelivery_WithholdsTheScheduledBasalThroughAnOpenPumpSuspension()
+    {
+        var suspendedFrom = SeriesFirstTick - 2 * Hour;
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, null));
+        var open = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, Series.LastTick));
+        var throughTheSeries = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        MockStateSpans.Hold(_stateSpans, MockStateSpans.Suspension(suspendedFrom, SeriesFirstTick - Hour));
+        var forAnHour = await NewReader().ReadSeriesAsync(Series, Series.LastTick, readCarbs: false);
+
+        open.Ticks.Select(t => t.BasalIob).Should().Equal(throughTheSeries.Ticks.Select(t => t.BasalIob));
+        open.Ticks[^1].BasalIob.Should().BeLessThan(forAnHour.Ticks[^1].BasalIob!.Value - 0.1);
+    }
+}

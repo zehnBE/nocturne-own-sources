@@ -1,0 +1,324 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.Infrastructure;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+using Nocturne.Infrastructure.Data.Entities.V4;
+using Nocturne.Infrastructure.Data.Extensions;
+using Nocturne.Infrastructure.Data.Mappers;
+using Nocturne.Infrastructure.Data.Mappers.V4;
+using Nocturne.Infrastructure.Data.Services;
+using Nocturne.Infrastructure.Data.Services.Deduplication;
+using Nocturne.Core.Contracts.V4;
+
+namespace Nocturne.Infrastructure.Data.Repositories.V4;
+
+/// <summary>
+/// Repository for temporary basal records: a sync-key upsert participant and a deduplication
+/// participant, keeping only the span-specific queries and the field
+/// preservation of <see cref="ApplySyncUpsert"/>.
+/// </summary>
+public class TempBasalRepository : SyncUpsertRepositoryBase<TempBasal, TempBasalEntity>, ITempBasalRepository
+{
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TempBasalRepository"/> class.
+    /// </summary>
+    /// <param name="contextFactory">The tenant database context factory.</param>
+    /// <param name="linker">Links committed inserts into their duplicate groups.</param>
+    /// <param name="auditContext">The audit context for tracking mutations.</param>
+    /// <param name="logger">The logger instance.</param>
+    /// <param name="changes">Optional; null tells no one of a write.</param>
+    public TempBasalRepository(
+        INocturneDbContextFactory contextFactory,
+        IDuplicateLinker linker,
+        IAuditContext auditContext,
+        ILogger<TempBasalRepository> logger,
+        IRecordChangePublisher? changes = null)
+        : base(contextFactory, auditContext, logger, changes, linker: linker)
+    {
+    }
+
+    /// <inheritdoc />
+    protected override TempBasalEntity ToEntity(TempBasal model) => TempBasalMapper.ToEntity(model);
+
+    /// <inheritdoc />
+    protected override TempBasal ToDomain(TempBasalEntity entity) => TempBasalMapper.ToDomainModel(entity);
+
+    /// <inheritdoc />
+    protected override void ApplyUpdate(TempBasalEntity target, TempBasal source) => TempBasalMapper.UpdateEntity(target, source);
+
+    /// <summary>
+    /// Keeps the stored value of every field the write path cannot express.
+    /// </summary>
+    /// <remarks>
+    /// The match is made from the incoming record alone — the caller never read the stored row, so a
+    /// retry carries no value for server-resolved links (pump device, resolved insulin context)
+    /// or for identity carried in from an import. Taking the incoming null for those would drop state
+    /// the retry never disputed. Fields the request
+    /// can carry stay unconditional, so an omitted one still means "clear it".
+    /// </remarks>
+    protected override void ApplySyncUpsert(TempBasalEntity entity, TempBasal model)
+    {
+        var deviceId = entity.DeviceId;
+        var legacyId = entity.LegacyId;
+        var insulinContextJson = entity.InsulinContextJson;
+        var additionalPropertiesJson = entity.AdditionalPropertiesJson;
+
+        TempBasalMapper.UpdateEntity(entity, model);
+
+        entity.DeviceId ??= deviceId;
+        entity.LegacyId ??= legacyId;
+        entity.InsulinContextJson ??= insulinContextJson;
+        entity.AdditionalPropertiesJson ??= additionalPropertiesJson;
+    }
+
+    /// <inheritdoc />
+    public async Task<IEnumerable<TempBasal>> GetDeliveriesAsync(
+        DateTime from, DateTime to, IReadOnlyCollection<string>? dataSources, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        return await PagedRead(
+                ctx.TempBasals.AsNoTracking(), from, to, device: null, source: null, int.MaxValue, offset: 0, descending: false,
+                query => OfSources(query, dataSources))
+            .Select(e => new TempBasal
+            {
+                Id = e.Id,
+                StartTimestamp = e.Timestamp,
+                EndTimestamp = e.EndTimestamp,
+                Rate = e.Rate,
+                ScheduledRate = e.ScheduledRate,
+                Origin = TempBasalOriginColumns.OriginOf(e.Origin),
+                OriginEvidence = TempBasalOriginColumns.EvidenceOf(e.OriginEvidence),
+                DeviceId = e.DeviceId,
+                Device = e.Device,
+                App = e.App,
+                LegacyId = e.LegacyId,
+                ApsSnapshotId = e.ApsSnapshotId,
+            })
+            .ToListAsync(ct);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<(TempBasal Record, bool BesideCopy)>> GetByIdsBesideCopiesAsync(
+        IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+    {
+        if (ids.Count == 0)
+            return [];
+
+        var window = DuplicateMatching.WideMatchingWindow.TotalMinutes;
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var rows = await ctx.TempBasals.AsNoTracking()
+            .Where(t => ids.Contains(t.Id))
+            .Select(t => new
+            {
+                Row = t,
+                BesideCopy = t.IsDuplicate || ctx.TempBasals.Any(copy => copy.IsDuplicate
+                    && copy.Timestamp >= t.Timestamp.AddMinutes(-window)
+                    && copy.Timestamp <= t.Timestamp.AddMinutes(window)),
+            })
+            .ToListAsync(ct);
+        return [.. rows.Select(r => (ToDomain(r.Row), r.BesideCopy))];
+    }
+
+    /// <inheritdoc />
+    public async Task<int> SoftDeleteAbsentBySourceAndDateRangeAsync(
+        string source,
+        DateTime from,
+        DateTime to,
+        IReadOnlySet<string> keepLegacyIds,
+        CancellationToken ct = default
+    )
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        // The global query filter already restricts to active (DeletedAt == null) rows for this
+        // tenant. Soft-delete only the window's rows whose legacy id the source no longer reports;
+        // a row with no legacy id can't be matched against the incoming set, so treat it as absent.
+        var deleted = await ctx.AuditedSoftDeleteAsync(
+            AbsentFromSource(ctx, source, from, to, LegacyIdCase.LookupForms(keepLegacyIds)),
+            AuditContext, $"data_source={source};timestamp={from:O}..{to:O}", ct: ct);
+        if (deleted > 0)
+            await ReportWrittenAsync();
+        return deleted;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> GetAbsentLegacyIdsAsync(
+        string source,
+        DateTime from,
+        DateTime to,
+        IReadOnlySet<string> keepLegacyIds,
+        CancellationToken ct = default
+    )
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var keep = LegacyIdCase.LookupForms(keepLegacyIds);
+        return await ctx.ReadPlannedForAsync(
+            keep.Length,
+            token => AbsentFromSource(ctx, source, from, to, keep)
+                .Where(e => e.LegacyId != null)
+                .Select(e => e.LegacyId!)
+                .ToListAsync(token),
+            ct);
+    }
+
+    /// <summary>
+    /// The rows <see cref="SoftDeleteAbsentBySourceAndDateRangeAsync"/> removes, given the lookup forms of the
+    /// legacy ids to keep. The set is bound as an array for the reason given on
+    /// <see cref="Services.Deduplication.DuplicateReconciler.PrimariesOf"/>.
+    /// </summary>
+    internal static IQueryable<TempBasalEntity> AbsentFromSource(
+        NocturneDbContext ctx, string source, DateTime from, DateTime to, string[] keep)
+    {
+        return ctx.TempBasals.Where(e => e.DataSource == source
+            && e.Timestamp >= from && e.Timestamp <= to
+            && (e.LegacyId == null || !keep.Contains(e.LegacyId)));
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<TempBasal>> GetScheduleDerivedAsync(
+        DateTime? from, DateTime? to, (DateTime Start, Guid Id)? after, int limit, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var query = ctx.TempBasals.AsNoTracking()
+            .Where(t => t.Percent != null && (t.Rate == null || t.RateFromSchedule));
+        if (from is { } begin)
+            query = query.Where(t => t.Timestamp >= begin);
+        if (to is { } end)
+            query = query.Where(t => t.Timestamp < end);
+        if (after is ({ } start, { } id))
+            query = query.Where(t => t.Timestamp > start || (t.Timestamp == start && t.Id.CompareTo(id) > 0));
+
+        var entities = await query.OrderBy(t => t.Timestamp).ThenBy(t => t.Id).Take(limit).ToListAsync(ct);
+        return entities.Select(TempBasalMapper.ToDomainModel).ToList();
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> HasScheduleDerivedAsync(CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        return await ctx.TempBasals.AnyAsync(t => t.Percent != null && (t.Rate == null || t.RateFromSchedule), ct);
+    }
+
+    private const string Uncorroborated = nameof(TempBasalOriginEvidence.Uncorroborated);
+    private const string Pending = nameof(TempBasalOriginEvidence.Uploader);
+
+    /// <inheritdoc />
+    public async Task<bool> SetScheduleDerivedRateAsync(
+        Guid id, double percent, double? readRate, double? rate, double? scheduledRate, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var fromSchedule = rate is not null;
+        var stamp = DateTime.UtcNow;
+        var updated = await ctx.TempBasals
+            .Where(t => t.Id == id && t.DeletedAt == null && t.Percent == percent && t.Rate == readRate
+                && (t.Rate == null || t.RateFromSchedule))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(t => t.Rate, rate)
+                .SetProperty(t => t.ScheduledRate, scheduledRate)
+                .SetProperty(t => t.RateFromSchedule, fromSchedule)
+                .SetProperty(t => t.OriginEvidence, t => t.OriginEvidence == Uncorroborated ? Pending : t.OriginEvidence) // judged without a rate, judged again with one
+                .SetProperty(t => t.SysUpdatedAt, stamp), ct);
+        if (updated == 0)
+            return false;
+
+        await ReportWrittenAsync();
+        return true;
+    }
+
+    /// <inheritdoc />
+    public async Task<int> CompleteAsync(
+        IReadOnlyCollection<TempBasal> completed, WriteOrigin origin, CancellationToken ct = default)
+    {
+        if (completed.Count == 0)
+            return 0;
+
+        var suspended = nameof(TempBasalOrigin.Suspended);
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var stamp = DateTime.UtcNow;
+        var written = await ctx.ExecuteInTransactionJudgedByCommitAsync(
+            async token =>
+            {
+                List<Guid> ids = [];
+                foreach (var row in completed)
+                {
+                    var live = ctx.TempBasals.Where(t => t.Id == row.Id && t.DeletedAt == null);
+                    var updated = row.Origin == TempBasalOrigin.Suspended
+                        ? await live
+                            .Where(t => t.Origin == suspended && t.EndTimestamp == null && t.Timestamp <= row.EndTimestamp)
+                            .ExecuteUpdateAsync(s => s
+                                .SetProperty(t => t.EndTimestamp, row.EndTimestamp)
+                                .SetProperty(t => t.SysUpdatedAt, stamp), token)
+                        : await live
+                            .Where(t => t.Origin != suspended
+                                && t.Rate == null && t.ScheduledRate == null && t.Percent == null)
+                            .ExecuteUpdateAsync(s => s
+                                .SetProperty(t => t.Rate, row.Rate)
+                                .SetProperty(t => t.ScheduledRate, row.ScheduledRate)
+                                .SetProperty(t => t.SysUpdatedAt, stamp), token);
+                    if (updated > 0)
+                        ids.Add(row.Id);
+                }
+
+                return ids.Count == 0
+                    ? []
+                    : await ctx.TempBasals.AsNoTracking().Where(t => ids.Contains(t.Id)).ToListAsync(token);
+            },
+            standsWithoutCheck: rows => rows.Count == 0,
+            ct: ct);
+        if (written.Count == 0)
+            return 0;
+
+        await RaiseBroadcastAsync([], [.. written.Select(ToDomain)], [], origin, ct, hidden: HiddenCopies(written));
+        return written.Count;
+    }
+
+    /// <inheritdoc />
+    public async Task<TempBasal?> GetNewestFromSourceAsync(
+        string source, DateTime from, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var entity = await ctx.TempBasals.AsNoTracking()
+            .Where(t => t.DataSource == source && t.Timestamp >= from)
+            .InObservationOrder(descending: true)
+            .FirstOrDefaultAsync(ct);
+        return entity is null ? null : ToDomain(entity);
+    }
+
+    /// <inheritdoc />
+    public async Task<int> StampScheduledRatesAsync(
+        string source, Func<DateTime, double> scheduledRateAt, CancellationToken ct = default)
+    {
+        var scheduled = nameof(TempBasalOrigin.Scheduled);
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var temps = await ctx.TempBasals
+            .Where(t => t.DataSource == source && t.ScheduledRate == null && t.Origin != scheduled)
+            .ToListAsync(ct);
+        if (temps.Count == 0)
+            return 0;
+
+        foreach (var temp in temps)
+            temp.ScheduledRate = scheduledRateAt(temp.Timestamp);
+        await ctx.SaveChangesAsync(ct);
+        await ReportWrittenAsync();
+        return temps.Count;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Windows on the span start, the timestamp temp basals are attributed by.</remarks>
+    public async Task<IReadOnlyList<TempBasal>> GetUnattributedAsync(DateTime? from, DateTime? to, int limit, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var entities = await ctx.GetUnattributedAsync<TempBasalEntity>(from, to, limit, ct);
+        return entities.Select(TempBasalMapper.ToDomainModel).ToList();
+    }
+
+    /// <inheritdoc />
+    public async Task<int> SetPatientDeviceIdsAsync(IReadOnlyDictionary<Guid, Guid> patientDeviceIdByRecordId, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        return await ctx.SetPatientDeviceIdsAsync<TempBasalEntity>(patientDeviceIdByRecordId, ct);
+    }
+}

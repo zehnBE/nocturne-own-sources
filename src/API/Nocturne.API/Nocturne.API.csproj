@@ -1,0 +1,291 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <WarningsAsErrors>$(WarningsAsErrors);CS8601;CS8602;CS8604;CS8620;CS8629</WarningsAsErrors>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Nocturne.API</RootNamespace>
+    <AssemblyName>Nocturne.API</AssemblyName>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591;NU1608;NU1701</NoWarn>
+    <!-- Container publishing configuration for Aspire -->
+    <EnableSdkContainerSupport>true</EnableSdkContainerSupport>
+    <!-- Restore RID-specific assets for both container architectures so a
+         multi-arch publish (ContainerRuntimeIdentifiers) can run inner
+         per-RID publishes without a separate restore. -->
+    <RuntimeIdentifiers>linux-x64;linux-arm64</RuntimeIdentifiers>
+    <!-- Precompiles the app's own assemblies (the base image's framework already is), so a
+         restarted container answers about a second sooner and spends less memory on the JIT;
+         tiered compilation still rejits hot code. Off for a publish without a runtime, where the
+         SDK would infer the host's and the multi-arch container publish would refuse it; on for
+         restore, so the per-runtime publishes find the compiler that restore downloaded. -->
+    <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != '' or '$(MSBuildIsRestoring)' == 'true'">true</PublishReadyToRun>
+    <ContainerRepository>nocturne-api</ContainerRepository>
+    <ContainerBaseImage>mcr.microsoft.com/dotnet/aspnet:11.0</ContainerBaseImage>
+    <ContainerWorkingDirectory>/app/</ContainerWorkingDirectory>
+    <!-- Runs as the non-root 'app' user of the aspnet base image (UID 1654); listen on a port above 1024. -->
+    <ContainerUser>app</ContainerUser>
+    <!-- Read before the SDK's targets default Version to 1.0.0, so it holds only a -p:Version
+         the release build passed. AppVersion.IsRelease reads it back. -->
+    <NocturneReleaseVersion>$(Version)</NocturneReleaseVersion>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(NocturneReleaseVersion)' != ''">
+    <AssemblyMetadata Include="NocturneReleaseVersion" Value="$(NocturneReleaseVersion)" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Nocturne.API.Tests" />
+    <InternalsVisibleTo Include="Nocturne.API.Performance.Tests" />
+    <InternalsVisibleTo Include="Nocturne.Alerts.Corpus" />
+    <InternalsVisibleTo Include="DynamicProxyGenAssembly2" />
+  </ItemGroup>
+  <!-- Build provenance baked into the published container image. The build passes the source
+       commit, branch, version and build timestamp; the status endpoint surfaces them in the
+       About panel; the OCI labels (revision/created/version/source.branch) carry the same for registry tools. -->
+  <ItemGroup>
+    <ContainerEnvironmentVariable Include="GIT_COMMIT" Value="$(ContainerGitCommit)" Condition="'$(ContainerGitCommit)' != ''" />
+    <ContainerEnvironmentVariable Include="BUILD_DATE" Value="$(ContainerBuildDate)" Condition="'$(ContainerBuildDate)' != ''" />
+    <ContainerEnvironmentVariable Include="GIT_BRANCH" Value="$(ContainerGitBranch)" Condition="'$(ContainerGitBranch)' != ''" />
+    <ContainerEnvironmentVariable Include="VERSION" Value="$(ContainerImageVersion)" Condition="'$(ContainerImageVersion)' != ''" />
+    <ContainerLabel Include="org.opencontainers.image.revision" Value="$(ContainerGitCommit)" Condition="'$(ContainerGitCommit)' != ''" />
+    <ContainerLabel Include="org.opencontainers.image.created" Value="$(ContainerBuildDate)" Condition="'$(ContainerBuildDate)' != ''" />
+    <ContainerLabel Include="org.opencontainers.image.source.branch" Value="$(ContainerGitBranch)" Condition="'$(ContainerGitBranch)' != ''" />
+    <ContainerLabel Include="org.opencontainers.image.version" Value="$(ContainerImageVersion)" Condition="'$(ContainerImageVersion)' != ''" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Alexa.NET" />
+    <PackageReference Include="Microsoft.Bcl.Memory" />
+    <!-- The shared framework supplies this to the API, hence NU1510; the reference is for projects
+         that reference the API without the framework and would restore Fido2's vulnerable 9.0.0. -->
+    <PackageReference Include="System.Formats.Cbor" NoWarn="NU1510" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" NoWarn="NU1510" />
+    <PackageReference Include="dotAPNS" />
+    <PackageReference Include="Fido2.AspNet" />
+    <PackageReference Include="FluentValidation.AspNetCore" />
+    <PackageReference Include="HtmlSanitizer" />
+    <PackageReference Include="Konscious.Security.Cryptography.Argon2" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="Scalar.AspNetCore" />
+    <PackageReference Include="Microsoft.Extensions.Http.Polly" />
+    <PackageReference Include="NSwag.AspNetCore" />
+    <PackageReference Include="OpenApiRemoteCodegen.Attributes" />
+    <PackageReference Include="NSwag.MSBuild">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
+    <PackageReference Include="ShiroTrie" />
+    <PackageReference Include="SkiaSharp" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" />
+    <PackageReference Include="SocketIOClient" />
+    <PackageReference Include="YamlDotNet" />
+    <PackageReference Include="Yarp.ReverseProxy" />
+    <PackageReference Include="MongoDB.Driver" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Source for the Scalar docs theme; see NocturneScalarTheme. -->
+    <EmbeddedResource Include="..\..\Web\packages\ui\src\theme.css" LogicalName="Nocturne.API.ScalarTheme.theme.css" />
+    <EmbeddedResource Include="..\..\Web\packages\ui\src\styles\nocturne-theme.css" LogicalName="Nocturne.API.ScalarTheme.nocturne-theme.css" />
+    <EmbeddedResource Include="..\..\Web\packages\charts\src\themes\nocturne.css" LogicalName="Nocturne.API.ScalarTheme.charts-theme.css" />
+    <!-- The language codes the web app offers; see UserPreferencesController. -->
+    <EmbeddedResource Include="..\..\Web\packages\locales\supportedLocales.json" LogicalName="Nocturne.API.supportedLocales.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Aspire\Nocturne.Aspire.ServiceDefaults\Nocturne.Aspire.ServiceDefaults.csproj" />
+    <ProjectReference Include="..\..\Core\Nocturne.Core.Alerts.Native\Nocturne.Core.Alerts.Native.csproj" />
+    <ProjectReference Include="..\..\Core\Nocturne.Core.Clinical\Nocturne.Core.Clinical.csproj" />
+    <ProjectReference Include="..\..\Core\Nocturne.Core.Constants\Nocturne.Core.Constants.csproj" />
+    <ProjectReference Include="..\..\Core\Nocturne.Core.Contracts\Nocturne.Core.Contracts.csproj" />
+    <ProjectReference Include="..\..\Core\Nocturne.Core.Models\Nocturne.Core.Models.csproj" />
+    <ProjectReference Include="..\..\Core\Nocturne.Core.Oref\Nocturne.Core.Oref.csproj" />
+    <ProjectReference Include="..\..\Infrastructure\Nocturne.Infrastructure.Cache\Nocturne.Infrastructure.Cache.csproj" />
+    <ProjectReference Include="..\..\Infrastructure\Nocturne.Infrastructure.Data\Nocturne.Infrastructure.Data.csproj" />
+    <ProjectReference Include="..\..\Infrastructure\Nocturne.Infrastructure.Outbound\Nocturne.Infrastructure.Outbound.csproj" />
+    <ProjectReference Include="..\..\Infrastructure\Nocturne.Infrastructure.Shared\Nocturne.Infrastructure.Shared.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Core\Nocturne.Connectors.Core.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Dexcom\Nocturne.Connectors.Dexcom.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Eversense\Nocturne.Connectors.Eversense.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Gluroo\Nocturne.Connectors.Gluroo.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Glooko\Nocturne.Connectors.Glooko.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.GoogleHealth\Nocturne.Connectors.GoogleHealth.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.FreeStyle\Nocturne.Connectors.FreeStyle.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.MyLife\Nocturne.Connectors.MyLife.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Tidepool\Nocturne.Connectors.Tidepool.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.MyFitnessPal\Nocturne.Connectors.MyFitnessPal.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Nightscout\Nocturne.Connectors.Nightscout.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.HomeAssistant\Nocturne.Connectors.HomeAssistant.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.NocturneRemote\Nocturne.Connectors.NocturneRemote.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Oura\Nocturne.Connectors.Oura.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Twiist\Nocturne.Connectors.Twiist.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.CareLink\Nocturne.Connectors.CareLink.csproj" />
+    <ProjectReference Include="..\..\Connectors\Nocturne.Connectors.Tandem\Nocturne.Connectors.Tandem.csproj" />
+    <ProjectReference Include="..\..\Services\Nocturne.Services.Demo.Generation\Nocturne.Services.Demo.Generation.csproj" />
+  </ItemGroup>
+  <!-- Diagram sources — published to wwwroot/diagrams/ so the OpenAPI document
+       transformers can find them in Docker (where the source tree isn't available). -->
+  <ItemGroup>
+    <DiagramSource Include="..\..\..\docs\diagrams\diagrams.yaml;..\..\..\docs\diagrams\*.mmd" />
+    <Content Include="@(DiagramSource)" Link="wwwroot\diagrams\%(Filename)%(Extension)" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <!-- API tag descriptions — folder-based markdown published to wwwroot/api-descriptions/
+       (preserving subfolders) so TagDescriptionDocumentTransformer can find them in Docker
+       where the source tree isn't available. -->
+  <ItemGroup>
+    <ApiDescriptionSource Include="..\..\..\docs\api-descriptions\**\*.md" />
+    <Content Include="@(ApiDescriptionSource)" Link="wwwroot\api-descriptions\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <!-- dotnet watch (.NET 10) attaches a FileSystemWatcher to each linked Content item's
+       destination directory under wwwroot\. Those dirs don't exist in dev (the .md/.mmd files
+       are only copied at publish, for Docker), and FileSystemWatcher throws on a missing
+       directory — crashing the AppHost on `aspire start`. Create the destination dirs (derived
+       from the source items, so new doc subfolders are covered automatically) before the build
+       that precedes the watch loop; they stay empty in dev. -->
+  <Target Name="EnsureLinkedContentDirsExist" BeforeTargets="BeforeBuild">
+    <MakeDir Directories="$(MSBuildProjectDirectory)\wwwroot\diagrams" />
+    <MakeDir Directories="@(ApiDescriptionSource->'$(MSBuildProjectDirectory)\wwwroot\api-descriptions\%(RecursiveDir)')" />
+  </Target>
+  <!-- NSwag TypeScript Client Generation -->
+  <!-- Runs on `dotnet build` and on the first build of the API's dotnet watch under Aspire. -->
+  <!-- A step reruns when its stamp is older than one of its inputs, or when a file it wrote is -->
+  <!-- missing. NSwag's inputs are nswag.json, the file that pins its version, and the API's -->
+  <!-- reference assembly, which a build rewrites for a change to the public surface (controllers, -->
+  <!-- DTOs, attributes) and not for one to a method body. The three steps after it read only what -->
+  <!-- NSwag writes, so each takes NSwag's stamp and its own generator, with the config and version -->
+  <!-- pin it has, and none takes another's stamp. -->
+  <!-- Skipped on subsequent `dotnet watch` rebuilds (DOTNET_WATCH_ITERATION is set from -->
+  <!-- rebuild #1 onwards) so backend hot-loop iteration doesn't trigger TS regeneration. -->
+  <!-- Force regen: dotnet build -p:GenerateNSwagClient=true -->
+  <!-- The output is not tracked, so a fresh clone needs one API build before a frontend type check. -->
+  <!-- A build that finds a .dll in use needs the dotnet process that holds it stopped. -->
+  <PropertyGroup>
+    <_GenerateNSwagClientExplicit>$(GenerateNSwagClient)</_GenerateNSwagClientExplicit>
+    <GenerateNSwagClient Condition="'$(GenerateNSwagClient)' == ''">true</GenerateNSwagClient>
+    <!-- Skip during dotnet watch rebuilds unless explicitly overridden -->
+    <GenerateNSwagClient Condition="'$(_GenerateNSwagClientExplicit)' == '' And '$(DOTNET_WATCH_ITERATION)' != ''">false</GenerateNSwagClient>
+    <!-- Skip during publish to avoid issues with runtime dependencies -->
+    <GenerateNSwagClient Condition="'$(_GenerateNSwagClientExplicit)' == '' And '$(PublishDir)' != ''">false</GenerateNSwagClient>
+  </PropertyGroup>
+  <PropertyGroup>
+    <WebMonorepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../../Web'))</WebMonorepoRoot>
+    <_NSwagVersionFile>$(MSBuildProjectDirectory)/../../../Directory.Packages.props</_NSwagVersionFile>
+    <_OpenApiSpecFile>$(MSBuildProjectDirectory)/../../Web/packages/api-client/src/openapi.json</_OpenApiSpecFile>
+    <_ApiClientPackageFile>$(MSBuildProjectDirectory)/../../Web/packages/api-client/src/nocturne-api-client.ts</_ApiClientPackageFile>
+    <_ZodSchemasFile>$(MSBuildProjectDirectory)/../../Web/packages/api-client/src/schemas.ts</_ZodSchemasFile>
+    <_KnownOAuthClientsFile>$(MSBuildProjectDirectory)/../../Web/packages/api-client/src/known-oauth-clients.ts</_KnownOAuthClientsFile>
+    <_RemoteCodegenConfigFile>$(MSBuildProjectDirectory)/../../Web/remote-codegen.config.ts</_RemoteCodegenConfigFile>
+    <!-- Pins the version of openapi-remote-codegen. The files under node_modules keep the times they were packed with. -->
+    <_RemoteCodegenVersionFile>$(MSBuildProjectDirectory)/../../Web/package.json</_RemoteCodegenVersionFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <_ZodGeneratorFile Include="$(MSBuildProjectDirectory)/../../Web/utils/generateZodSchemas/**/*" Exclude="$(MSBuildProjectDirectory)/../../Web/utils/generateZodSchemas/**/node_modules/**" />
+    <_KnownOAuthClientsGeneratorFile Include="$(MSBuildProjectDirectory)/../../Web/utils/generateKnownOAuthClients/**/*" Exclude="$(MSBuildProjectDirectory)/../../Web/utils/generateKnownOAuthClients/**/node_modules/**" />
+  </ItemGroup>
+  <Target Name="InvalidateApiClientStamps" AfterTargets="PostBuildEvent" Condition="'$(GenerateNSwagClient)' == 'true'">
+    <ReadLinesFromFile File="$(IntermediateOutputPath)remote-functions.list">
+      <Output TaskParameter="Lines" ItemName="_WrittenRemoteFile" />
+    </ReadLinesFromFile>
+    <ItemGroup>
+      <_MissingRemoteFile Include="@(_WrittenRemoteFile)" Condition="!Exists('%(_WrittenRemoteFile.Identity)')" />
+      <_InvalidStamp Include="$(IntermediateOutputPath)api-client.stamp" Condition="'$(_GenerateNSwagClientExplicit)' == 'true' Or !Exists('$(_OpenApiSpecFile)') Or !Exists('$(_ApiClientPackageFile)')" />
+      <_InvalidStamp Include="$(IntermediateOutputPath)zod-schemas.stamp" Condition="'$(_GenerateNSwagClientExplicit)' == 'true' Or !Exists('$(_ZodSchemasFile)')" />
+      <_InvalidStamp Include="$(IntermediateOutputPath)known-oauth-clients.stamp" Condition="'$(_GenerateNSwagClientExplicit)' == 'true' Or !Exists('$(_KnownOAuthClientsFile)')" />
+      <_InvalidStamp Include="$(IntermediateOutputPath)remote-functions.list" Condition="'$(_GenerateNSwagClientExplicit)' == 'true' Or '@(_MissingRemoteFile)' != ''" />
+    </ItemGroup>
+    <Delete Files="@(_InvalidStamp)" />
+  </Target>
+  <!-- The client, schemas and spec used to be written into the app; this can go after the next release. -->
+  <Target Name="DeleteLegacyApiClientOutputs" AfterTargets="InvalidateApiClientStamps">
+    <Delete Files="$(MSBuildProjectDirectory)/../../Web/packages/app/src/lib/api/generated/nocturne-api-client.ts;$(MSBuildProjectDirectory)/../../Web/packages/app/src/lib/api/generated/schemas.ts;$(MSBuildProjectDirectory)/../../Web/packages/app/src/lib/api/generated/openapi.json" />
+  </Target>
+  <Target Name="GenerateClient" AfterTargets="InvalidateApiClientStamps" Condition="'$(GenerateNSwagClient)' == 'true'" Inputs="$(TargetRefPath);nswag.json;$(_NSwagVersionFile)" Outputs="$(IntermediateOutputPath)api-client.stamp">
+    <Message Importance="high" Text="Generating TypeScript API client with NSwag..." />
+    <!-- NSwag ships no .NET 11 build of its tool, so the .NET 10 one rolls forward onto the
+         installed runtime. -->
+    <Exec Command="$(NSwagExe_Net100) run nswag.json /variables:Configuration=$(Configuration)" WorkingDirectory="$(MSBuildProjectDirectory)" EnvironmentVariables="DOTNET_ROLL_FORWARD=Major" ContinueOnError="false" />
+    <Message Importance="high" Text="TypeScript API client generation complete." />
+    <Touch Files="$(IntermediateOutputPath)api-client.stamp" AlwaysCreate="true" />
+  </Target>
+  <!-- Zod Schema Generation: Zod schemas from openapi.json -->
+  <Target Name="GenerateZodSchemas" AfterTargets="GenerateClient" Condition="'$(GenerateNSwagClient)' == 'true'" Inputs="$(IntermediateOutputPath)api-client.stamp;@(_ZodGeneratorFile)" Outputs="$(IntermediateOutputPath)zod-schemas.stamp">
+    <Message Importance="high" Text="Generating Zod schemas from OpenAPI spec..." />
+    <Exec Command="pnpm run generate-zod-schemas" WorkingDirectory="$(WebMonorepoRoot)" ContinueOnError="false" />
+    <Message Importance="high" Text="Zod schema generation complete." />
+    <Touch Files="$(IntermediateOutputPath)zod-schemas.stamp" AlwaysCreate="true" />
+  </Target>
+  <!-- Known OAuth client constant: the docs read it from x-known-oauth-clients in openapi.json -->
+  <Target Name="GenerateKnownOAuthClients" AfterTargets="GenerateZodSchemas" Condition="'$(GenerateNSwagClient)' == 'true'" Inputs="$(IntermediateOutputPath)api-client.stamp;@(_KnownOAuthClientsGeneratorFile)" Outputs="$(IntermediateOutputPath)known-oauth-clients.stamp">
+    <Exec Command="pnpm run generate-known-oauth-clients" WorkingDirectory="$(WebMonorepoRoot)" ContinueOnError="false" />
+    <Touch Files="$(IntermediateOutputPath)known-oauth-clients.stamp" AlwaysCreate="true" />
+  </Target>
+  <!-- Remote Function Codegen: remote functions from openapi.json and the client's signatures. Its -->
+  <!-- stamp lists the files it left, which InvalidateApiClientStamps looks for on the next build. -->
+  <Target Name="GenerateRemoteFunctions" AfterTargets="GenerateKnownOAuthClients" Condition="'$(GenerateNSwagClient)' == 'true'" Inputs="$(IntermediateOutputPath)api-client.stamp;$(_RemoteCodegenConfigFile);$(_RemoteCodegenVersionFile)" Outputs="$(IntermediateOutputPath)remote-functions.list">
+    <Message Importance="high" Text="Generating remote functions from OpenAPI spec..." />
+    <Exec Command="pnpm run generate-remote-functions" WorkingDirectory="$(WebMonorepoRoot)" ContinueOnError="false" />
+    <Message Importance="high" Text="Remote function generation complete." />
+    <ItemGroup>
+      <_RemoteFile Include="$(MSBuildProjectDirectory)/../../Web/packages/app/src/lib/api/generated/*.ts;$(MSBuildProjectDirectory)/../../Web/packages/app/src/lib/api/api-client.generated.ts" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(IntermediateOutputPath)remote-functions.list" Lines="@(_RemoteFile)" Overwrite="true" WriteOnlyWhenDifferent="false" />
+  </Target>
+  <!-- The EF migrations assembly is built and copied beside the API, never compiled against (see
+       NocturneMigrationsAssembly). It is not a ProjectReference, even with
+       ReferenceOutputAssembly=false, because dotnet watch loads every project in the reference graph
+       into its Roslyn workspace, and this one is 1.7M lines of designer files. Its RID-agnostic build
+       drops the same properties a ProjectReference to a class library would. -->
+  <PropertyGroup>
+    <NocturneMigrationsProjectDir>$(MSBuildProjectDirectory)/../../Infrastructure/Nocturne.Infrastructure.Data.Migrations/</NocturneMigrationsProjectDir>
+    <NocturneMigrationsAssetsFile Condition="'$(UseArtifactsOutput)' == 'true'">$(ArtifactsPath)/obj/Nocturne.Infrastructure.Data.Migrations/project.assets.json</NocturneMigrationsAssetsFile>
+    <NocturneMigrationsAssetsFile Condition="'$(UseArtifactsOutput)' != 'true'">$(NocturneMigrationsProjectDir)obj/project.assets.json</NocturneMigrationsAssetsFile>
+  </PropertyGroup>
+  <Target Name="BuildNocturneMigrations" BeforeTargets="AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true'">
+    <!-- Outside the reference graph, so an API-only restore does not reach it. A distinct global
+         property gives the restore its own evaluation, as dotnet build -restore does. -->
+    <MSBuild Projects="$(NocturneMigrationsProjectDir)Nocturne.Infrastructure.Data.Migrations.csproj"
+             Targets="Restore"
+             Properties="MSBuildRestoreSessionId=$([System.Guid]::NewGuid())"
+             RemoveProperties="TargetFramework;RuntimeIdentifier;SelfContained;PublishDir;PublishProfile;_IsPublishing"
+             Condition="!Exists('$(NocturneMigrationsAssetsFile)')" />
+    <MSBuild Projects="$(NocturneMigrationsProjectDir)Nocturne.Infrastructure.Data.Migrations.csproj"
+             Targets="Build"
+             RemoveProperties="TargetFramework;RuntimeIdentifier;SelfContained;PublishDir;PublishProfile;_IsPublishing">
+      <Output TaskParameter="TargetOutputs" ItemName="_NocturneMigrationsAssembly" />
+    </MSBuild>
+    <ItemGroup>
+      <Content Include="@(_NocturneMigrationsAssembly)" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+  <!-- PublishReadyToRun compiles only the publish items marked PostprocessAssembly, and a Content
+       item cannot carry the mark: the publish copy keeps none of its metadata. Left as IL, a fresh
+       database JIT-compiles every migration's BuildTargetModel and its lambdas, about 50 MB of
+       tier-0 code the runtime never frees. -->
+  <Target Name="ReadyToRunNocturneMigrations" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(PublishReadyToRun)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'Nocturne.Infrastructure.Data.Migrations.dll'">
+        <PostprocessAssembly>true</PostprocessAssembly>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+  <!-- PageRouteIds.All, read from a resource listing each page folder under the web app's routes
+       as "/" + RecursiveDir. A resource and not a C# file: the guards that compile src/API
+       themselves (RepoCompilation) see only the checked-in sources. Written only when it changes,
+       so an unchanged tree leaves the compile up to date. -->
+  <Target Name="GeneratePageRouteIds" BeforeTargets="AssignTargetPaths">
+    <PropertyGroup>
+      <_PageRoutesDir>$([MSBuild]::NormalizeDirectory($(MSBuildProjectDirectory), '..', '..', 'Web', 'packages', 'app', 'src', 'routes'))</_PageRoutesDir>
+      <_PageRouteIdsFile>$(IntermediateOutputPath)page-route-ids.txt</_PageRouteIdsFile>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_PageRoutesDir)')" Text="PageRouteIds is generated from $(_PageRoutesDir), which is missing." />
+    <ItemGroup>
+      <_PageFile Include="$(_PageRoutesDir)**/+page.svelte;$(_PageRoutesDir)**/+page@*.svelte" Exclude="$(_PageRoutesDir)**/node_modules/**" />
+      <_PageFolder Include="@(_PageFile->'/%(RecursiveDir)'->Replace('\', '/'))" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_PageRouteIdsFile)" Lines="@(_PageFolder)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(_PageRouteIdsFile)" LogicalName="Nocturne.API.PageRouteIds.txt" />
+      <FileWrites Include="$(_PageRouteIdsFile)" />
+    </ItemGroup>
+  </Target>
+</Project>

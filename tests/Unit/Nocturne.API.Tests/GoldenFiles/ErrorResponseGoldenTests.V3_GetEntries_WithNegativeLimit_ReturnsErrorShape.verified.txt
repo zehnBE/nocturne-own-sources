@@ -1,0 +1,8 @@
+﻿{
+  StatusCode: 400,
+  ContentType: application/json; charset=utf-8,
+  Body: {
+    status: 400,
+    message: Parameter limit out of tolerance
+  }
+}

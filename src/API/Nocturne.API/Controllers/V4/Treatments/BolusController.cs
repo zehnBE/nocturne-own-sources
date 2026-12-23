@@ -1,0 +1,196 @@
+using Microsoft.AspNetCore.Mvc;
+using Nocturne.API.Attributes;
+using Nocturne.API.Controllers.V4.Base;
+using Nocturne.API.Models.Requests.V4;
+using Nocturne.API.Services.Caching;
+using Nocturne.API.Services.Devices;
+using Nocturne.Core.Contracts.Devices;
+using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.V4;
+using Nocturne.Core.Contracts.V4;
+
+namespace Nocturne.API.Controllers.V4.Treatments;
+
+/// <summary>
+/// Insulin bolus doses. List, read, create (one or in bulk), update and delete boluses. List
+/// deleted boluses and restore them. Delete a bolus by its data source and sync identifier.
+/// </summary>
+/// <remarks>
+/// Standard V4 CRUD operations via <see cref="V4CrudControllerBase{TModel,TCreateRequest,TUpdateRequest,TRepository}"/>.
+///
+/// On update, immutable fields (<see cref="Bolus.BolusType"/>, <see cref="Bolus.Kind"/>,
+/// <see cref="V4RecordBase.LegacyId"/>, <see cref="V4RecordBase.CreatedAt"/>, <see cref="Bolus.PumpRecordId"/>,
+/// <see cref="Bolus.DeviceId"/>, and <see cref="V4RecordBase.AdditionalProperties"/>) are preserved from the
+/// existing record. <see cref="V4RecordBase.CorrelationId"/> falls back to the existing value if the request
+/// does not supply one.
+/// </remarks>
+/// <seealso cref="IBolusRepository"/>
+/// <seealso cref="Bolus"/>
+/// <seealso cref="CreateBolusRequest"/>
+/// <seealso cref="UpdateBolusRequest"/>
+/// <seealso cref="PatientDeviceAttribution"/>
+[ApiController]
+[System.ComponentModel.DisplayName("Boluses")]
+[Tags("Treatments")]
+[Route("api/v4/insulin/boluses")]
+[RequireScope(Scope.TreatmentsRead)]
+[Produces("application/json")]
+[ClearsTenantCache(TenantCacheFamily.Statistics)]
+public class BolusController(
+    IBolusRepository repo,
+    IPatientInsulinRepository insulinRepo,
+    IPatientDeviceRepository patientDevices,
+    IPatientDeviceStamper deviceStamper)
+    : V4CrudControllerBase<Bolus, CreateBolusRequest, UpdateBolusRequest, IBolusRepository>(repo)
+{
+    /// <inheritdoc/>
+    /// <remarks>Boluses are treatments; the legacy equivalent is a v1 insulin treatment.</remarks>
+    public override string WriteScope => Scope.TreatmentsReadWrite;
+
+    /// <inheritdoc/>
+    protected override V4BulkNaming BulkNaming => new("Bolus", "boluses");
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Never cached, per <see cref="Profiles.ProfileController.GetProfileSummary"/>: a just-entered
+    /// bolus must not be invisible until a cached list body expires.
+    /// </remarks>
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public override Task<ActionResult<PaginatedResponse<Bolus>>> GetAll(
+        [FromQuery] DateTime? from, [FromQuery] DateTime? to,
+        [FromQuery] int limit = 100, [FromQuery] int offset = 0,
+        [FromQuery] string sort = "timestamp_desc",
+        [FromQuery] string? device = null, [FromQuery] string? source = null,
+        [FromQuery] bool includeTotal = false,
+        CancellationToken ct = default)
+        => base.GetAll(from, to, limit, offset, sort, device, source, includeTotal, ct);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// V4 REST writes bypass the connector/decomposer ingest paths, so attribution happens here —
+    /// otherwise direct API records stay unstamped and only ever surface as pseudo-devices.
+    /// </remarks>
+    protected override async Task<ObjectResult?> OnBeforeCreateAsync(Bolus model, CreateBolusRequest request, CancellationToken ct)
+    {
+        await EnrichInsulinContextAsync(model, request.PatientInsulinId, ct);
+        return await ApplyAttributionAsync(model, request.PatientDeviceId, existing: null, ct);
+    }
+
+    /// <inheritdoc/>
+    protected override async Task<ObjectResult?> OnBeforeUpdateAsync(
+        Bolus model, UpdateBolusRequest request, Bolus existing, CancellationToken ct)
+    {
+        await EnrichInsulinContextAsync(model, request.PatientInsulinId, ct);
+        return await ApplyAttributionAsync(model, request.PatientDeviceId, existing.PatientDeviceId, ct);
+    }
+
+    /// <summary>Maps a <see cref="CreateBolusRequest"/> to a new <see cref="Bolus"/> domain model.</summary>
+    /// <param name="request">The inbound create request.</param>
+    /// <returns>A new <see cref="Bolus"/> with all fields populated from the request. <see cref="V4RecordBase.CorrelationId"/> defaults to a new UUID v7 when not supplied.</returns>
+    protected override Bolus MapCreateToModel(CreateBolusRequest request) => new Bolus
+    {
+        Insulin = request.Insulin,
+        Programmed = request.Programmed,
+        Delivered = request.Delivered,
+        BolusType = request.BolusType,
+        Kind = request.Kind,
+        Automatic = request.Automatic,
+        Duration = request.Duration,
+        SyncIdentifier = request.SyncIdentifier,
+        InsulinType = request.InsulinType,
+        Unabsorbed = request.Unabsorbed,
+        BolusCalculationId = request.BolusCalculationId,
+        ApsSnapshotId = request.ApsSnapshotId,
+        CorrelationId = request.CorrelationId ?? Guid.CreateVersion7(),
+    }.WithHeaderFrom(request);
+
+    /// <summary>Maps an <see cref="UpdateBolusRequest"/> onto a <see cref="Bolus"/> domain model, preserving immutable fields from the existing record.</summary>
+    /// <param name="id">The bolus ID to carry forward.</param>
+    /// <param name="request">The inbound update request.</param>
+    /// <param name="existing">The existing <see cref="Bolus"/> record; immutable fields (<c>BolusType</c>, <c>Kind</c>, <c>LegacyId</c>, <c>CreatedAt</c>, <c>PumpRecordId</c>, <c>DeviceId</c>, <c>AdditionalProperties</c>) are copied from here.</param>
+    /// <returns>A fully-populated <see cref="Bolus"/> ready for persistence.</returns>
+    protected override Bolus MapUpdateToModel(Guid id, UpdateBolusRequest request, Bolus existing) => new Bolus
+    {
+        Id = id,
+        Insulin = request.Insulin,
+        Programmed = request.Programmed,
+        Delivered = request.Delivered,
+        BolusType = existing.BolusType,
+        Kind = existing.Kind,
+        Automatic = request.Automatic,
+        Duration = request.Duration,
+        InsulinType = request.InsulinType,
+        Unabsorbed = request.Unabsorbed,
+        BolusCalculationId = request.BolusCalculationId,
+        ApsSnapshotId = request.ApsSnapshotId,
+        CorrelationId = request.CorrelationId ?? existing.CorrelationId,
+        LegacyId = existing.LegacyId,
+        CreatedAt = existing.CreatedAt,
+        PumpRecordId = existing.PumpRecordId,
+        DeviceId = existing.DeviceId,
+        AdditionalProperties = existing.AdditionalProperties,
+    }.WithHeaderFrom(request);
+
+    /// <inheritdoc/>
+    protected override async Task<ObjectResult?> OnBeforeBulkCreateAsync(
+        IReadOnlyList<Bolus> models, IReadOnlyList<CreateBolusRequest> requests, CancellationToken ct)
+    {
+        for (var i = 0; i < models.Count; i++)
+            await EnrichInsulinContextAsync(models[i], requests[i].PatientInsulinId, ct);
+
+        var error = await PatientDeviceAttribution.ApplyManyAsync(
+            [.. models.Select((m, i) => ((IDeviceAttributed)m, requests[i].PatientDeviceId))],
+            patientDevices, deviceStamper, DeviceAttributionCategories.Bolus, batchSource: null, ct);
+
+        return error is null ? null : this.BadRequestProblem(error);
+    }
+
+    /// <summary>
+    /// Delete a bolus by its external sync identifier (dataSource + syncIdentifier pair).
+    /// </summary>
+    [HttpDelete("by-sync-id")]
+    [RequireDeclaredWriteScope]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult> DeleteBySyncIdentifier(
+        [FromQuery] string dataSource,
+        [FromQuery] string syncIdentifier,
+        CancellationToken ct = default)
+    {
+        if (SyncIdentifierRefusal(dataSource, syncIdentifier) is { } refusal)
+            return refusal;
+
+        var deleted = await ((IBolusRepository)Repository).DeleteBySyncIdentifierAsync(dataSource, syncIdentifier, WriteOrigin.Live, ct);
+        return deleted > 0 ? NoContent() : NotFound();
+    }
+
+    /// <summary>
+    /// Settles the bolus's device attribution from the request. Returns a 400 result when an explicit
+    /// id doesn't resolve (tenant scoping makes a cross-tenant id indistinguishable from a nonexistent
+    /// one), or <c>null</c> on success.
+    /// </summary>
+    private async Task<ObjectResult?> ApplyAttributionAsync(Bolus model, Guid? requested, Guid? existing, CancellationToken ct)
+    {
+        var error = await PatientDeviceAttribution.ApplyAsync(
+            model, requested, existing, patientDevices, deviceStamper,
+            DeviceAttributionCategories.Bolus, ct);
+
+        return error is null ? null : this.BadRequestProblem(error);
+    }
+
+    private async Task EnrichInsulinContextAsync(Bolus model, Guid? patientInsulinId, CancellationToken ct)
+    {
+        if (patientInsulinId is null)
+            return;
+
+        var insulin = await insulinRepo.GetByIdAsync(patientInsulinId.Value, ct);
+        if (insulin is null)
+            return;
+
+        model.InsulinContext = TreatmentInsulinContext.From(insulin);
+        model.InsulinType = insulin.Name;
+    }
+}

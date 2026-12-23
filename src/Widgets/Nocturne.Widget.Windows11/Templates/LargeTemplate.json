@@ -1,0 +1,173 @@
+{
+    "type": "AdaptiveCard",
+    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+    "version": "1.5",
+    "body": [
+        {
+            "type": "Container",
+            "style": "emphasis",
+            "bleed": true,
+            "$when": "${hasAlarm}",
+            "items": [
+                {
+                    "type": "TextBlock",
+                    "text": "${alarmMessage}",
+                    "weight": "Bolder",
+                    "color": "${alarmColor}",
+                    "wrap": true
+                }
+            ]
+        },
+        {
+            "type": "ColumnSet",
+            "style": "emphasis",
+            "bleed": true,
+            "columns": [
+                {
+                    "type": "Column",
+                    "width": "stretch",
+                    "verticalContentAlignment": "Center",
+                    "items": [
+                        {
+                            "type": "TextBlock",
+                            "text": "Updated ${lastUpdate}",
+                            "size": "Small",
+                            "isSubtle": true
+                        }
+                    ]
+                },
+                {
+                    "type": "Column",
+                    "width": "auto",
+                    "verticalContentAlignment": "Center",
+                    "items": [
+                        {
+                            "type": "Image",
+                            "url": "${refreshIcon}",
+                            "width": "16px",
+                            "altText": "Refresh",
+                            "selectAction": { "type": "Action.Execute", "verb": "refresh" }
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "type": "ColumnSet",
+            "columns": [
+                {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                        {
+                            "type": "TextBlock",
+                            "text": "${glucose}",
+                            "size": "ExtraLarge",
+                            "weight": "Bolder",
+                            "color": "${if(hasAlarm, alarmColor, if(stale, 'Attention', 'Default'))}"
+                        },
+                        {
+                            "type": "TextBlock",
+                            "text": "${delta} ${units}",
+                            "size": "Medium",
+                            "isSubtle": true,
+                            "spacing": "None"
+                        },
+                        {
+                            "type": "TextBlock",
+                            "text": "${trendRate}",
+                            "size": "Small",
+                            "isSubtle": true,
+                            "spacing": "None",
+                            "$when": "${trendRate != ''}"
+                        }
+                    ],
+                    "verticalContentAlignment": "Center"
+                },
+                {
+                    "type": "Column",
+                    "width": "auto",
+                    "items": [
+                        {
+                            "type": "TextBlock",
+                            "text": "${direction}",
+                            "size": "ExtraLarge",
+                            "horizontalAlignment": "Center"
+                        }
+                    ],
+                    "verticalContentAlignment": "Center"
+                }
+            ],
+            "spacing": "Medium"
+        },
+        {
+            "type": "Image",
+            "url": "${chart}",
+            "size": "stretch",
+            "spacing": "Small",
+            "$when": "${chart != ''}"
+        },
+        {
+            "type": "ColumnSet",
+            "columns": [
+                {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                        {
+                            "type": "Container",
+                            "items": [
+                                {
+                                    "type": "TextBlock",
+                                    "text": "Insulin on Board",
+                                    "size": "Small",
+                                    "isSubtle": true
+                                },
+                                {
+                                    "type": "TextBlock",
+                                    "text": "${iob}",
+                                    "size": "Large",
+                                    "weight": "Bolder",
+                                    "spacing": "None"
+                                }
+                            ],
+                            "style": "good",
+                            "bleed": false
+                        }
+                    ]
+                },
+                {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                        {
+                            "type": "Container",
+                            "items": [
+                                {
+                                    "type": "TextBlock",
+                                    "text": "Carbs on Board",
+                                    "size": "Small",
+                                    "isSubtle": true
+                                },
+                                {
+                                    "type": "TextBlock",
+                                    "text": "${cob}",
+                                    "size": "Large",
+                                    "weight": "Bolder",
+                                    "spacing": "None"
+                                }
+                            ],
+                            "style": "warning",
+                            "bleed": false
+                        }
+                    ]
+                }
+            ],
+            "spacing": "Medium"
+        }
+    ],
+    "selectAction": {
+        "type": "Action.Execute",
+        "verb": "openApp"
+    }
+}

@@ -1,0 +1,93 @@
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+
+namespace Nocturne.Core.Contracts.Treatments;
+
+/// <summary>
+/// Insulin and carbs on board at an instant, read from the stored treatments and the AID devices,
+/// for every endpoint that reports one figure rather than a series.
+/// </summary>
+public interface IIobCobReader
+{
+    /// <summary>Hours of carb intakes read.</summary>
+    const int CarbLookbackHours = 6;
+
+    /// <summary>
+    /// The treatments that can still be on board at <paramref name="at"/>: boluses dated in the
+    /// look-back before it, temp basals that began early enough to still be running in it, the pump
+    /// suspensions over the time those temp basals are read over, and none after it.
+    /// </summary>
+    Task<IobCobInputs> ReadInputsAsync(long at, CancellationToken ct = default);
+
+    /// <summary>
+    /// <see cref="IIobCalculator.CalculateTotalAsync"/> and <see cref="ICobCalculator.CalculateTotalAsync"/>
+    /// over <see cref="ReadInputsAsync"/>, whether or not the window holds any treatment, so a device
+    /// snapshot alone still gives its totals.
+    /// </summary>
+    /// <param name="live">Whether <paramref name="at"/> is the present, as a live endpoint reads it:
+    /// see <c>DeviceReportedValues</c>. Only a live read is cached.</param>
+    /// <param name="at">The instant the totals are read at, in Unix milliseconds.</param>
+    /// <param name="ct">Cancels the read.</param>
+    Task<IobCobReading> ReadTotalAsync(long at, bool live, CancellationToken ct = default);
+
+    /// <summary>
+    /// The live <see cref="ReadTotalAsync"/> calculated at <paramref name="now"/> and never answered from the
+    /// cache, for a caller that reads because something was just recorded. The answer replaces the cached one,
+    /// unless that one is of a later instant.
+    /// </summary>
+    Task<IobCobReading> ReadFreshTotalAsync(long now, CancellationToken ct = default);
+
+    /// <summary>
+    /// The totals a device reported that hold at <paramref name="now"/>, as the live <see cref="ReadTotalAsync"/>
+    /// prefers them, and the temp basals it reads. For a reader the database hides the pump suspensions and the
+    /// therapy settings from, whose calculated total would differ from the owner's: where no device reported a
+    /// total it is unknown, never calculated. <see cref="IobCobReading.Inputs"/> holds nothing but the temp basals.
+    /// </summary>
+    Task<IobCobReading> ReadDeviceTotalsAsync(long now, CancellationToken ct = default);
+}
+
+/// <summary>The treatments the totals are calculated from.</summary>
+public sealed record IobCobInputs(
+    List<Bolus> Boluses, List<TempBasal> TempBasals, List<CarbIntake> CarbIntakes, PumpSuspensions Suspensions);
+
+/// <summary>The totals at an instant and the treatments they were calculated from.</summary>
+/// <param name="Cob">Null when the COB calculation failed, so a COB failure does not take the IOB
+/// with it, or when it is unknown (<see cref="ICobCalculator.CalculateTotalAsync"/>).</param>
+/// <remarks>A live reading is shared through the cache: read it, never change it.</remarks>
+/// <param name="Iob">The IOB total.</param>
+/// <param name="Inputs">The treatments the totals were calculated from.</param>
+public sealed record IobCobReading(IobResult Iob, CobResult? Cob, IobCobInputs Inputs)
+{
+    /// <summary>The instant the totals were read at, in Unix milliseconds. Set by the reader.</summary>
+    public long At { get; init; }
+
+    /// <summary>
+    /// Whether a bolus, a temp basal or a pump suspension that reaches the insulin window stood behind
+    /// <see cref="Iob"/>.
+    /// Set by the reader, which knows the window: <see cref="Inputs"/> holds temp basals from before it.
+    /// </summary>
+    public bool InsulinInWindow { get; init; }
+
+    /// <summary>
+    /// Whether anything stood behind <see cref="Iob"/>: a device total, or insulin in the window, and
+    /// the total is known (<see cref="IobResult.Iob"/>). Without it the total is unknown, not zero.
+    /// </summary>
+    public bool HasIob => Iob.Iob is not null && (Iob.ReportedByDevice || InsulinInWindow);
+
+    /// <summary>
+    /// Whether <see cref="Iob"/> is unknown because no insulin action time is set (no insulin, or
+    /// one with no action time) while insulin with no curve of its own is on board.
+    /// </summary>
+    public bool NoInsulinActionTime => Iob.Iob is null;
+
+    /// <summary>
+    /// The settings whose absence made <see cref="Cob"/> null; null when it is known, a device's, or the
+    /// calculation failed. Set by the reader from <see cref="ICobCalculator.CalculateTotalAsync"/>.
+    /// </summary>
+    public IReadOnlyList<MissingTherapySetting>? CobMissingSettings { get; init; }
+
+    /// <summary>
+    /// Whether anything stood behind <see cref="Cob"/>: a device total, or a carb intake in the window.
+    /// </summary>
+    public bool HasCob => Cob is not null && (Cob.ReportedByDevice || Inputs.CarbIntakes.Count > 0);
+}

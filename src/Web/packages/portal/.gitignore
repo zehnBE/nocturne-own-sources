@@ -1,0 +1,14 @@
+# Logos are copied from packages/app/static/logos at build/dev time
+static/logos/
+# Fonts are copied from packages/app/static/fonts at build/dev time
+static/fonts/
+# Release assets are copied from deploy/portainer at build/dev time
+src/lib/release/
+# SDK manifest is derived from sdk/<lang>/config.yaml at build/dev time
+src/lib/sdk/generated/
+# Docs screenshots are copied from packages/screenshots at build/dev time
+static/screenshots/
+# The alert engine is compiled to WebAssembly from crates/ at build/dev time
+static/alerts-engine/
+# Docs videos are copied from packages/video at build/dev time
+static/videos/

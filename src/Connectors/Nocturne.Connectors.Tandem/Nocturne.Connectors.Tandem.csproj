@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <TargetFramework>net11.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Description>Tandem Source (t:connect) connector service — imports t:slim X2 / Mobi pump data</Description>
+        <Company>Nocturne</Company>
+        <Product>Nocturne Connectors</Product>
+        <!-- This project reads the clock only through an injected TimeProvider; BannedSymbols.txt
+             holds it there. Scoped to this project until the rest of the tree follows. -->
+        <WarningsAsErrors>$(WarningsAsErrors);RS0030</WarningsAsErrors>
+    </PropertyGroup>
+    <ItemGroup>
+        <AdditionalFiles Include="BannedSymbols.txt"/>
+    </ItemGroup>
+    <ItemGroup>
+        <ProjectReference Include="..\..\Core\Nocturne.Core.Models\Nocturne.Core.Models.csproj"/>
+        <ProjectReference Include="..\Nocturne.Connectors.Core\Nocturne.Connectors.Core.csproj"/>
+    </ItemGroup>
+    <ItemGroup>
+        <EmbeddedResource Include="Resources\tandem-events.json"/>
+        <EmbeddedResource Include="Resources\tandem-custom-events.json"/>
+    </ItemGroup>
+    <ItemGroup>
+        <InternalsVisibleTo Include="Nocturne.Connectors.Tandem.Tests"/>
+    </ItemGroup>
+</Project>

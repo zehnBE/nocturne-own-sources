@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "name": "time-of-day-malformed-times",
+  "description": "from/to strings that are not exactly HH:mm cannot be evaluated, so its rule is skipped",
+  "rules": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "name": "rule-1",
+      "condition_type": "time_of_day",
+      "condition_params": {
+        "schema_version": 2,
+        "from": "12",
+        "to": "13:00",
+        "timezone": null
+      },
+      "auto_resolve_enabled": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000002",
+      "name": "rule-2",
+      "condition_type": "time_of_day",
+      "condition_params": {
+        "schema_version": 2,
+        "from": "12:00:00",
+        "to": "13:00",
+        "timezone": null
+      },
+      "auto_resolve_enabled": false
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000003",
+      "name": "rule-3",
+      "condition_type": "time_of_day",
+      "condition_params": {
+        "schema_version": 2,
+        "from": "noon",
+        "to": "13:00",
+        "timezone": null
+      },
+      "auto_resolve_enabled": false
+    }
+  ],
+  "ticks": [
+    {
+      "at": "2026-01-05T12:30:00Z",
+      "context": {
+        "latest_value": 100,
+        "latest_timestamp": "2026-01-05T12:30:00Z",
+        "trend_rate": 0,
+        "last_reading_at": "2026-01-05T12:30:00Z",
+        "has_ever_aps_cycled": false,
+        "has_ever_pump_snapshot": false,
+        "has_ever_uploader_snapshot": false,
+        "has_ever_aps_sensitivity": false,
+        "sleep_session_active": false
+      }
+    }
+  ]
+}

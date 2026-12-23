@@ -1,0 +1,11 @@
+generatorName: python
+outputDir: ./out
+globalProperties:
+  skipFormModel: true
+additionalProperties:
+  packageName: nocturne_py
+  projectName: nocturne-py
+  packageVersion: "0.1.0"
+  packageUrl: https://github.com/nightscout/nocturne
+  # pyproject.toml's license comes from licenseInfo; the python generator does not read licenseName.
+  licenseInfo: AGPL-3.0-or-later

@@ -1,0 +1,9 @@
+﻿{
+  StatusCode: 404,
+  ContentType: application/json; charset=utf-8,
+  Body: {
+    status: 404,
+    message: Entry not found,
+    description: No entry found with ID: nonexistent-id-that-does-not-exist
+  }
+}

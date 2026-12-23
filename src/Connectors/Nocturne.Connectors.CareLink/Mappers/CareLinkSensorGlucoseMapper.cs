@@ -1,0 +1,56 @@
+using Microsoft.Extensions.Logging;
+using Nocturne.Connectors.CareLink.Configurations;
+using Nocturne.Connectors.CareLink.Models;
+using Nocturne.Connectors.CareLink.Utilities;
+using Nocturne.Connectors.Core.Utilities;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+
+namespace Nocturne.Connectors.CareLink.Mappers;
+
+public class CareLinkSensorGlucoseMapper(ILogger logger)
+{
+    private static readonly ConnectorLegacyIds LegacyIds = ConnectorLegacyIds.For<CareLinkConnectorConfiguration>();
+
+    private readonly ILogger _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+
+    public List<SensorGlucose> Map(CareLinkData data, double pumpOffsetMs)
+    {
+        if (data.Sgs is not { Count: > 0 })
+            return [];
+
+        var deviceName = $"CareLink {data.MedicalDeviceFamily ?? "Unknown"}";
+
+        var validSgs = data.Sgs
+            .Where(sg => sg is { Kind: "SG", Sg: > 0 } && !string.IsNullOrEmpty(sg.Datetime))
+            .OrderByDescending(sg => sg.Datetime)
+            .ToList();
+
+        var results = new List<SensorGlucose>(validSgs.Count);
+        var trendDirection = CareLinkTrendMapper.Map(data.LastSGTrend);
+
+        for (var i = 0; i < validSgs.Count; i++)
+        {
+            var sg = validSgs[i];
+            var timestamp = CareLinkTimestampParser.ParseSgTimestamp(sg.Datetime, pumpOffsetMs);
+            if (timestamp == null)
+            {
+                _logger.LogWarning("Could not parse CareLink SG timestamp: {Timestamp}", sg.Datetime);
+                continue;
+            }
+
+            var mgdl = sg.Sg;
+
+            results.Add(new SensorGlucose
+            {
+                Timestamp = timestamp.Value,
+                LegacyId = LegacyIds.Of(timestamp.Value.ToMills()),
+                Device = deviceName,
+                Mgdl = mgdl,
+                Direction = i == 0 ? trendDirection : GlucoseDirection.None,
+            });
+        }
+
+        return results;
+    }
+}

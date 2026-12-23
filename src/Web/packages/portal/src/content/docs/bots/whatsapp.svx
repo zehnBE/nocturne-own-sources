@@ -1,0 +1,188 @@
+---
+title: WhatsApp Bot
+---
+
+<script>
+  import Callout from '@nocturne/cms/components/Callout.svelte';
+</script>
+
+# WhatsApp Bot
+
+Connect the WhatsApp Cloud API so that people can query glucose and receive alerts in
+WhatsApp. This page gives the steps for WhatsApp. For account linking, alert delivery and the
+other parts that all platforms share, see [Chat Bots](/docs/bots).
+
+WhatsApp messages go through Meta's Cloud API. You need a Meta developer account and a phone
+number for the bot.
+
+## 1. Create a Meta app
+
+1. Go to [Meta for Developers](https://developers.facebook.com/apps) and create an app.
+2. For the use case, select **Connect with customers through WhatsApp**.
+3. Go to **Use cases > Customize > API Setup**.
+4. Add the phone number for the bot. You can also use the test number that Meta gives you.
+
+## 2. Collect the credentials
+
+| Field | Where to find it |
+|-------|------------------|
+| **App Secret** | **App settings > Basic > App Secret** |
+| **Phone Number ID** | **Use cases > Customize > API Setup**. This is the ID of the number, not the phone number. |
+| **Access Token** | **Use cases > Customize > API Setup**. See the warning below. |
+| **Verify Token** | A value that you choose. Use a long random string. |
+
+<Callout type="warning" title="The API Setup token expires">
+
+  The access token on the <strong>API Setup</strong> page is temporary. When it expires, the
+  bot stops. For production, use a token that does not expire. See the steps below.
+
+</Callout>
+
+To make a token that does not expire:
+
+1. In Meta Business Settings, create a System User.
+2. Give the System User access to the app and to the WhatsApp Business Account.
+3. Generate a token for the System User. In the same dialog, set the expiry to **Never** and
+   select the `whatsapp_business_messaging` and `whatsapp_business_management` permissions.
+
+To make a verify token, you can use `openssl rand -hex 32`.
+
+## 3. Configure Nocturne
+
+Enter the four values with one of the two methods below. For the full workflow, see
+[Chat Bots](/docs/bots).
+
+### Option A: Admin UI
+
+1. Go to **Platform > Administration > Integrations**.
+2. In the **WhatsApp** card, fill in the fields:
+
+   | Field | Value |
+   |-------|-------|
+   | **Access Token** | The access token from step 2 |
+   | **App Secret** | The app secret from step 2 |
+   | **Phone Number ID** | The phone number ID from step 2 |
+   | **Verify Token** | The verify token that you chose |
+
+3. Set the switch to **Enabled**.
+4. Select **Save**.
+5. Restart the Nocturne web service.
+
+### Option B: Environment variables
+
+```bash
+WHATSAPP_ACCESS_TOKEN=...
+WHATSAPP_APP_SECRET=...
+WHATSAPP_PHONE_NUMBER_ID=...
+WHATSAPP_VERIFY_TOKEN=...
+```
+
+After you set them, restart the Nocturne web service.
+
+The alert template in step 6 has no environment variable. To use a template, use Option A.
+
+## 4. Configure the webhook
+
+Meta checks the webhook when you save it. Before you do this step, save the credentials in
+Nocturne and restart the Nocturne web service.
+
+1. In the Meta app, go to **Use cases > Customize > Configuration**.
+2. In the **Webhook** section, select **Edit**.
+3. Set the **Callback URL** to the WhatsApp webhook of your instance:
+
+   ```
+   https://nocturne.example.com/api/v4/webhooks/whatsapp
+   ```
+
+4. Set the **Verify Token** to the same value that you entered in Nocturne.
+5. Select **Verify and Save**.
+6. Under **Webhook fields**, subscribe to **messages**.
+
+<Callout type="warning" title="The verify tokens must be the same">
+
+  If the verify token in Meta is different from the one in Nocturne, the webhook check fails.
+
+</Callout>
+
+Nocturne gets the **messages** field for each message that a person sends and for the status
+of each message that the bot sends. When the WhatsApp user ID or the phone number of a person
+changes, Meta also sends that change on this field. The bot then continues to know that person.
+
+## 5. Link a WhatsApp account
+
+WhatsApp has no slash command menu. People type the commands as messages.
+
+1. From WhatsApp, send `/connect` to the bot's number.
+2. Open the link that the bot sends.
+3. Sign in to Nocturne.
+4. Select **Connect**.
+5. Send `/status`. The bot replies with the account that you linked.
+6. Send `/bg` to get the latest glucose reading.
+
+If the instance has more than one site, send `/connect` with the slug of your site, for example
+`/connect myfamily`.
+
+Send `/help` or `/start` for the list of commands. If you send a command that the bot does not
+know, the bot tells you and sends the list. If you send a message that is not a command, the
+bot sends the list, at most one time in 10 minutes.
+
+## 6. Receive alerts in WhatsApp
+
+1. Open an alert rule.
+2. Under **Channels**, select **Add channel**, then select **WhatsApp DM**.
+3. Save the rule.
+
+The alert goes to the WhatsApp account that you linked with `/connect`. The alert has an
+**Acknowledge** button.
+
+### The 24-hour window
+
+WhatsApp lets the bot send a message to a person only for 24 hours after that person last
+sent a message to the bot. After that time, WhatsApp delivers only a message template that
+Meta approved.
+
+<Callout type="warning" title="Alerts outside the window">
+
+  Without an approved template, an alert to a person who did not send a message to the bot in
+  the last 24 hours fails. Nocturne shows the failure on the delivery. Send any message to the
+  bot to open the window again, or configure an alert template.
+
+</Callout>
+
+To deliver alerts outside the window, configure an alert template:
+
+1. In [WhatsApp Manager](https://business.facebook.com/wa/manage/message-templates/), create a
+   template in the **Utility** category.
+2. Write a body that has three variables:
+   - `{{1}}` is the person.
+   - `{{2}}` is the name of the alert.
+   - `{{3}}` is the glucose reading, with its unit and trend.
+3. Add one **Quick reply** button, for example *Acknowledge*.
+4. Send the template to Meta for approval.
+5. After Meta approves it, go to **Platform > Administration > Integrations** in Nocturne.
+6. In the **WhatsApp** card, enter the **Alert Template Name**.
+7. Enter the **Alert Template Language**, for example `en_US`.
+8. Select **Save**.
+9. Restart the Nocturne web service.
+
+If you do not enter a language, Nocturne uses `en`. The language must be the same as the
+language of the approved template.
+
+Meta can refuse a template that has too many variables for its length. Write fixed text around
+the variables. Example body:
+
+```
+Nocturne sent an alert for {{1}}. The alert is {{2}}. The latest glucose reading is {{3}}.
+Open Nocturne to see more.
+```
+
+When the window is closed, Nocturne sends the alert as this template. The quick reply button
+acknowledges the alert, as the button on a normal alert does. A notice that a rule cannot run
+or is on hold is not sent as a template.
+
+<Callout type="info" title="Meta charges for messages">
+
+  Meta charges for template messages, and for some other messages. For the current prices,
+  see [WhatsApp pricing](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing).
+
+</Callout>

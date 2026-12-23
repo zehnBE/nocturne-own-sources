@@ -1,0 +1,1092 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Nocturne.API.Tests.Integration.Infrastructure;
+using Nocturne.Connectors.Core.Interfaces;
+using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Nightscout.Configurations;
+using Nocturne.Connectors.Nightscout.Services;
+using Nocturne.Connectors.Nightscout.Tests.TestSupport;
+using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Models;
+using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Services;
+using Nocturne.Tests.Shared.Connectors;
+using Xunit;
+using Xunit.Abstractions;
+using Nocturne.Tests.Shared.Infrastructure;
+
+namespace Nocturne.API.Tests.Integration;
+
+/// <summary>
+/// The Nightscout connector, publishing into the real store, against a Nightscout 15.0.8
+/// (<see cref="FakeNightscoutTreatments"/>). An override is first imported by a ranged sync, as a
+/// re-import does, with a recent treatment beside it so the open-ended sync after it crawls only the
+/// last minutes and reconciles only the last day. A change to the old override then reaches the store
+/// only through the read of open spans by id.
+/// </summary>
+[Collection(ApiIntegrationShards.Five)]
+[Trait("Category", "Integration")]
+public class NightscoutConnectorFollowsEditsIntegrationTests(ApiIntegrationTestFixture fixture, ITestOutputHelper output)
+    : ApiIntegrationTestBase(fixture, output)
+{
+    private readonly FakeNightscoutTreatments _upstream = new("15.0.8");
+    private readonly InMemoryConnectorStateStore _state = new();
+    private readonly NightscoutLookups _lookups = new();
+    private readonly DateTimeOffset _started = DateTimeOffset.UtcNow.AddDays(-3).AddMinutes(-Random.Shared.Next(0, 600));
+    private readonly NightscoutConnectorConfiguration _config = new()
+    {
+        Url = $"https://{Guid.NewGuid():N}.nightscout.example",
+        ApiSecret = "integration-secret-0001",
+    };
+
+    private AsyncServiceScope OpenScope() => TenantJobScope.Open(
+        Fixture.Services,
+        new TenantContext(Fixture.TenantId, ApiIntegrationTestFixture.TenantSlug, "Integration", true, false),
+        "test:nightscout-follows-edits");
+
+    private async Task<SyncResult> SyncAsync(SyncRequest request)
+    {
+        await using var scope = OpenScope();
+        var store = scope.ServiceProvider.GetRequiredService<IConnectorPublisher>();
+
+        var publisher = new Mock<IConnectorPublisher>();
+        publisher.Setup(p => p.IsAvailable).Returns(true);
+        publisher.Setup(p => p.Glucose).Returns(store.Glucose);
+        publisher.Setup(p => p.Treatments).Returns(store.Treatments);
+        publisher.Setup(p => p.Device).Returns(store.Device);
+        publisher.Setup(p => p.Metadata).Returns(store.Metadata);
+        publisher.Setup(p => p.State).Returns(_state);
+
+        var registration = new Mock<IConnectorRegistration<NightscoutConnectorConfiguration>>();
+        registration.Setup(r => r.Defaults).Returns(new NightscoutConnectorConfiguration());
+
+        var connector = new NightscoutConnectorService(
+            new HttpClient(_upstream),
+            Mock.Of<IConnectorServerResolver<NightscoutConnectorConfiguration>>(),
+            NullLogger<NightscoutConnectorService>.Instance,
+            Mock.Of<IRetryDelayStrategy>(),
+            registration.Object,
+            _lookups,
+            SettableTenantAccessor.Resolved(),
+            TimeProvider.System,
+            publisher.Object);
+        return await connector.SyncDataAsync(request, _config, CancellationToken.None);
+    }
+
+    /// <summary>Imports what the upstream holds by a ranged sync from before <see cref="_started"/>, which reads no open spans.</summary>
+    private async Task ImportAsync()
+    {
+        (await SyncAsync(new SyncRequest
+        {
+            From = _started.UtcDateTime.AddHours(-1),
+            To = DateTime.UtcNow,
+            DataTypes = [SyncDataType.CarbIntake],
+        })).Success.Should().BeTrue();
+        _upstream.IdReads.Should().BeEmpty();
+    }
+
+    private async Task<SyncResult> CatchUpAsync()
+    {
+        var result = await SyncAsync(new SyncRequest { DataTypes = [SyncDataType.CarbIntake] });
+        result.Success.Should().BeTrue();
+        return result;
+    }
+
+    private string AddCarbs(DateTimeOffset at)
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, at, t =>
+        {
+            t["eventType"] = "Carb Correction";
+            t["carbs"] = 12;
+            t["enteredBy"] = "Loop";
+        });
+        return id;
+    }
+
+    private string AddRecentCarbs() => AddCarbs(DateTimeOffset.UtcNow.AddMinutes(-5));
+
+    private static void Indefinite(JsonObject t)
+    {
+        t["eventType"] = "Temporary Override";
+        t["enteredBy"] = "Loop";
+        t["reason"] = "Pre-Meal";
+        t["durationType"] = "indefinite";
+    }
+
+    private static void Ended(JsonObject t)
+    {
+        t.Remove("durationType");
+        t["duration"] = 4320;
+    }
+
+    private string AddOverride()
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, _started, Indefinite);
+        return id;
+    }
+
+    private Task<List<JsonObject>> ServedAtStartAsync() => ServedNearAsync(_started);
+
+    /// <summary>Every treatment the v1 read serves within a second of <paramref name="at"/>.</summary>
+    private async Task<List<JsonObject>> ServedNearAsync(DateTimeOffset at)
+    {
+        var from = at.AddSeconds(-1).UtcDateTime.ToString("o");
+        var to = at.AddSeconds(1).UtcDateTime.ToString("o");
+        var served = await AuthenticatedClient.GetFromJsonAsync<JsonArray>(
+            $"/api/v1/treatments?count=50&find[created_at][$gte]={Uri.EscapeDataString(from)}&find[created_at][$lte]={Uri.EscapeDataString(to)}");
+        return served!.Select(t => t!.AsObject()).ToList();
+    }
+
+    /// <summary>
+    /// The only treatment the crawl reads again is the newest, which the store serves under an id of
+    /// its own. The delete pass must still find the source's ids in what it served, or it has no
+    /// treatment to prove the lookup with.
+    /// </summary>
+    [Fact]
+    public async Task A_treatment_deleted_upstream_is_deleted_when_the_store_has_renamed_every_one_the_crawl_read()
+    {
+        var gone = DateTimeOffset.UtcNow.AddHours(-3);
+        var goneId = AddCarbs(gone);
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedNearAsync(gone)).Should().ContainSingle();
+
+        _upstream.Remove(goneId);
+        await CatchUpAsync();
+
+        (await ServedNearAsync(gone)).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// The newest treatment is the canary and is looked up once, by its <c>_id</c> as the source served
+    /// it. One the source served is never looked up as missing, whichever id the store has since given
+    /// it. Only the treatment the source deleted is, by each field it can be found under, near its stored time and
+    /// then at any date.
+    /// </summary>
+    [Fact]
+    public async Task A_treatment_the_source_served_is_not_looked_up_as_missing_and_the_one_it_deleted_is()
+    {
+        var gone = DateTimeOffset.UtcNow.AddHours(-3);
+        var goneId = AddCarbs(gone);
+        AddCarbs(DateTimeOffset.UtcNow.AddHours(-2));
+        var recent = AddRecentCarbs();
+        await ImportAsync();
+
+        _upstream.Remove(goneId);
+        await CatchUpAsync();
+
+        (await ServedNearAsync(gone)).Should().BeEmpty();
+        _upstream.IdReads.Select(read => read[(read.LastIndexOf('&') + 1)..]).Should().Equal(
+            $"find[_id]={recent}", $"find[_id]={goneId}", $"find[id]={goneId}", $"find[identifier][$in][0]={goneId}",
+            $"find[_id][$in][0]={goneId}", $"find[id]={goneId}", $"find[identifier][$in][0]={goneId}");
+    }
+
+    /// <summary>A meal of three hours ago, stored, with the hourly full check done, so the next catch-up reads 12 hours.</summary>
+    private async Task<string> StoreMealAsync()
+    {
+        var id = AddMeal(DateTimeOffset.UtcNow.AddHours(-3));
+        AddRecentCarbs();
+        await ImportAsync();
+        await CatchUpAsync();
+        _state.Resume.Should().ContainKey("TreatmentsFullReconcile");
+        return id;
+    }
+
+    /// <summary>
+    /// Every record of the meal moves in place, in the sync that first misses it. The move of 5 hours is a control: the
+    /// crawl reads a time after now and needs no lookup.
+    /// </summary>
+    [Theory]
+    [InlineData(-12)]
+    [InlineData(-20)]
+    [InlineData(-400)]
+    [InlineData(5)]
+    public async Task A_treatment_moved_out_of_the_window_takes_its_rows_to_its_new_time(int hours)
+    {
+        var id = await StoreMealAsync();
+        var before = await DosesAsync(id);
+
+        _upstream.Edit(id, t => MoveBy(t, TimeSpan.FromHours(hours)));
+        await CatchUpAsync();
+
+        var moved = await DosesAsync(id);
+        moved.Boluses.Should().ContainSingle().And.Equal(before.Boluses[0] with { At = before.Boluses[0].At.AddHours(hours) });
+        moved.Carbs.Should().ContainSingle().And.Equal(before.Carbs[0] with { At = before.Carbs[0].At.AddHours(hours) });
+        _upstream.Writes.Should().BeEmpty();
+    }
+
+    /// <summary>One edit moves the meal out of the window and makes its insulin unreadable.</summary>
+    [Fact]
+    public async Task A_treatment_moved_out_of_the_window_with_a_dose_that_cannot_be_read_keeps_that_dose()
+    {
+        var id = await StoreMealAsync();
+        var before = await DosesAsync(id);
+
+        _upstream.Edit(id, t =>
+        {
+            t["insulin"] = "2,5";
+            MoveBy(t, TimeSpan.FromHours(-40));
+        });
+        (await CatchUpAsync()).DosesUnreadable.Should().Be(1);
+
+        var after = await DosesAsync(id);
+        after.Boluses.Should().ContainSingle().And.Equal(before.Boluses);
+        after.Carbs.Should().ContainSingle().And.Equal(before.Carbs[0] with { At = before.Carbs[0].At.AddHours(-40) });
+    }
+
+    /// <summary>The carbs are still stored, so the moved meal is looked up, found and written.</summary>
+    [Fact]
+    public async Task A_bolus_the_user_deleted_stays_deleted_when_the_rest_of_its_meal_moves()
+    {
+        var id = await StoreMealAsync();
+        var before = await DosesAsync(id);
+        (await AuthenticatedClient.DeleteAsync($"/api/v4/insulin/boluses/{before.Boluses.Single().Id}"))
+            .IsSuccessStatusCode.Should().BeTrue();
+
+        _upstream.Edit(id, t => MoveBy(t, TimeSpan.FromHours(-40)));
+        await CatchUpAsync();
+
+        _upstream.IdReads.Should().Contain($"count=1&find[_id]={id}");
+        var after = await DosesAsync(id);
+        after.Boluses.Should().BeEmpty();
+        after.Carbs.Should().ContainSingle().And.Equal(before.Carbs[0] with { At = before.Carbs[0].At.AddHours(-40) });
+    }
+
+    private const string HashedKey = "pump-history-42";
+
+    /// <summary>
+    /// A treatment of three hours ago stored under <see cref="HashedKey"/>, which its document names only by the hash
+    /// write-back sends. A key that is not an ObjectId is looked up only beside a treatment that has another such key,
+    /// so the recent carbs carry one.
+    /// </summary>
+    /// <returns>The document's <c>_id</c>.</returns>
+    private async Task<string> StoreUnderHashedKeyAsync(string eventType, double? carbs, string? syncIdentifier = null)
+    {
+        const string source = "nightscout-connector";
+        var at = DateTimeOffset.UtcNow.AddHours(-3);
+        await using (var scope = OpenScope())
+        {
+            var stored = new Treatment
+            {
+                Id = HashedKey, EventType = eventType, Insulin = 2, Carbs = carbs, CreatedAt = at.ToString("O"), DataSource = source,
+                SyncIdentifier = syncIdentifier,
+            };
+            (await scope.ServiceProvider.GetRequiredService<IConnectorPublisher>().Treatments
+                .PublishTreatmentsAsync([stored], source, WriteOrigin.Live)).Should().BeTrue();
+        }
+
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, at, t =>
+        {
+            t["eventType"] = eventType;
+            t["insulin"] = 2;
+            if (carbs is not null)
+                t["carbs"] = carbs;
+            if (syncIdentifier is not null)
+                t["syncIdentifier"] = syncIdentifier;
+            t["enteredBy"] = "Loop";
+            t["identifier"] = MongoObjectId.Coerce(HashedKey);
+        });
+        _upstream.Edit(AddRecentCarbs(), t => t["id"] = Guid.NewGuid().ToString());
+        await ImportAsync();
+        return id;
+    }
+
+    /// <summary>
+    /// The store turns a hash back only near the times of the batch it writes. In the first sync after the move of 40
+    /// hours forward the crawl writes the document alone, under its own <c>_id</c>. In the second one the batch covers
+    /// the old time too, and the hash resolves to the key.
+    /// </summary>
+    [Theory]
+    [InlineData(-40)]
+    [InlineData(40)]
+    public async Task A_bolus_its_document_names_by_a_hash_is_stored_once_after_a_move(int hours)
+    {
+        var id = await StoreUnderHashedKeyAsync("Correction Bolus", carbs: null);
+        var before = (await BolusesAsync()).Should().ContainSingle().Subject;
+        before.LegacyId.Should().Be(HashedKey);
+
+        _upstream.Edit(id, t => MoveBy(t, TimeSpan.FromHours(hours)));
+        for (var sync = 0; sync < 2; sync++)
+        {
+            await CatchUpAsync();
+            (await BolusesAsync()).Should().Equal((HashedKey, before.At.AddHours(hours)));
+        }
+    }
+
+    /// <summary>The crawl does not know the document as the meal whose bolus the user deleted, so it stores all of it again.</summary>
+    [Fact]
+    public async Task A_bolus_the_user_deleted_under_a_hashed_key_stays_deleted_when_the_crawl_reads_its_moved_meal()
+    {
+        var id = await StoreUnderHashedKeyAsync("Meal Bolus", carbs: 30);
+        var before = await DosesAsync(HashedKey);
+        (await AuthenticatedClient.DeleteAsync($"/api/v4/insulin/boluses/{before.Boluses.Single().Id}"))
+            .IsSuccessStatusCode.Should().BeTrue();
+
+        _upstream.Edit(id, t => MoveBy(t, TimeSpan.FromHours(40)));
+        for (var sync = 0; sync < 2; sync++)
+        {
+            await CatchUpAsync();
+            (await BolusesAsync()).Should().BeEmpty();
+            (await DosesAsync(HashedKey)).Carbs.Should().ContainSingle()
+                .And.Equal(before.Carbs[0] with { At = before.Carbs[0].At.AddHours(40) });
+            (await DosesAsync(id)).Carbs.Should().BeEmpty();
+        }
+    }
+
+    /// <summary>
+    /// The crawl finds the bolus by its <c>syncIdentifier</c> and moves it under the key, and stores the added carbs
+    /// under the document's <c>_id</c>, where they stay the only ones. The bolus calculation, which has no such column,
+    /// keeps its old time under the key, so the same sync looks the document up.
+    /// </summary>
+    [Fact]
+    public async Task Carbs_added_in_the_move_of_a_bolus_with_a_sync_identifier_are_stored_once()
+    {
+        var id = await StoreUnderHashedKeyAsync("Bolus Wizard", carbs: null, syncIdentifier: "sync-42");
+        var before = (await BolusesAsync()).Should().ContainSingle().Subject;
+
+        _upstream.Edit(id, t =>
+        {
+            MoveBy(t, TimeSpan.FromHours(40));
+            t["carbs"] = 30;
+        });
+        for (var sync = 0; sync < 2; sync++)
+        {
+            await CatchUpAsync();
+            (await BolusesAsync()).Should().ContainSingle().Which.At.Should().Be(before.At.AddHours(40));
+            StoredDose[] carbs = [.. (await DosesAsync(HashedKey)).Carbs, .. (await DosesAsync(id)).Carbs];
+            carbs.Should().ContainSingle().Which.Amount.Should().Be(30);
+        }
+    }
+
+    /// <summary>Every live bolus of the tenant, whatever id it is stored under.</summary>
+    private async Task<List<(string? LegacyId, DateTime At)>> BolusesAsync()
+    {
+        await using var db = Fixture.CreateDbContext(Fixture.TenantId);
+        return [.. (await db.Boluses.AsNoTracking().ToListAsync()).Select(b => (b.LegacyId, b.Timestamp))];
+    }
+
+    private sealed record StoredDose(Guid Id, double? Amount, DateTime At, string? Source);
+
+    /// <summary>The live bolus, carbs and temp basal rows stored under <paramref name="id"/>.</summary>
+    private async Task<(List<StoredDose> Boluses, List<StoredDose> Carbs, List<StoredDose> TempBasals)> DosesAsync(string id)
+    {
+        await using var db = Fixture.CreateDbContext(Fixture.TenantId);
+        var boluses = await db.Boluses.AsNoTracking().Where(b => b.LegacyId == id).ToListAsync();
+        var carbs = await db.CarbIntakes.AsNoTracking().Where(c => c.LegacyId == id).ToListAsync();
+        var tempBasals = await db.TempBasals.AsNoTracking().Where(t => t.LegacyId == id).ToListAsync();
+        return (
+            [.. boluses.Select(b => new StoredDose(b.Id, b.Insulin, b.Timestamp, b.DataSource))],
+            [.. carbs.Select(c => new StoredDose(c.Id, c.Carbs, c.Timestamp, c.DataSource))],
+            [.. tempBasals.Select(t => new StoredDose(t.Id, t.Rate, t.Timestamp, t.DataSource))]);
+    }
+
+    private string AddMeal(DateTimeOffset at)
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, at, t =>
+        {
+            t["eventType"] = "Meal Bolus";
+            t["insulin"] = 2;
+            t["carbs"] = 30;
+            t["enteredBy"] = "Loop";
+        });
+        return id;
+    }
+
+    private static void MoveBy(JsonObject treatment, TimeSpan by) =>
+        treatment["created_at"] = DateTimeOffset.Parse((string)treatment["created_at"]!).Add(by).UtcDateTime
+            .ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+
+    /// <summary>
+    /// The bolus stays as it is while the carbs of the same document take their new value and time, and a later
+    /// version with a dose that can be read updates that bolus.
+    /// </summary>
+    [Theory]
+    [InlineData("\"2,5\"")]
+    [InlineData("""{"units":2.5}""")]
+    [InlineData("[2.5]")]
+    public async Task A_meal_whose_insulin_cannot_be_read_keeps_its_bolus_until_a_version_that_can(string insulin)
+    {
+        var id = AddMeal(DateTimeOffset.UtcNow.AddHours(-3));
+        AddRecentCarbs();
+        await ImportAsync();
+        var before = await DosesAsync(id);
+        before.Boluses.Should().ContainSingle().Which.Amount.Should().Be(2);
+
+        _upstream.Edit(id, t =>
+        {
+            t["insulin"] = JsonNode.Parse(insulin);
+            t["carbs"] = 45;
+            MoveBy(t, TimeSpan.FromMinutes(20));
+        });
+        for (var sync = 0; sync < 2; sync++)
+        {
+            (await CatchUpAsync()).DosesUnreadable.Should().Be(1);
+
+            var kept = await DosesAsync(id);
+            kept.Boluses.Should().Equal(before.Boluses);
+            kept.Carbs.Should().Equal(before.Carbs[0] with { Amount = 45, At = before.Carbs[0].At.AddMinutes(20) });
+        }
+
+        _upstream.Edit(id, t => t["insulin"] = 2.5);
+        (await CatchUpAsync()).DosesUnreadable.Should().Be(0);
+
+        (await DosesAsync(id)).Boluses.Should().Equal(
+            before.Boluses[0] with { Amount = 2.5, At = before.Boluses[0].At.AddMinutes(20) });
+    }
+
+    [Fact]
+    public async Task A_treatment_deleted_upstream_takes_the_dose_that_was_kept_at_its_old_time()
+    {
+        var id = AddMeal(DateTimeOffset.UtcNow.AddHours(-3));
+        AddRecentCarbs();
+        await ImportAsync();
+        _upstream.Edit(id, t =>
+        {
+            t["insulin"] = "2,5";
+            MoveBy(t, TimeSpan.FromMinutes(20));
+        });
+        await CatchUpAsync();
+        (await DosesAsync(id)).Boluses.Should().ContainSingle();
+
+        _upstream.Remove(id);
+        await CatchUpAsync();
+
+        var after = await DosesAsync(id);
+        after.Boluses.Should().BeEmpty();
+        after.Carbs.Should().BeEmpty();
+    }
+
+    private static readonly TimeSpan OldTime = TimeSpan.FromHours(-2);
+
+    /// <summary>
+    /// A meal of <see cref="OldTime"/> whose bolus is kept there while its document, with insulin that cannot be read,
+    /// is 18 hours older.
+    /// </summary>
+    private async Task<string> KeepBolusFarFromItsDocumentAsync()
+    {
+        var id = AddMeal(DateTimeOffset.UtcNow.Add(OldTime));
+        AddRecentCarbs();
+        await ImportAsync();
+        _upstream.Edit(id, t =>
+        {
+            t["insulin"] = "2,5";
+            MoveBy(t, TimeSpan.FromHours(-18));
+        });
+        await CatchUpAsync();
+        (await DosesAsync(id)).Boluses.Should().ContainSingle();
+        return id;
+    }
+
+    /// <summary>The write gives the document's treatment another id, so the row has to be found by the one it is stored under.</summary>
+    [Fact]
+    public async Task The_sync_that_writes_a_document_records_the_dose_it_keeps()
+    {
+        var id = await KeepBolusFarFromItsDocumentAsync();
+
+        KeptDosesRecorded().Should().Contain(id);
+    }
+
+    [Fact]
+    public async Task A_kept_dose_stays_recorded_when_its_document_is_written_again()
+    {
+        var id = await KeepBolusFarFromItsDocumentAsync();
+
+        _upstream.Edit(id, t => t["carbs"] = 45);
+        _state.Resume.Remove("TreatmentsFullReconcile");
+        await CatchUpAsync();
+
+        (await DosesAsync(id)).Carbs.Should().ContainSingle().Which.Amount.Should().Be(45);
+        KeptDosesRecorded().Should().Contain(id);
+    }
+
+    private string KeptDosesRecorded() => _state.Vendor.Should().ContainKey("KeptDoses").WhoseValue!.ToJsonString();
+
+    /// <summary>The document is out of the window and out of reach of a lookup around the bolus, but the source holds it.</summary>
+    [Fact]
+    public async Task A_kept_dose_stays_when_its_document_leaves_the_window()
+    {
+        var id = await KeepBolusFarFromItsDocumentAsync();
+        var kept = (await DosesAsync(id)).Boluses;
+
+        _upstream.Edit(id, t => MoveBy(t, TimeSpan.FromHours(-20)));
+        await CatchUpAsync();
+
+        (await DosesAsync(id)).Boluses.Should().Equal(kept);
+        _upstream.IdReads.Should().Contain($"count=1&find[_id]={id}");
+    }
+
+    [Fact]
+    public async Task A_kept_dose_far_from_its_document_goes_when_the_document_is_deleted()
+    {
+        var id = await KeepBolusFarFromItsDocumentAsync();
+
+        _upstream.Remove(id);
+        await CatchUpAsync();
+
+        var after = await DosesAsync(id);
+        after.Boluses.Should().BeEmpty();
+        after.Carbs.Should().BeEmpty();
+        _state.Vendor.Should().NotContainKey("KeptDoses");
+    }
+
+    /// <summary>
+    /// A bolus stored before the window, which is the only row of a document that is in it with insulin that cannot be
+    /// read.
+    /// </summary>
+    private async Task<string> KeepBolusBeforeTheWindowAsync()
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, DateTimeOffset.UtcNow.AddHours(-40), t => Correction(t, 2));
+        AddRecentCarbs();
+        await ImportAsync();
+        _upstream.Edit(id, t =>
+        {
+            t["insulin"] = "2,5";
+            MoveBy(t, TimeSpan.FromHours(37));
+        });
+        await CatchUpAsync();
+        (await DosesAsync(id)).Boluses.Should().ContainSingle().Which.Amount.Should().Be(2);
+        return id;
+    }
+
+    private static void Correction(JsonObject treatment, double insulin)
+    {
+        treatment["eventType"] = "Correction Bolus";
+        treatment["insulin"] = insulin;
+        treatment["enteredBy"] = "Loop";
+    }
+
+    [Fact]
+    public async Task A_dose_kept_before_the_window_goes_when_its_document_is_deleted()
+    {
+        var id = await KeepBolusBeforeTheWindowAsync();
+
+        _upstream.Remove(id);
+        await CatchUpAsync();
+
+        (await DosesAsync(id)).Boluses.Should().BeEmpty();
+        _state.Vendor.Should().NotContainKey("KeptDoses");
+    }
+
+    [Fact]
+    public async Task A_dose_kept_before_the_window_stays_when_its_document_moves_again()
+    {
+        var id = await KeepBolusBeforeTheWindowAsync();
+        var kept = (await DosesAsync(id)).Boluses;
+
+        _upstream.Edit(id, t => MoveBy(t, TimeSpan.FromHours(-60)));
+        await CatchUpAsync();
+
+        (await DosesAsync(id)).Boluses.Should().Equal(kept);
+    }
+
+    /// <summary>The bolus stays while the lookup fails, and goes once the source answers it.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    public async Task A_kept_dose_stays_while_a_lookup_by_id_is_refused(HttpStatusCode status)
+    {
+        var id = await KeepBolusBeforeTheWindowAsync();
+
+        _upstream.Remove(id);
+        _upstream.IdReadAnswer = status;
+        await SyncAsync(new SyncRequest { DataTypes = [SyncDataType.CarbIntake] });
+        (await DosesAsync(id)).Boluses.Should().ContainSingle();
+
+        _upstream.IdReadAnswer = null;
+        await CatchUpAsync();
+        (await DosesAsync(id)).Boluses.Should().BeEmpty();
+    }
+
+    /// <summary>Only the second find for the document fails, by its <c>_id</c> as a string; the source answers the first and the canary.</summary>
+    [Fact]
+    public async Task A_kept_dose_stays_while_the_request_for_its_document_fails()
+    {
+        var id = await KeepBolusFarFromItsDocumentAsync();
+
+        _upstream.Remove(id);
+        _upstream.FailsWithBadGateway = query => query.Contains($"find[_id][$in][0]={id}", StringComparison.Ordinal);
+        await CatchUpAsync();
+        (await DosesAsync(id)).Boluses.Should().ContainSingle();
+
+        _upstream.FailsWithBadGateway = null;
+        await CatchUpAsync();
+        (await DosesAsync(id)).Boluses.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("absolute")]
+    [InlineData("rate")]
+    public async Task A_temp_basal_whose_rate_cannot_be_read_keeps_the_stored_rate(string field)
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, DateTimeOffset.UtcNow.AddHours(-3), t =>
+        {
+            t["eventType"] = "Temp Basal";
+            t["duration"] = 30;
+            t[field] = 0.8;
+            t["enteredBy"] = "Loop";
+        });
+        AddRecentCarbs();
+        await ImportAsync();
+        var before = (await DosesAsync(id)).TempBasals;
+        before.Should().ContainSingle().Which.Amount.Should().Be(0.8);
+
+        _upstream.Edit(id, t => t[field] = "0,8");
+        await CatchUpAsync();
+
+        (await DosesAsync(id)).TempBasals.Should().Equal(before);
+    }
+
+    [Fact]
+    public async Task A_temp_basal_changed_to_a_bolus_is_replaced_once_its_insulin_can_be_read()
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, DateTimeOffset.UtcNow.AddHours(-3), t =>
+        {
+            t["eventType"] = "Temp Basal";
+            t["duration"] = 30;
+            t["absolute"] = 0.8;
+            t["enteredBy"] = "Loop";
+        });
+        AddRecentCarbs();
+        await ImportAsync();
+        var before = (await DosesAsync(id)).TempBasals;
+
+        _upstream.Edit(id, t =>
+        {
+            t["eventType"] = "Correction Bolus";
+            t["insulin"] = "2,5";
+            t.Remove("absolute");
+            t.Remove("duration");
+        });
+        await CatchUpAsync();
+        var kept = await DosesAsync(id);
+        kept.TempBasals.Should().ContainSingle().And.Equal(before);
+        kept.Boluses.Should().BeEmpty();
+
+        _upstream.Edit(id, t => t["insulin"] = 2.5);
+        await CatchUpAsync();
+
+        var corrected = await DosesAsync(id);
+        corrected.TempBasals.Should().BeEmpty();
+        corrected.Boluses.Should().ContainSingle().Which.Amount.Should().Be(2.5);
+    }
+
+    [Fact]
+    public async Task A_treatment_first_pulled_with_a_dose_that_cannot_be_read_stores_no_zero_in_its_place()
+    {
+        var id = AddMeal(DateTimeOffset.UtcNow.AddHours(-3));
+        _upstream.Edit(id, t =>
+        {
+            t["insulin"] = "2,5";
+            t["carbs"] = 0;
+        });
+        AddRecentCarbs();
+
+        await ImportAsync();
+
+        var stored = await DosesAsync(id);
+        stored.Boluses.Should().BeEmpty();
+        stored.Carbs.Should().BeEmpty();
+    }
+
+    private string AddTrioOverride(DateTimeOffset start, int duration)
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, start, t =>
+        {
+            t["eventType"] = "Exercise";
+            t["enteredBy"] = "Trio";
+            t["notes"] = "Walk";
+            t["duration"] = duration;
+        });
+        return id;
+    }
+
+    [Theory]
+    [InlineData(43200)]
+    [InlineData(4315)]
+    [Trait("Compatibility", "TrioSync")]
+    public async Task Trio_replaces_an_override_under_a_new_id_at_the_original_start(int duration)
+    {
+        var start = DateTimeOffset.UtcNow.AddHours(-72);
+        var id = AddTrioOverride(start, duration);
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedNearAsync(start)).Should().ContainSingle().Which["duration"]!.GetValue<double>().Should().Be(duration);
+
+        await CatchUpAsync();
+        _upstream.Remove(id);
+        AddTrioOverride(start, 4290);
+        await CatchUpAsync();
+
+        (await ServedNearAsync(start)).Should().ContainSingle().Which["duration"]!.GetValue<double>().Should().Be(4290);
+        _upstream.Writes.Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("Compatibility", "TrioSync")]
+    public async Task An_unreliable_lookup_leaves_the_original_until_the_replacement_is_confirmed()
+    {
+        const int duration = 4315;
+        var start = DateTimeOffset.UtcNow.AddHours(-72);
+        var id = AddTrioOverride(start, duration);
+        var canary = AddRecentCarbs();
+        await ImportAsync();
+        _upstream.Remove(id);
+        AddTrioOverride(start, 4200);
+        _upstream.FindsNothing = query => query.Contains(canary);
+        await CatchUpAsync();
+        (await ServedNearAsync(start)).Should().ContainSingle().Which["duration"]!.GetValue<double>().Should().Be(duration);
+
+        _upstream.FindsNothing = null;
+        await CatchUpAsync();
+        (await ServedNearAsync(start)).Should().ContainSingle().Which["duration"]!.GetValue<double>().Should().Be(4200);
+        _upstream.Writes.Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("Compatibility", "TrioSync")]
+    public async Task A_sync_between_Trio_delete_and_repost_checks_the_original_start_again()
+    {
+        var id = AddTrioOverride(_started, 43200);
+        AddRecentCarbs();
+        await ImportAsync();
+        await CatchUpAsync();
+        _upstream.Remove(id);
+        AddCarbs(_started);
+        AddTrioOverride(_started.AddSeconds(1), 60);
+        await CatchUpAsync();
+        (await ServedAtStartAsync()).Should().BeEmpty();
+
+        AddTrioOverride(_started, 4200);
+        await CatchUpAsync();
+        (await ServedAtStartAsync()).Should().ContainSingle().Which["duration"]!.GetValue<double>().Should().Be(4200);
+        _upstream.Writes.Should().BeEmpty();
+    }
+
+    [Fact]
+    [Trait("Compatibility", "TrioSync")]
+    public async Task A_ranged_reimport_repairs_a_Trio_override_stored_without_duration()
+    {
+        var id = AddTrioOverride(_started, 0);
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedAtStartAsync()).Should().ContainSingle().Which["duration"]!.GetValue<double>().Should().Be(0);
+
+        _upstream.Edit(id, t => t["duration"] = 45);
+        await ImportAsync();
+        (await ServedAtStartAsync()).Should().ContainSingle().Which["duration"]!.GetValue<double>().Should().Be(45);
+    }
+
+    [Fact]
+    public async Task An_override_ended_upstream_days_after_it_began_is_served_with_its_duration()
+    {
+        var id = AddOverride();
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedAtStartAsync()).Should().ContainSingle().Which["durationType"]!.GetValue<string>().Should().Be("indefinite");
+
+        _upstream.Edit(id, Ended);
+        await CatchUpAsync();
+
+        _upstream.IdReads.Should().Contain(read => read.Contains($"find[_id][$in][0]={id}"));
+        var served = (await ServedAtStartAsync()).Should().ContainSingle().Subject;
+        served["eventType"]!.GetValue<string>().Should().Be("Temporary Override");
+        served["duration"]!.GetValue<double>().Should().BeApproximately(4320, 0.001);
+        served.ContainsKey("durationType").Should().BeFalse();
+
+        var reads = _upstream.IdReads.Count();
+        await CatchUpAsync();
+        _upstream.IdReads.Should().HaveCount(reads, "an override with a duration is no longer open");
+    }
+
+    /// <summary>
+    /// An indefinite override a later one replaced: the store closes its span at the next one's start,
+    /// but serves it as indefinite until the source gives it a duration.
+    /// </summary>
+    [Fact]
+    public async Task An_override_a_later_one_replaced_is_served_with_the_duration_it_is_given()
+    {
+        var id = AddOverride();
+        _upstream.Add(MongoObjectId.NewObjectId(), _started.AddHours(2), Indefinite);
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedAtStartAsync()).Should().ContainSingle().Which["durationType"]!.GetValue<string>().Should().Be("indefinite");
+
+        _upstream.Edit(id, t =>
+        {
+            t.Remove("durationType");
+            t["duration"] = 120;
+        });
+        await CatchUpAsync();
+
+        var served = (await ServedAtStartAsync()).Should().ContainSingle().Subject;
+        served["duration"]!.GetValue<double>().Should().BeApproximately(120, 0.001);
+        served.ContainsKey("durationType").Should().BeFalse();
+    }
+
+    /// <summary>
+    /// More open overrides than one sync reads. The next sync goes on from the position the last one
+    /// kept, through a start two of them share, so the store's order and the position read back from
+    /// the connector state agree to the tick.
+    /// </summary>
+    [Fact]
+    public async Task Open_overrides_past_one_sync_are_read_by_the_next_from_where_it_stopped()
+    {
+        const int perSync = NightscoutConnectorServiceBase<NightscoutConnectorConfiguration>.OpenSpansPerSync;
+        var ids = Enumerable.Range(0, perSync + 2).Select(i => $"6a0000000000000000{i:x6}").ToList();
+        for (var i = 0; i < ids.Count; i++)
+            _upstream.Add(ids[i], _started.AddMinutes(i == perSync ? perSync - 1 : i), Indefinite);
+        AddRecentCarbs();
+        await ImportAsync();
+
+        await CatchUpAsync();
+        var first = _upstream.IdReads.Should().ContainSingle().Subject;
+        await CatchUpAsync();
+        var second = _upstream.IdReads.Skip(1).Should().ContainSingle().Subject;
+
+        ids.Take(perSync).Should().OnlyContain(id => first.Contains(id));
+        ids.Skip(perSync).Should().OnlyContain(id => !first.Contains(id));
+        second.Should().Contain($"find[_id][$in][0]={ids[perSync]}").And.Contain($"find[_id][$in][1]={ids[perSync + 1]}");
+        second.Should().NotContain("[$in][2]");
+        _state.Vendor.Should().NotContainKey("OpenSpansRecheckedThrough", "the newest were read");
+    }
+
+    [Fact]
+    public async Task The_store_says_which_open_spans_have_no_end_yet()
+    {
+        var replaced = AddOverride();
+        var running = MongoObjectId.NewObjectId();
+        _upstream.Add(running, _started.AddHours(2), Indefinite);
+        AddRecentCarbs();
+        await ImportAsync();
+
+        await using var scope = OpenScope();
+        var open = await scope.ServiceProvider.GetRequiredService<IConnectorPublisher>().Treatments
+            .GetOpenSpanTreatmentsAsync("nightscout-connector", null, 10, CancellationToken.None);
+
+        open.Select(span => (span.LegacyId, span.Running)).Should().Equal((replaced, false), (running, true));
+    }
+
+    [Fact]
+    public async Task An_override_the_source_marked_invalid_is_no_longer_served()
+    {
+        var id = AddOverride();
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedAtStartAsync()).Should().ContainSingle();
+
+        _upstream.Edit(id, t => t["isValid"] = false);
+        await CatchUpAsync();
+
+        (await ServedAtStartAsync()).Should().BeEmpty();
+    }
+
+    private string AddOfType(string eventType, DateTimeOffset at)
+    {
+        var id = MongoObjectId.NewObjectId();
+        _upstream.Add(id, at, t =>
+        {
+            t["eventType"] = eventType;
+            t["enteredBy"] = "AndroidAPS";
+            switch (eventType)
+            {
+                case "Correction Bolus":
+                    t["insulin"] = 2;
+                    break;
+                case "Meal Bolus":
+                    t["insulin"] = 2;
+                    t["carbs"] = 30;
+                    break;
+                case "Carb Correction":
+                    t["carbs"] = 30;
+                    break;
+                case "Temp Basal":
+                    t["absolute"] = 0.8;
+                    t["duration"] = 30;
+                    break;
+                case "Temporary Target":
+                    t["targetTop"] = 140;
+                    t["targetBottom"] = 140;
+                    t["units"] = "mg/dl";
+                    t["duration"] = 45;
+                    break;
+                case "Profile Switch":
+                    t["profile"] = "Default";
+                    t["duration"] = 45;
+                    break;
+                case "Temporary Override" or "Exercise":
+                    t["duration"] = 45;
+                    break;
+            }
+        });
+        return id;
+    }
+
+    private sealed record StoredRow(Guid Id, DateTime? DeletedAt);
+
+    /// <summary>Every row stored under <paramref name="id"/>, deleted ones included, less the suspension a pump event opened.</summary>
+    private async Task<List<StoredRow>> RowsAsync(string id)
+    {
+        await using var db = Fixture.CreateDbContext(Fixture.TenantId);
+        var rows = new List<StoredRow>();
+        async Task ReadAsync<T>(IQueryable<T> table) where T : class, ILegacyIdentified =>
+            rows.AddRange(await table.IgnoreQueryFilters().AsNoTracking()
+                .Where(r => r.TenantId == Fixture.TenantId && r.LegacyId == id)
+                .Select(r => new StoredRow(r.Id, r.DeletedAt))
+                .ToListAsync());
+
+        await ReadAsync(db.Boluses);
+        await ReadAsync(db.CarbIntakes);
+        await ReadAsync(db.TempBasals);
+        await ReadAsync(db.DeviceEvents);
+        await ReadAsync(db.ProfileActivations);
+        await ReadAsync(db.StateSpans.Where(s => s.Category != nameof(StateSpanCategory.PumpMode)));
+        return [.. rows.OrderBy(r => r.Id)];
+    }
+
+    private async Task CatchUpInFullAsync()
+    {
+        _state.Resume.Remove("TreatmentsFullReconcile");
+        await CatchUpAsync();
+    }
+
+    /// <summary>
+    /// The edit changes nothing but <c>isValid</c>, on a treatment the crawl does not read again. A span with a
+    /// duration is not one of the open spans, which are read by id.
+    /// </summary>
+    [Theory]
+    [InlineData("Correction Bolus")]
+    [InlineData("Meal Bolus")]
+    [InlineData("Carb Correction")]
+    [InlineData("Temp Basal")]
+    [InlineData("Temporary Target")]
+    [InlineData("Temporary Override")]
+    [InlineData("Exercise")]
+    [InlineData("Profile Switch")]
+    [InlineData("Pump Suspend")]
+    [InlineData("Pump Resume")]
+    public async Task A_treatment_the_source_marked_invalid_is_deleted_and_not_written_again(string eventType)
+    {
+        var at = DateTimeOffset.UtcNow.AddHours(-3);
+        var id = AddOfType(eventType, at);
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedNearAsync(at)).Should().ContainSingle();
+
+        _upstream.Edit(id, t => t["isValid"] = false);
+        await CatchUpInFullAsync();
+
+        (await ServedNearAsync(at)).Should().BeEmpty();
+        var deleted = await RowsAsync(id);
+        deleted.Should().NotBeEmpty().And.OnlyContain(r => r.DeletedAt != null);
+
+        await CatchUpInFullAsync();
+        (await RowsAsync(id)).Should().Equal(deleted);
+    }
+
+    [Theory]
+    [InlineData("Correction Bolus")]
+    [InlineData("Temp Basal")]
+    [InlineData("Temporary Target")]
+    [InlineData("Profile Switch")]
+    [InlineData("Pump Suspend")]
+    [InlineData("Pump Resume")]
+    public async Task A_treatment_the_source_marks_valid_again_comes_back(string eventType)
+    {
+        var at = DateTimeOffset.UtcNow.AddHours(-3);
+        var id = AddOfType(eventType, at);
+        AddRecentCarbs();
+        await ImportAsync();
+        _upstream.Edit(id, t => t["isValid"] = false);
+        await CatchUpInFullAsync();
+        (await ServedNearAsync(at)).Should().BeEmpty();
+
+        _upstream.Edit(id, t => t["isValid"] = true);
+        await CatchUpInFullAsync();
+
+        (await ServedNearAsync(at)).Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task An_override_gone_from_the_source_is_no_longer_served()
+    {
+        var id = AddOverride();
+        AddRecentCarbs();
+        await ImportAsync();
+        (await ServedAtStartAsync()).Should().ContainSingle();
+
+        _upstream.Remove(id);
+        await CatchUpAsync();
+
+        (await ServedAtStartAsync()).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task An_override_the_user_deleted_stays_deleted_when_it_ends_upstream()
+    {
+        var id = AddOverride();
+        AddRecentCarbs();
+        await ImportAsync();
+        (await AuthenticatedClient.DeleteAsync($"/api/v1/treatments/{id}")).IsSuccessStatusCode.Should().BeTrue();
+        (await ServedAtStartAsync()).Should().BeEmpty();
+
+        _upstream.Edit(id, Ended);
+        await CatchUpAsync();
+
+        _upstream.IdReads.Should().BeEmpty("a deleted override is not open");
+        (await ServedAtStartAsync()).Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// The user's own override, as write-back left it upstream on 15.0.7 and later: under a
+    /// <c>_id</c> the upstream minted, with the override's key as <c>identifier</c>. Its import is
+    /// recognised as the echo and stores nothing, so the connector holds no open span for it, and an
+    /// end given to the copy upstream is not read back as a second override.
+    /// </summary>
+    [Fact]
+    public async Task An_override_written_back_is_not_stored_again_when_its_copy_ends_upstream()
+    {
+        var key = MongoObjectId.NewObjectId();
+        var created = _started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+        (await AuthenticatedClient.PostAsJsonAsync("/api/v1/treatments", new[]
+        {
+            new { _id = key, eventType = "Temporary Override", created_at = created, durationType = "indefinite", reason = "Exercise", enteredBy = "nocturne" },
+        })).IsSuccessStatusCode.Should().BeTrue();
+
+        var copy = MongoObjectId.NewObjectId();
+        _upstream.Add(copy, _started, t =>
+        {
+            Indefinite(t);
+            t["identifier"] = key;
+            t["reason"] = "Exercise";
+            t["enteredBy"] = "nocturne";
+        });
+        AddRecentCarbs();
+        await ImportAsync();
+
+        _upstream.Edit(copy, Ended);
+        await CatchUpAsync();
+        await CatchUpAsync();
+
+        _upstream.IdReads.Should().NotContain(read => read.Contains(copy) || read.Contains(key),
+            "only the connector's own spans are read again");
+        var served = (await ServedAtStartAsync()).Should().ContainSingle().Subject;
+        served["reason"]!.GetValue<string>().Should().Be("Exercise");
+        served["durationType"]!.GetValue<string>().Should().Be("indefinite");
+    }
+}

@@ -1,0 +1,754 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
+using Moq;
+using Nocturne.Connectors.Core.Interfaces;
+using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Core.Services;
+using Nocturne.Connectors.MyLife.Configurations;
+using Nocturne.Connectors.MyLife.Mappers.Constants;
+using Nocturne.Connectors.MyLife.Models;
+using Nocturne.Connectors.MyLife.Services;
+using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+using Nocturne.Tests.Shared.Connectors;
+using Nocturne.Tests.Shared.Logging;
+using Xunit;
+
+namespace Nocturne.Connectors.MyLife.Tests.Services;
+
+/// <summary>
+/// What a <see cref="SyncRequest"/>'s window means to the MyLife connector. MyLife streams the
+/// source a calendar month at a time and filters each month by a per-family bound, so both the
+/// fetched window and the family bounds have to answer the request.
+/// </summary>
+public class MyLifeConnectorServiceSyncWindowTests
+{
+    private static readonly DateTime GlucoseWatermark = new(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+    private static readonly DateTime TreatmentWatermark = new(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>Overlap the shared catch-up calculation subtracts to absorb clock drift.</summary>
+    private static readonly TimeSpan CatchUpOverlap = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// A background cycle carries the glucose watermark as its <c>from</c>. Treatments that fell
+    /// behind — one cycle's publish failed while glucose succeeded — sit below that bound, and
+    /// answering the run from it strands them there: every later cycle carries an even newer
+    /// glucose watermark, so the gap is never crawled again.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_WhenTreatmentsFellBehindGlucose_ResumesFromTheTreatmentWatermark()
+    {
+        var strandedBolus = new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(BolusAt(strandedBolus));
+
+        var result = await fixture.RunAsync(new SyncRequest
+        {
+            From = GlucoseWatermark,
+            To = null,
+            DataTypes = [SyncDataType.Glucose, SyncDataType.Boluses],
+        });
+
+        result.Success.Should().BeTrue();
+        fixture.Sync.Since.Should().Be(TreatmentWatermark - CatchUpOverlap,
+            "the month stream has to reach back to the family that fell behind");
+        fixture.Boluses.Should().ContainSingle().Which.Timestamp.Should().Be(strandedBolus,
+            "a treatment below the glucose bound is exactly the record the run owes the tenant");
+    }
+
+    /// <summary>
+    /// A caller's lower bound is never narrowed by a family's resume point: an explicit <c>from</c>
+    /// with no <c>to</c> is the shape an admin repairing a months-old gap sends, and answering it
+    /// from the watermark fetches nothing and reports the run as a success with a zero count.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_WhenGivenALowerBoundBelowTheResumePoint_HonoursTheCallersBound()
+    {
+        var askedFrom = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var repairedBolus = new DateTime(2026, 1, 20, 9, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(BolusAt(repairedBolus));
+
+        var result = await fixture.RunAsync(new SyncRequest
+        {
+            From = askedFrom,
+            To = null,
+            DataTypes = [SyncDataType.Boluses],
+        });
+
+        result.Success.Should().BeTrue();
+        fixture.Sync.Since.Should().Be(askedFrom, "the caller asked for this lower bound");
+        fixture.Boluses.Should().ContainSingle().Which.Timestamp.Should().Be(repairedBolus);
+    }
+
+    /// <summary>
+    /// An explicit range is answered as asked, resume points and all: it is the shape a manual
+    /// re-import of one window sends, and a bound widened back to a watermark below it re-streams
+    /// every month in between.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_WhenGivenAnExplicitRange_AsksForItAsGiven()
+    {
+        var askedFrom = new DateTime(2026, 6, 10, 0, 0, 0, DateTimeKind.Utc);
+        var askedTo = new DateTime(2026, 6, 20, 0, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture();
+
+        await fixture.RunAsync(new SyncRequest
+        {
+            From = askedFrom,
+            To = askedTo,
+            DataTypes = [SyncDataType.Glucose, SyncDataType.Boluses],
+        });
+
+        fixture.Sync.Since.Should().Be(askedFrom);
+        fixture.Sync.Until.Should().Be(askedTo, "the caller bounded the range at both ends");
+    }
+
+    /// <summary>
+    /// A caller supplying no lower bound is not asking for everything: the tenant's own sync button
+    /// sends that shape, and each family still stands on its own resume point.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_WhenTheCallerSuppliesNoLowerBound_ResumesFromTheEarliestWatermark()
+    {
+        var fixture = new Fixture();
+
+        await fixture.RunAsync(new SyncRequest
+        {
+            From = null,
+            To = null,
+            DataTypes = [SyncDataType.Glucose, SyncDataType.Boluses],
+        });
+
+        fixture.Sync.Since.Should().Be(TreatmentWatermark - CatchUpOverlap);
+    }
+
+    /// <summary>
+    /// A range naming no lower bound is the reset-cursor shape, and it asks for everything the
+    /// source still holds — which for MyLife is its initial-sync floor. Answering it from the
+    /// resume point resets nothing: the resume point is what it is asking to reset.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_WhenAnExplicitRangeNamesNoLowerBound_CrawlsFromTheHistoryFloor()
+    {
+        // Both watermarks sit well inside the floor, so resuming from either is a different answer.
+        var fixture = new Fixture(
+            glucoseWatermark: DateTime.UtcNow.AddDays(-3),
+            treatmentWatermark: DateTime.UtcNow.AddDays(-5));
+
+        await fixture.RunAsync(new SyncRequest
+        {
+            From = null,
+            To = DateTime.UtcNow,
+            DataTypes = [SyncDataType.Glucose, SyncDataType.Boluses],
+        });
+
+        fixture.Sync.Since.Should().BeCloseTo(DateTime.UtcNow.AddMonths(-6), TimeSpan.FromMinutes(1));
+    }
+
+    /// <summary>
+    /// With no upper bound the range ends at the clock instant, and with no lower bound it reaches
+    /// back from that same instant to the history floor.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_WhenTheCallerNamesNoUpperBound_EndsAtTheClockInstant()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero));
+        var fixture = new Fixture(
+            GlucoseWatermark,
+            TreatmentWatermark,
+            clock);
+
+        await fixture.RunAsync(new SyncRequest
+        {
+            From = null,
+            To = null,
+            DataTypes = [SyncDataType.Glucose, SyncDataType.Boluses],
+        });
+
+        fixture.Sync.Until.Should().Be(clock.GetUtcNow().UtcDateTime);
+    }
+
+    [Theory]
+    [MemberData(nameof(NoLowerBound.Shapes), MemberType = typeof(NoLowerBound))]
+    public async Task SyncDataAsync_WhenAWindowNamesNoLowerBound_CrawlsFromSixMonthsBeforeTheClockInstant(string shape)
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero));
+        var fixture = new Fixture(
+            clock.GetUtcNow().UtcDateTime.AddDays(-3),
+            clock.GetUtcNow().UtcDateTime.AddDays(-5),
+            clock);
+
+        await fixture.RunAsync(NoLowerBound.Request(
+            shape, clock.GetUtcNow().UtcDateTime, [SyncDataType.Glucose, SyncDataType.Boluses]));
+
+        fixture.Sync.Since.Should().Be(clock.GetUtcNow().UtcDateTime.AddMonths(-6));
+    }
+
+    /// <summary>
+    /// MyLife gates its temp basals as state spans, so the sync card counts them there and a tenant
+    /// who switched state spans off gets none published.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_CountsTempBasalsUnderStateSpans()
+    {
+        var fixture = new Fixture(TempBasalAt(new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc)));
+
+        var result = await fixture.RunAsync(new SyncRequest
+        {
+            From = TreatmentWatermark,
+            DataTypes = [SyncDataType.StateSpans],
+        });
+
+        fixture.TempBasals.Should().ContainSingle();
+        result.ItemsSynced.Should().Equal(new Dictionary<SyncDataType, int> { [SyncDataType.StateSpans] = 1 });
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_WithStateSpansSwitchedOff_PublishesNoTempBasals()
+    {
+        var fixture = new Fixture(TempBasalAt(new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc)));
+
+        var result = await fixture.RunAsync(new SyncRequest
+        {
+            From = TreatmentWatermark,
+            DataTypes = [SyncDataType.TempBasals],
+        });
+
+        fixture.TempBasals.Should().BeEmpty();
+        result.ItemsSynced.Should().NotContainKey(SyncDataType.TempBasals);
+    }
+
+    /// <summary>
+    /// The events are stored with an unknown rate, so they are not among the doses the sync says it left out. A
+    /// temp basal program named by its percentage is no fault.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_LogsTheBasalEventsWithNoReadableRateOnce_AndDoesNotCountThemAsLeftOut()
+    {
+        var at = new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            EventAt(MyLifeEventType.BasalRate, at, info: "{}"),
+            EventAt(MyLifeEventType.BasalRate, at.AddHours(1), info: "{\"BasalRate\":-1}"),
+            EventAt(MyLifeEventType.BasalRate, at.AddHours(2), info: "{\"BasalRate\":0}"),
+            EventAt(MyLifeEventType.TempBasal, at.AddHours(3), info: "{\"Percentage\":150,\"Minutes\":30}"));
+
+        var result = await fixture.RunAsync(new SyncRequest
+        {
+            From = TreatmentWatermark,
+            DataTypes = [SyncDataType.StateSpans],
+        });
+
+        fixture.TempBasals.Select(b => b.Rate).Should().Equal(null, null, 0.0, null);
+        fixture.Logger.Warnings.Should().ContainSingle(message => message.Contains("2 basal events", StringComparison.Ordinal));
+        result.DosesUnreadable.Should().Be(0);
+        result.ItemsUnreadable.Should().Be(0);
+    }
+
+    /// <summary>
+    /// A cycle reads the whole month but publishes only what is new, so the program that a new rate belongs to is
+    /// usually among the events it does not publish.
+    /// </summary>
+    [Fact]
+    public async Task SyncDataAsync_ARateOfAProgramFromBeforeTheWindow_IsManual()
+    {
+        var at = new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            EventAt(MyLifeEventType.BasalRate, at.AddHours(-3), info: "{\"BasalRate\":0.8}"),
+            EventAt(MyLifeEventType.TempBasal, at.AddHours(-1), info: "{\"Percentage\":50,\"Minutes\":120}"),
+            EventAt(MyLifeEventType.BasalRate, at, info: "{\"BasalRate\":0.6}"));
+
+        await fixture.RunAsync(new SyncRequest
+        {
+            From = at.AddMinutes(-5),
+            To = at.AddMinutes(5),
+            DataTypes = [SyncDataType.StateSpans],
+        });
+
+        var published = fixture.TempBasals.Should().ContainSingle().Subject;
+        published.Rate.Should().Be(0.6);
+        published.Origin.Should().Be(TempBasalOrigin.Manual);
+    }
+
+    [Theory]
+    [InlineData("0.6", TempBasalOrigin.Manual)]
+    [InlineData("0.8", TempBasalOrigin.Scheduled)]
+    public async Task SyncDataAsync_ARateOfAProgramFromTheMonthBefore_IsReadAgainstThatMonth(
+        string rate, TempBasalOrigin expected)
+    {
+        var monthStart = new DateTime(2026, 4, 1, 0, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            EventAt(MyLifeEventType.BasalRate, monthStart.AddHours(-30), info: "{\"BasalRate\":0.8}"),
+            EventAt(MyLifeEventType.TempBasal, monthStart.AddHours(-2), info: "{\"Percentage\":50,\"Minutes\":240}"),
+            EventAt(MyLifeEventType.Alert, monthStart.AddMinutes(-10), info: "Low reservoir"),
+            EventAt(MyLifeEventType.BasalRate, monthStart.AddHours(1), info: $$"""{"BasalRate":{{rate}}}"""));
+
+        await fixture.RunAsync(new SyncRequest
+        {
+            From = TreatmentWatermark,
+            DataTypes = [SyncDataType.StateSpans],
+        });
+
+        fixture.TempBasals.Should().HaveCount(3, "a month's context is not published again");
+        fixture.TempBasals[^1].Origin.Should().Be(expected);
+    }
+
+    private static readonly SyncDataType[] MealTypes = [SyncDataType.Boluses, SyncDataType.CarbIntake];
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    public async Task SyncDataAsync_CountsABolusWithNoReadableAmount_WhenItStoresBoluses(bool boluses, int expected)
+    {
+        var at = new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(EventAt(MyLifeEventType.BolusNormal, at, info: "{\"AmountOfBolus\":\"1.234,5\"}"), BolusAt(at.AddHours(1)));
+
+        var result = await fixture.RunAsync(new SyncRequest
+        {
+            From = TreatmentWatermark,
+            DataTypes = boluses ? [.. MealTypes] : [SyncDataType.CarbIntake],
+        });
+
+        result.DosesUnreadable.Should().Be(expected);
+        fixture.Logger.Warnings.Count(message => message.Contains("Left out 1 boluses", StringComparison.Ordinal))
+            .Should().Be(expected);
+        result.Success.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// The bolus is stored with its month before the entry of the next one is read, so it cannot take the entry's
+    /// carbs. Carbs it names itself are stored with it, and the entry repeats them.
+    /// </summary>
+    [Theory]
+    [InlineData("{\"AmountOfBolus\":2.5}", 30)]
+    [InlineData("{\"AmountOfBolus\":2.5,\"CalcCarbs\":25}", 25)]
+    public async Task SyncDataAsync_CarbsBesideABolusOfTheMonthBefore_AreStoredOnce(string bolus, double grams)
+    {
+        var monthStart = new DateTime(2026, 4, 1, 0, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            EventAt(MyLifeEventType.BolusNormal, monthStart.AddSeconds(-30), info: bolus),
+            EventAt(MyLifeEventType.CarbCorrection, monthStart.AddSeconds(30), "30"));
+
+        await fixture.RunAsync(new SyncRequest { From = TreatmentWatermark, DataTypes = [.. MealTypes] });
+
+        fixture.CarbIntakes.Should().ContainSingle().Which.Carbs.Should().Be(grams);
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_ACarbEntryOfTheMonthBefore_IsNotStoredAgainWithABolus()
+    {
+        var monthStart = new DateTime(2026, 4, 1, 0, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            EventAt(MyLifeEventType.CarbCorrection, monthStart.AddSeconds(-30), "30"), BolusAt(monthStart.AddSeconds(30)));
+
+        await fixture.RunAsync(new SyncRequest { From = TreatmentWatermark, DataTypes = [.. MealTypes] });
+
+        fixture.CarbIntakes.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_ARateOfTheMonthBefore_StillCoversTheAmounts()
+    {
+        var monthStart = new DateTime(2026, 4, 1, 0, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            EventAt(MyLifeEventType.BasalRate, monthStart.AddHours(-2), info: "{\"BasalRate\":0.8}"),
+            EventAt(MyLifeEventType.Alert, monthStart.AddMinutes(-10), info: "Low reservoir"),
+            EventAt(MyLifeEventType.Basal, monthStart.AddHours(1), "0.5"),
+            EventAt(MyLifeEventType.Basal, monthStart.AddHours(23), "0.6"));
+
+        await fixture.RunAsync(new SyncRequest { From = TreatmentWatermark, DataTypes = [SyncDataType.StateSpans] });
+
+        fixture.TempBasals.Select(b => b.Rate).Should().Equal(0.8, 0.6);
+    }
+
+    [Theory]
+    [InlineData("0.6", TempBasalOrigin.Manual)]
+    [InlineData("0.8", TempBasalOrigin.Scheduled)]
+    public async Task SyncDataAsync_AnAmountOfAProgramFromTheMonthBefore_IsReadAgainstThatMonth(
+        string amount, TempBasalOrigin expected)
+    {
+        var monthStart = new DateTime(2026, 4, 1, 0, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            EventAt(MyLifeEventType.Basal, monthStart.AddHours(-30), "0.8"),
+            EventAt(MyLifeEventType.TempBasal, monthStart.AddHours(-2), info: "{\"Percentage\":50,\"Minutes\":240}"),
+            EventAt(MyLifeEventType.Alert, monthStart.AddMinutes(-10), info: "Low reservoir"),
+            EventAt(MyLifeEventType.Basal, monthStart.AddHours(1), amount));
+
+        await fixture.RunAsync(new SyncRequest { From = TreatmentWatermark, DataTypes = [SyncDataType.StateSpans] });
+
+        fixture.TempBasals[^1].Origin.Should().Be(expected);
+    }
+
+    /// <summary>A program can start in the month before the window, so that month is read on the first day of the next.</summary>
+    [Theory]
+    [InlineData(SyncDataType.StateSpans, -1)]
+    [InlineData(SyncDataType.Boluses, 0)]
+    public async Task SyncDataAsync_ReadsADayMoreForTheBasalContext(SyncDataType type, int days)
+    {
+        var from = new DateTime(2026, 4, 1, 1, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(TempBasalAt(from.AddHours(-3)));
+
+        await fixture.RunAsync(new SyncRequest { From = from, To = from.AddHours(1), DataTypes = [type] });
+
+        fixture.Sync.Since.Should().Be(from.AddDays(days));
+        fixture.TempBasals.Should().BeEmpty("the context is not published");
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_ABasalProgramThatCannotBeRead_IsNamedAndKeepsItsStoredVersion()
+    {
+        var fixture = new Fixture();
+        fixture.Readouts.Add(new MyLifePumpSettingsReadout
+        {
+            Id = "readout-1",
+            UploadDateTime = new DateTimeOffset(TreatmentWatermark).ToUnixTimeMilliseconds() * 10_000,
+            ActiveBasalProgramName = "Day",
+            BasalPrograms =
+            [
+                new MyLifeBasalProgram
+                {
+                    BasalProgramName = "Day",
+                    BasalProgramEntries = [new MyLifeBasalProgramEntry { BasalRateUnitsPerHour = "x" }],
+                },
+            ],
+        });
+        fixture.Metadata
+            .Setup(m => m.GetStoredBasalSchedulesAsync(
+                DataSources.MyLifeConnector, It.Is<IReadOnlyCollection<string>>(names => names.Single() == "Day"),
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(
+            [
+                new BasalSchedule
+                {
+                    ProfileName = "Day",
+                    Timestamp = TreatmentWatermark.AddDays(-1),
+                    Entries = [new ScheduleEntry { TimeAsSeconds = 0, Value = 0.8 }],
+                },
+            ]);
+        var published = new List<Profile>();
+        fixture.Metadata
+            .Setup(m => m.PublishProfilesAsync(
+                It.IsAny<IEnumerable<Profile>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<Profile>, string, WriteOrigin, CancellationToken>((profiles, _, _, _) => published.AddRange(profiles))
+            .ReturnsAsync(true);
+
+        var result = await fixture.RunAsync(new SyncRequest { From = TreatmentWatermark, DataTypes = [SyncDataType.Profiles] });
+
+        result.UnreadableBasalPrograms.Should().Equal(new UnreadableBasalProgram("Day", true));
+        published.Should().ContainSingle().Which.Store["Day"].Basal!.Select(entry => entry.Value).Should().Equal(0.8);
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_WhenTheStoredVersionsCannotBeRead_SendsNoProfile()
+    {
+        var fixture = new Fixture();
+        fixture.Readouts.Add(new MyLifePumpSettingsReadout
+        {
+            Id = "readout-1",
+            BasalPrograms =
+            [
+                new MyLifeBasalProgram
+                {
+                    BasalProgramName = "Day",
+                    BasalProgramEntries = [new MyLifeBasalProgramEntry { BasalRateUnitsPerHour = "x" }],
+                },
+            ],
+        });
+        fixture.Metadata
+            .Setup(m => m.GetStoredBasalSchedulesAsync(
+                It.IsAny<string>(), It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("The store is down"));
+
+        var result = await fixture.RunAsync(new SyncRequest { From = TreatmentWatermark, DataTypes = [SyncDataType.Profiles] });
+
+        result.Success.Should().BeFalse();
+        fixture.Metadata.Verify(m => m.PublishProfilesAsync(
+            It.IsAny<IEnumerable<Profile>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public void AStoredConfigurationWithTheRemovedTempBasalSettings_StillLoads()
+    {
+        using var stored = JsonDocument.Parse(
+            """{"enableTempBasalConsolidation":true,"tempBasalConsolidationWindowMinutes":5,"enableMealCarbConsolidation":false}""");
+        var config = new MyLifeConnectorConfiguration();
+
+        ConnectorConfigurationBinder.ApplyJsonToConfig(stored, config);
+
+        config.EnableMealCarbConsolidation.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// A scheduled run streams from the family furthest behind. Once the first run has published
+    /// the stranded bolus, the second streams only from it, less the catch-up overlap
+    /// and the day of basal context.
+    /// </summary>
+    [Fact]
+    public async Task ScheduledSyncTwice_SecondRunStreamsOnlyFromTheFirstRunsNewestTreatment()
+    {
+        var strandedBolus = new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(BolusAt(strandedBolus));
+
+        (await fixture.RunScheduledAsync()).Success.Should().BeTrue();
+        var firstSince = fixture.Sync.Since;
+        (await fixture.RunScheduledAsync()).Success.Should().BeTrue();
+
+        firstSince.Should().Be(TreatmentWatermark - CatchUpOverlap - TempBasal.MaxDuration);
+        fixture.Sync.Since.Should().Be(strandedBolus - CatchUpOverlap - TempBasal.MaxDuration);
+    }
+
+    /// <summary>
+    /// On a scheduled run each family filters the one month stream at its own resume point. The
+    /// stream starts at the earlier of the two, so glucose behind treatments widens it, but a
+    /// treatment between the two points is older than the newest stored treatment and is not
+    /// published again.
+    /// </summary>
+    [Fact]
+    public async Task ScheduledRun_WhenGlucoseIsBehindTreatments_FiltersTreatmentsAtTheirOwnPoint()
+    {
+        var glucoseWatermark = new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+        var treatmentWatermark = new DateTime(2026, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+        var betweenThePoints = new DateTime(2026, 4, 15, 9, 0, 0, DateTimeKind.Utc);
+        var afterBoth = new DateTime(2026, 6, 15, 9, 0, 0, DateTimeKind.Utc);
+        var fixture = new Fixture(
+            glucoseWatermark, treatmentWatermark, null, null, BolusAt(betweenThePoints), BolusAt(afterBoth));
+
+        (await fixture.RunScheduledAsync()).Success.Should().BeTrue();
+
+        fixture.Sync.Since.Should().Be(glucoseWatermark - CatchUpOverlap,
+            "the stream still reaches back to the family furthest behind");
+        fixture.Boluses.Should().ContainSingle().Which.Timestamp.Should().Be(afterBoth);
+    }
+
+    [Fact]
+    public async Task SyncDataAsync_SecondSyncOfTheSameEvents_StoresNoNewRow()
+    {
+        var at = new DateTime(2026, 3, 15, 9, 0, 0, DateTimeKind.Utc);
+        var store = new StoringConnectorPublisher();
+        var fixture = new Fixture(
+            GlucoseWatermark, TreatmentWatermark, null, store,
+            new MyLifeEvent
+            {
+                EventTypeId = MyLifeEventType.Glucose,
+                EventDateTime = new DateTimeOffset(at).ToUnixTimeMilliseconds() * 10_000,
+                Value = "120",
+                PatientId = "patient-1",
+                DeviceId = "device-1",
+            },
+            BolusAt(at.AddMinutes(10)),
+            new MyLifeEvent
+            {
+                EventTypeId = MyLifeEventType.NeedlePriming,
+                EventDateTime = new DateTimeOffset(at.AddMinutes(20)).ToUnixTimeMilliseconds() * 10_000,
+                PatientId = "patient-1",
+                DeviceId = "device-1",
+            },
+            TempBasalAt(at.AddMinutes(30)),
+            EventAt(MyLifeEventType.CarbCorrection, at.AddMinutes(40), "30"),
+            EventAt(MyLifeEventType.ManualGlucose, at.AddMinutes(50), "95"),
+            EventAt(MyLifeEventType.Alert, at.AddMinutes(60), info: "Low reservoir"),
+            EventAt(
+                MyLifeEventType.BolusNormal, at.AddMinutes(70), "3",
+                "{\"AmountOfBolus\":3,\"BolusIsCalculated\":true,\"CalcCarbs\":40,\"CalcBG\":150,"
+                + "\"CalcIOB\":0.5,\"SuggestedMealBolus\":3}"));
+        fixture.Readouts.Add(new MyLifePumpSettingsReadout
+        {
+            Id = "readout-1",
+            DeviceSerialNumber = "SN-1",
+            ActiveBasalProgramName = "Day",
+            UploadDateTime = new DateTimeOffset(at).ToUnixTimeMilliseconds() * 10_000,
+            BasalPrograms =
+            [
+                new MyLifeBasalProgram
+                {
+                    BasalProgramName = "Day",
+                    BasalProgramEntries = [new MyLifeBasalProgramEntry { Hour = 0, Minute = 0, BasalRateUnitsPerHour = "0.8" }],
+                },
+            ],
+        });
+        var request = new SyncRequest
+        {
+            From = TreatmentWatermark,
+            DataTypes =
+            [
+                SyncDataType.Glucose, SyncDataType.Boluses, SyncDataType.DeviceEvents, SyncDataType.StateSpans,
+                SyncDataType.CarbIntake, SyncDataType.ManualBG, SyncDataType.BolusCalculations,
+                SyncDataType.Notes, SyncDataType.Profiles,
+            ],
+        };
+
+        (await fixture.RunAsync(request)).Success.Should().BeTrue();
+        var stored = store.Stored.Keys.ToList();
+        var offered = store.Offered;
+        (await fixture.RunAsync(request)).Success.Should().BeTrue();
+
+        stored.Select(k => k.Type).Distinct().Should().Contain(
+            [
+                nameof(SensorGlucose), nameof(Bolus), nameof(DeviceEvent), nameof(TempBasal), nameof(CarbIntake),
+                nameof(BGCheck), nameof(BolusCalculation), nameof(Note), nameof(ProfileActivation),
+            ]);
+        store.Offered.Should().BeEquivalentTo(offered.ToDictionary(o => o.Key, o => o.Value * 2));
+        store.Unkeyed.Should().BeEmpty();
+        store.Stored.Keys.Should().BeEquivalentTo(stored);
+    }
+
+    private static MyLifeEvent TempBasalAt(DateTime at) => new()
+    {
+        EventTypeId = MyLifeEventType.TempBasal,
+        EventDateTime = new DateTimeOffset(at).ToUnixTimeMilliseconds() * 10_000,
+        InformationFromDevice = "{\"ValueInUperH\": 1.5, \"Minutes\": 30}",
+        PatientId = "patient-1",
+        DeviceId = "device-1",
+    };
+
+    private static MyLifeEvent EventAt(MyLifeEventType type, DateTime at, string? value = null, string? info = null) => new()
+    {
+        EventTypeId = type,
+        EventDateTime = new DateTimeOffset(at).ToUnixTimeMilliseconds() * 10_000,
+        InformationFromDevice = info,
+        Value = value,
+        PatientId = "patient-1",
+        DeviceId = "device-1",
+    };
+
+    private static MyLifeEvent BolusAt(DateTime at) => new()
+    {
+        EventTypeId = MyLifeEventType.BolusNormal,
+        EventDateTime = new DateTimeOffset(at).ToUnixTimeMilliseconds() * 10_000,
+        InformationFromDevice = "{\"AmountOfBolus\":2.5}",
+        Value = "2.5",
+        PatientId = "patient-1",
+        DeviceId = "device-1",
+    };
+
+    /// <summary>
+    /// A MyLife sync whose month stream is stubbed: it records the window it was asked for and
+    /// serves the events under test whatever that window is, so the bounds the connector applies
+    /// to each family are what the assertions read.
+    /// </summary>
+    private sealed class Fixture
+    {
+        private readonly MyLifeConnectorService _service;
+
+        public RecordingSyncService Sync { get; private set; } = null!;
+
+        public ListLogger<MyLifeConnectorService> Logger { get; } = new();
+
+        public List<Bolus> Boluses { get; } = [];
+
+        public List<CarbIntake> CarbIntakes { get; } = [];
+
+        public List<MyLifePumpSettingsReadout> Readouts { get; } = [];
+
+        public List<TempBasal> TempBasals { get; } = [];
+
+        public Mock<IMetadataPublisher> Metadata { get; } = new();
+
+        public Fixture(params MyLifeEvent[] events)
+            : this(GlucoseWatermark, TreatmentWatermark, null, null, events)
+        {
+        }
+
+        public Fixture(
+            DateTime glucoseWatermark,
+            DateTime treatmentWatermark,
+            TimeProvider? clock = null,
+            IConnectorPublisher? store = null,
+            params MyLifeEvent[] events)
+        {
+            var treatments = new Mock<ITreatmentPublisher>();
+            treatments
+                .Setup(p => p.GetLatestTreatmentTimestampAsync(
+                    It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => Boluses.Count > 0 ? Boluses.Max(b => b.Timestamp) : treatmentWatermark);
+            treatments
+                .Setup(p => p.PublishBolusesAsync(
+                    It.IsAny<IEnumerable<Bolus>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(),
+                    It.IsAny<CancellationToken>()))
+                .Callback<IEnumerable<Bolus>, string, WriteOrigin, CancellationToken>(
+                    (records, _, _, _) => Boluses.AddRange(records))
+                .ReturnsAsync(true);
+            treatments
+                .Setup(p => p.PublishCarbIntakesAsync(
+                    It.IsAny<IEnumerable<CarbIntake>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(),
+                    It.IsAny<CancellationToken>()))
+                .Callback<IEnumerable<CarbIntake>, string, WriteOrigin, CancellationToken>(
+                    (records, _, _, _) => CarbIntakes.AddRange(records))
+                .ReturnsAsync(true);
+            treatments
+                .Setup(p => p.PublishTempBasalsAsync(
+                    It.IsAny<IEnumerable<TempBasal>>(), It.IsAny<string>(), It.IsAny<WriteOrigin>(),
+                    It.IsAny<CancellationToken>(), It.IsAny<IReadOnlySet<string>?>(), It.IsAny<bool>(),
+                    It.IsAny<Func<string, SourcePosition?>?>()))
+                .Callback<IEnumerable<TempBasal>, string, WriteOrigin, CancellationToken, IReadOnlySet<string>?, bool, Func<string, SourcePosition?>?>(
+                    (records, _, _, _, _, _, _) => TempBasals.AddRange(records))
+                .ReturnsAsync(true);
+
+            var glucose = new Mock<IGlucosePublisher>();
+            glucose
+                .Setup(p => p.GetLatestEntryTimestampAsync(
+                    It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(glucoseWatermark);
+
+            var publisher = new Mock<IConnectorPublisher>();
+            publisher.Setup(p => p.IsAvailable).Returns(true);
+            publisher.Setup(p => p.Glucose).Returns(glucose.Object);
+            publisher.Setup(p => p.Treatments).Returns(treatments.Object);
+            publisher.Setup(p => p.Device).Returns(Mock.Of<IDevicePublisher>());
+            publisher.Setup(p => p.Metadata).Returns(Metadata.Object);
+
+            var http = new HttpClient(new SoapStubHandler(loginSucceeds: true));
+            (_service, _, _) = MyLifeSyncHarness.BuildService(
+                http,
+                Guid.NewGuid(),
+                soapClient => Sync = new RecordingSyncService(soapClient, events, Readouts),
+                store ?? publisher.Object,
+                clock,
+                Logger);
+        }
+
+        private static MyLifeConnectorConfiguration Config() => new()
+        {
+            Username = "user@example.com",
+            Password = "secret",
+            PatientId = "patient-1",
+        };
+
+        public Task<SyncResult> RunAsync(SyncRequest request) =>
+            _service.SyncDataAsync(request, Config(), CancellationToken.None);
+
+        public Task<SyncResult> RunScheduledAsync() => _service.SyncDataAsync(Config(), CancellationToken.None);
+    }
+
+    private sealed class RecordingSyncService(
+        MyLifeSoapClient soapClient, IReadOnlyList<MyLifeEvent> events,
+        IReadOnlyList<MyLifePumpSettingsReadout> readouts)
+        : MyLifeSyncService(soapClient, NullLogger<MyLifeSyncService>.Instance)
+    {
+        public override Task<IReadOnlyList<MyLifePumpSettingsReadout>> FetchPumpSettingsAsync(
+            string serviceUrl, string authToken, string patientId, CancellationToken cancellationToken)
+            => Task.FromResult(readouts);
+
+        public DateTime Since { get; private set; }
+        public DateTime Until { get; private set; }
+
+        public override async IAsyncEnumerable<MyLifeMonthBatch> FetchEventsPerMonthAsync(
+            string serviceUrl, string authToken, string patientId, DateTime since, DateTime until,
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            Since = since;
+            Until = until;
+            await Task.CompletedTask;
+            var months = events
+                .GroupBy(e => DateTimeOffset.FromUnixTimeMilliseconds(e.EventDateTime / 10_000)
+                    .ToString("yyyyMM", CultureInfo.InvariantCulture))
+                .OrderBy(month => month.Key, StringComparer.Ordinal);
+            foreach (var month in months)
+                yield return new MyLifeMonthBatch(month.Key, [.. month]);
+        }
+    }
+}

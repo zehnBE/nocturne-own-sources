@@ -1,0 +1,25 @@
+generatorName: java
+outputDir: ./out
+# Overrides and the reason for each: sdk/java/templates/README.md.
+# Path is relative to the CI working directory (repo root).
+templateDir: sdk/java/templates
+globalProperties:
+  skipFormModel: true
+  # Generated test stubs assert nothing.
+  apiTests: false
+  modelTests: false
+additionalProperties:
+  groupId: org.nightscoutfoundation
+  artifactId: nocturne-java
+  artifactVersion: "0.1.0"
+  apiPackage: org.nightscoutfoundation.nocturne.api
+  modelPackage: org.nightscoutfoundation.nocturne.model
+  invokerPackage: org.nightscoutfoundation.nocturne
+  library: okhttp-gson
+  serializationLibrary: gson
+  sourceFolder: src/main/java
+  java8: false
+  dateLibrary: java8
+  openApiNullable: true
+  disallowAdditionalPropertiesIfNotPresent: false
+  enumUnknownDefaultCase: true

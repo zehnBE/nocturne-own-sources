@@ -1,0 +1,57 @@
+using FluentAssertions;
+using Nocturne.API.Tests.Infrastructure;
+using Xunit;
+
+namespace Nocturne.API.Tests.Middleware;
+
+/// <summary>
+/// Pins where the API is allowed to learn a caller's address from.
+/// </summary>
+/// <remarks>
+/// <see cref="Nocturne.API.Extensions.NocturneForwardedHeadersExtensions"/> resolves it from the right of
+/// <c>X-Forwarded-For</c>, where only a hop can write. Reading the raw header somewhere else takes
+/// the leftmost entry instead — the one a caller supplies — and no amount of care at the resolving
+/// site helps if a controller quietly prefers its own reading.
+/// </remarks>
+[Trait("Category", "Guard")]
+public class ClientAddressSourceCoverageTests
+{
+    [Fact]
+    public void NothingReadsTheForwardedForHeaderItself()
+    {
+        var readers = SourceFiles()
+            .Where(file => ReadsTheHeader(file.Text))
+            .Select(file => file.Path)
+            .ToList();
+
+        readers.Should().BeEmpty(
+            "an address read straight from the header is the entry a caller chose, which then "
+            + "reaches audit rows and rate-limit partitions");
+    }
+
+    [Fact]
+    public void TheScan_ReachesTheApiSources()
+    {
+        var files = SourceFiles();
+
+        files.Should().HaveCountGreaterThan(200,
+            "a scan that found nothing would pass while guarding nothing");
+        files.Should().Contain(file => file.Path.EndsWith("/Program.cs", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheDetector_RecognisesTheReadItForbids()
+    {
+        ReadsTheHeader("""var forwarded = context.Request.Headers["X-Forwarded-For"].FirstOrDefault();""")
+            .Should().BeTrue();
+        ReadsTheHeader("""Request.Headers["x-forwarded-for"].FirstOrDefault()?.Split(',')[0]""")
+            .Should().BeTrue();
+        ReadsTheHeader("""/// resolved from the right of <c>X-Forwarded-For</c>.""")
+            .Should().BeFalse("naming the header in prose is not reading it");
+    }
+
+    private static bool ReadsTheHeader(string text) =>
+        text.Contains("""Headers["X-Forwarded-For"]""", StringComparison.OrdinalIgnoreCase);
+
+    private static List<SourceFile> SourceFiles() => [.. RepoSources.Under("src/API/Nocturne.API")];
+}

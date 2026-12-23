@@ -1,0 +1,72 @@
+using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
+using Nocturne.Core.Constants;
+using Nocturne.Core.Models;
+
+namespace Nocturne.Infrastructure.Data.Entities;
+
+/// <summary>
+/// PostgreSQL entity for TrackerNotificationThreshold
+/// Represents a notification threshold for a tracker definition
+/// Multiple thresholds can be defined per definition, supporting multiple notifications per urgency level
+/// </summary>
+[Table("tracker_notification_thresholds")]
+public class TrackerNotificationThresholdEntity : ITenantScoped
+{
+    /// <summary>
+    /// Identifier of the tenant this notification threshold belongs to.
+    /// </summary>
+    [Column("tenant_id")]
+    public Guid TenantId { get; set; }
+
+    /// <summary>
+    /// Primary key
+    /// </summary>
+    [Key]
+    public Guid Id { get; set; }
+
+    /// <summary>
+    /// Foreign key to the tracker definition
+    /// </summary>
+    [Column("tracker_definition_id")]
+    public Guid TrackerDefinitionId { get; set; }
+
+    /// <summary>
+    /// Urgency level of the notification
+    /// </summary>
+    [Column("urgency")]
+    public NotificationUrgency Urgency { get; set; } = NotificationUrgency.Info;
+
+    /// <summary>
+    /// Hours after tracker start to trigger this notification
+    /// </summary>
+    [Column("hours")]
+    public int Hours { get; set; }
+
+    /// <summary>
+    /// Optional description shown when this threshold is triggered
+    /// </summary>
+    [Column("description")]
+    [MaxLength(ColumnLengths.TrackerNotificationThreshold.Description)]
+    public string? Description { get; set; }
+
+    /// <summary>
+    /// Display order for multiple thresholds (lower = first)
+    /// </summary>
+    [Column("display_order")]
+    public int DisplayOrder { get; set; }
+
+    /// <summary>
+    /// The managed alert rule synthesised from this threshold (condition
+    /// <c>tracker_age</c>, delivered through the alert engine's channel pipeline).
+    /// Null until the sync service has run; SET NULL on rule deletion so a lost rule
+    /// is re-synthesised by the startup backfill.
+    /// </summary>
+    [Column("alert_rule_id")]
+    public Guid? AlertRuleId { get; set; }
+
+    /// <summary>
+    /// Navigation property to the parent tracker definition
+    /// </summary>
+    public virtual TrackerDefinitionEntity? Definition { get; set; }
+}

@@ -1,0 +1,462 @@
+using System.Globalization;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Nocturne.API.Attributes;
+using Nocturne.API.Configuration;
+using Nocturne.API.Extensions;
+using Nocturne.API.Helpers;
+using Nocturne.API.Authorization;
+using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Queries;
+using Nocturne.Core.Contracts.Repositories;
+using Nocturne.Core.Contracts.Treatments;
+
+namespace Nocturne.API.Controllers.V1;
+
+/// <summary>
+/// Nightscout food: food records and quick picks. A client can list, read, create, update and delete food records.
+/// </summary>
+/// <remarks>
+/// Implements the /api/v1/food/* endpoints from the legacy JavaScript implementation.
+/// </remarks>
+/// <seealso cref="IFoodRepository"/>
+/// <seealso cref="IFoodService"/>
+[ApiController]
+[Tags("V1")]
+[Route("api/v1/[controller]")]
+[Authorize(Policy = PolicyNames.HasPermissions)]
+[ErrorEnvelope]
+public class FoodController : ControllerBase
+{
+    private readonly IFoodRepository _foodRepository;
+    private readonly IFoodService _foodService;
+    private readonly IDocumentProcessingService _documentProcessingService;
+    private readonly ILogger<FoodController> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of <see cref="FoodController"/>.
+    /// </summary>
+    /// <param name="foodRepository">Repository for reading food records.</param>
+    /// <param name="foodService">Service every food write goes through.</param>
+    /// <param name="documentProcessingService">The rule a replaced food's strings are sanitized by.</param>
+    /// <param name="logger">Logger instance.</param>
+    public FoodController(
+        IFoodRepository foodRepository,
+        IFoodService foodService,
+        IDocumentProcessingService documentProcessingService,
+        ILogger<FoodController> logger
+    )
+    {
+        _foodRepository = foodRepository;
+        _foodService = foodService;
+        _documentProcessingService = documentProcessingService;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Get all food records (both food and quickpick types)
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Array of food records ordered by name/position</returns>
+    [HttpGet]
+    [NightscoutEndpoint("/api/v1/food")]
+    [ProducesResponseType(typeof(Food[]), 200)]
+    [ProducesResponseType(500)]
+    [RequireScope(Scope.FoodRead)]
+    public async Task<ActionResult<Food[]>> GetFood(CancellationToken cancellationToken = default)
+    {
+        var foods = await _foodRepository.GetFoodAsync(cancellationToken);
+        var foodList = foods.ToList();
+
+        // Note: Nightscout V1 GET /api/v1/food DOES NOT support find query parameters
+        // It ignores any query parameters and returns all foods
+        // We match this behavior for parity
+
+        // Sort by created_at to ensure consistent ordering (Nightscout uses insertion order)
+        foodList = foodList.OrderBy(f => f.CreatedAt).ToList();
+
+        _logger.LogDebug("Successfully retrieved {Count} food records", foodList.Count);
+
+        // Set response headers for caching
+        Response.Headers["Cache-Control"] = "no-cache";
+        Response.Headers["Last-Modified"] = DateTimeOffset.UtcNow.ToString("R", CultureInfo.InvariantCulture);
+
+        return Ok(foodList.ToArray());
+    }
+
+    /// <summary>
+    /// Get regular food records only (type="food")
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Array of regular food records</returns>
+    [HttpGet("regular")]
+    [NightscoutEndpoint("/api/v1/food/regular")]
+    [ProducesResponseType(typeof(Food[]), 200)]
+    [ProducesResponseType(500)]
+    [RequireScope(Scope.FoodRead)]
+    public async Task<ActionResult<Food[]>> GetRegularFood(
+        CancellationToken cancellationToken = default
+    )
+    {
+        var foods = await _foodRepository.GetFoodByTypeAsync("food", cancellationToken);
+        var foodArray = foods.ToArray();
+
+        _logger.LogDebug(
+            "Successfully retrieved {Count} regular food records",
+            foodArray.Length
+        );
+
+        // Set response headers for caching
+        Response.Headers["Cache-Control"] = "no-cache";
+        Response.Headers["Last-Modified"] = DateTimeOffset.UtcNow.ToString("R", CultureInfo.InvariantCulture);
+
+        return Ok(foodArray);
+    }
+
+    /// <summary>
+    /// Get quickpick food records only (type="quickpick" and hidden="false")
+    /// Matches Nightscout's listquickpicks behavior which filters by hidden='false' and sorts by position
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Array of quickpick food records ordered by position</returns>
+    [HttpGet("quickpicks")]
+    [NightscoutEndpoint("/api/v1/food/quickpicks")]
+    [ProducesResponseType(typeof(Food[]), 200)]
+    [ProducesResponseType(500)]
+    [RequireScope(Scope.FoodRead)]
+    public async Task<ActionResult<Food[]>> GetQuickPickFood(
+        CancellationToken cancellationToken = default
+    )
+    {
+        var foods = await _foodRepository.GetFoodByTypeAsync("quickpick", cancellationToken);
+
+        // Nightscout's listquickpicks filters by hidden='false' (string in MongoDB)
+        // Since we use boolean Hidden, filter where Hidden == false
+        // Also sort by position ascending (Nightscout's sort({'position': 1}))
+        var foodArray = foods
+            .Where(f => !f.Hidden)
+            .OrderBy(f => f.Position)
+            .ToArray();
+
+        _logger.LogDebug(
+            "Successfully retrieved {Count} quickpick food records",
+            foodArray.Length
+        );
+
+        // Set response headers for caching
+        Response.Headers["Cache-Control"] = "no-cache";
+        Response.Headers["Last-Modified"] = DateTimeOffset.UtcNow.ToString("R", CultureInfo.InvariantCulture);
+
+        return Ok(foodArray);
+    }
+
+    /// <summary>
+    /// Get a specific food record by ID
+    /// </summary>
+    /// <param name="id">Food record ID</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>The food record with the specified ID</returns>
+    [HttpGet("{id}")]
+    [NightscoutEndpoint("/api/v1/food/:id")]
+    [ProducesResponseType(typeof(Food), 200)]
+    [ProducesResponseType(404)]
+    [ProducesResponseType(400)]
+    [ProducesResponseType(500)]
+    [RequireScope(Scope.FoodRead)]
+    public async Task<ActionResult<Food>> GetFoodById(
+        string id,
+        CancellationToken cancellationToken = default
+    )
+    {
+        _logger.LogDebug(
+            "Food by ID endpoint requested for ID: {Id} from {RemoteIpAddress}",
+            id,
+            HttpContext?.GetClientAddress() ?? "unknown"
+        );
+
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            _logger.LogWarning("Invalid food ID: {Id}", id);
+            return BadRequest("Food ID cannot be null or empty");
+        }
+
+        var food = await _foodRepository.GetFoodByIdAsync(id, cancellationToken);
+        if (food == null)
+        {
+            _logger.LogDebug("Food record not found with ID: {Id}", id);
+            return NotFound();
+        }
+
+        _logger.LogDebug("Successfully retrieved food record with ID: {Id}", id);
+
+        // Set response headers for caching
+        Response.Headers["Cache-Control"] = "no-cache";
+        Response.Headers["Last-Modified"] = DateTimeOffset.UtcNow.ToString("R", CultureInfo.InvariantCulture);
+
+        return Ok(food);
+    }
+
+    /// <summary>
+    /// Create new food records
+    /// </summary>
+    /// <param name="foods">Food records to create (can be single object or array)</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Created food records with assigned IDs</returns>
+    [HttpPost]
+    [Authorize]
+    [RequireScope(Scope.FoodReadWrite)]
+    [NightscoutEndpoint("/api/v1/food")]
+    [ProducesResponseType(typeof(Food[]), 201)]
+    [ProducesResponseType(400)]
+    [ProducesResponseType(500)]
+    public async Task<ActionResult<Food[]>> CreateFood(
+        [FromBody] JsonElement foods,
+        CancellationToken cancellationToken = default
+    )
+    {
+        try
+        {
+            var foodsToCreate = NightscoutJsonBody.ReadObjects<Food>(foods);
+            if (foodsToCreate is null)
+            {
+                _logger.LogWarning("Invalid JSON format for food records");
+                return BadRequest("Invalid JSON format. Expected object or array of food records.");
+            }
+
+            if (foodsToCreate.Count == 0)
+            {
+                _logger.LogWarning("No food records provided for creation");
+                return BadRequest("No food records provided");
+            }
+
+            // Validate and prepare food records
+            foreach (var food in foodsToCreate)
+            {
+                // Set default type if not provided
+                if (string.IsNullOrWhiteSpace(food.Type))
+                {
+                    food.Type = "food";
+                }
+
+                // Validate type
+                if (food.Type != "food" && food.Type != "quickpick")
+                {
+                    return BadRequest(
+                        $"Invalid food type: '{food.Type}'. Must be 'food' or 'quickpick'."
+                    );
+                }
+
+                // Nightscout V1 API does NOT reject missing name - it creates the record anyway
+                // This matches legacy Nightscout behavior
+
+                food.ApplyUnitAndGiDefaults();
+            }
+
+            var createdFoods = await _foodService.CreateFoodAsync(
+                foodsToCreate,
+                FoodWriteMode.Legacy,
+                cancellationToken
+            );
+            var resultArray = createdFoods.ToArray();
+
+            _logger.LogDebug("Successfully created {Count} food records", resultArray.Length);
+
+            // Set response headers
+            Response.Headers["Location"] = $"/api/v1/food";
+
+            // Nightscout returns 200 OK for POST, not 201 Created
+            return Ok(resultArray);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "Invalid JSON in create food request");
+            return BadRequest("Invalid JSON format");
+        }
+    }
+
+    /// <summary>
+    /// Update an existing food record by ID
+    /// </summary>
+    /// <param name="id">Food record ID to update</param>
+    /// <param name="food">Updated food data</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Updated food record</returns>
+    [HttpPut("{id}")]
+    [Authorize]
+    [RequireScope(Scope.FoodReadWrite)]
+    [NightscoutEndpoint("/api/v1/food/:id")]
+    [ProducesResponseType(typeof(Food), 200)]
+    [ProducesResponseType(404)]
+    [ProducesResponseType(400)]
+    [ProducesResponseType(500)]
+    public async Task<ActionResult<Food>> UpdateFood(
+        string id,
+        [FromBody] Food food,
+        CancellationToken cancellationToken = default
+    )
+    {
+        _logger.LogDebug(
+            "Update food endpoint requested for ID: {Id} from {RemoteIpAddress}",
+            id,
+            HttpContext?.GetClientAddress() ?? "unknown"
+        );
+
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            _logger.LogWarning("Invalid food ID: {Id}", id);
+            return BadRequest("Food ID cannot be null or empty");
+        }
+
+        if (food == null)
+        {
+            _logger.LogWarning("Food data is null for update");
+            return BadRequest("Food data cannot be null");
+        }
+
+        // Ensure the food has the correct ID
+        food.Id = id;
+
+        // Validate type
+        if (food.Type != "food" && food.Type != "quickpick")
+        {
+            return BadRequest(
+                $"Invalid food type: '{food.Type}'. Must be 'food' or 'quickpick'."
+            );
+        }
+
+        // Validate required fields
+        if (string.IsNullOrWhiteSpace(food.Name))
+        {
+            return BadRequest("Food name is required");
+        }
+
+        food.ApplyUnitAndGiDefaults();
+        _documentProcessingService.PurifyDocument(food);
+
+        var updatedFood = await _foodService.UpdateFoodAsync(id, food, FoodWriteMode.Legacy, cancellationToken);
+        if (updatedFood == null)
+        {
+            _logger.LogDebug("Food record not found for update with ID: {Id}", id);
+            return NotFound();
+        }
+
+        _logger.LogDebug("Successfully updated food record with ID: {Id}", id);
+
+        return Ok(updatedFood);
+    }
+
+    /// <summary>
+    /// Alternative update endpoint compatible with legacy PUT without ID in URL
+    /// </summary>
+    /// <param name="food">Food data with ID</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Updated food record</returns>
+    [HttpPut]
+    [Authorize]
+    [RequireScope(Scope.FoodReadWrite)]
+    [NightscoutEndpoint("/api/v1/food")]
+    [ProducesResponseType(typeof(Food), 200)]
+    [ProducesResponseType(404)]
+    [ProducesResponseType(400)]
+    [ProducesResponseType(500)]
+    public async Task<ActionResult<Food>> UpdateFoodLegacy(
+        [FromBody] Food food,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (food?.Id == null)
+        {
+            _logger.LogWarning("Food ID is null in legacy update request");
+            return BadRequest("Food ID is required for update");
+        }
+
+        return await UpdateFood(food.Id, food, cancellationToken);
+    }
+
+    /// <summary>
+    /// Delete a food record by ID
+    /// </summary>
+    /// <param name="id">Food record ID to delete</param>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>No content if successful</returns>
+    [HttpDelete("{id}")]
+    [Authorize]
+    [RequireScope(Scope.FoodReadWrite)]
+    [NightscoutEndpoint("/api/v1/food/:id")]
+    [ProducesResponseType(204)]
+    [ProducesResponseType(404)]
+    [ProducesResponseType(400)]
+    [ProducesResponseType(500)]
+    public async Task<ActionResult> DeleteFood(
+        string id,
+        CancellationToken cancellationToken = default
+    )
+    {
+        _logger.LogDebug(
+            "Delete food endpoint requested for ID: {Id} from {RemoteIpAddress}",
+            id,
+            HttpContext?.GetClientAddress() ?? "unknown"
+        );
+
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            _logger.LogWarning("Invalid food ID: {Id}", id);
+            return BadRequest("Food ID cannot be null or empty");
+        }
+
+        var deleted = await _foodService.DeleteFoodAsync(id, cancellationToken);
+        if (!deleted)
+        {
+            _logger.LogDebug("Food record not found for deletion with ID: {Id}", id);
+            return NotFound();
+        }
+
+        _logger.LogDebug("Successfully deleted food record with ID: {Id}", id);
+
+        return NoContent();
+    }
+
+    /// <summary>
+    /// Bulk delete food records by filter query
+    /// Compatible with Nightscout's DELETE /api/v1/food?find[field]=value
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <returns>Empty object for parity with Nightscout</returns>
+    [HttpDelete]
+    [Authorize]
+    [RequireScope(Scope.FullAccess)]
+    [NightscoutEndpoint("/api/v1/food")]
+    [ProducesResponseType(typeof(object), 200)]
+    [ProducesResponseType(400)]
+    [ProducesResponseType(500)]
+    public async Task<ActionResult> DeleteFoodByFilter(
+        CancellationToken cancellationToken = default
+    )
+    {
+        var find = LegacyFindQueryString.Resolve(HttpContext?.Request, boundFind: null);
+        var query = FindQuery.Parse(find);
+
+        if (query.IsEmpty)
+        {
+            _logger.LogWarning("Bulk delete requested without find query - this is dangerous");
+            return BadRequest(
+                "Find query parameter is required for bulk delete to prevent accidental data loss"
+            );
+        }
+
+        if (Food.FindRefusal(query) is { } refusal)
+        {
+            _logger.LogWarning("Bulk delete food refused: the find names a condition it cannot apply");
+            return BadRequest(refusal);
+        }
+
+        var deletedCount = await _foodService.BulkDeleteFoodAsync(find, cancellationToken);
+
+        _logger.LogDebug("Deleted {Count} food records matching filter: {Query}", deletedCount, find);
+
+        return Ok(new { });
+    }
+}

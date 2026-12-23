@@ -1,0 +1,86 @@
+using Nocturne.Core.Constants;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
+
+namespace Nocturne.Infrastructure.Data.Mappers;
+
+/// <summary>
+/// Mapper for converting TempBasal domain model records to Treatment objects for V1-V3 API compatibility.
+/// This replaces the StateSpan-based mapping with direct TempBasal-to-Treatment conversion.
+/// </summary>
+public static class TempBasalToTreatmentMapper
+{
+    /// <summary>
+    /// Converts a TempBasal to a Treatment for V1-V3 API compatibility.
+    /// </summary>
+    /// <param name="tempBasal">The TempBasal to convert</param>
+    /// <returns>A Treatment representation of the TempBasal</returns>
+    public static Treatment ToTreatment(TempBasal tempBasal)
+    {
+        var rate = tempBasal.DeliveredRate();
+        // A Nightscout client takes absolute over percent, so a relative temp serves none
+        var relative = tempBasal.Percent is not null && tempBasal.Origin != TempBasalOrigin.Suspended;
+        var durationMs = tempBasal.EndMills.HasValue ? tempBasal.EndMills.Value - tempBasal.StartMills : 0;
+        // The upload truncates its duration to whole milliseconds when it sets the end, so a match is within 1 ms
+        var uploadedMinutes = TempBasalUploadedFields.UploadedDuration(tempBasal.AdditionalProperties)
+            is { } minutes && Math.Abs(minutes * 60_000 - durationMs) <= 1
+            ? minutes
+            : (double?)null;
+        var durationMinutes = uploadedMinutes ?? durationMs / (1000.0 * 60.0);
+
+        var treatment = new Treatment
+        {
+            Id = ServedId(tempBasal.Id, tempBasal.LegacyId),
+            LegacyId = tempBasal.LegacyId,
+            RecordId = tempBasal.Id,
+            Mills = tempBasal.StartMills,
+            SrvCreated = tempBasal.CreatedAt.ToMills(),
+            SrvModified = tempBasal.ModifiedAt.ToMills(),
+            EventType = TreatmentTypes.TempBasal,
+            Duration = durationMinutes,
+            DurationIsUploaded = uploadedMinutes is not null,
+            Absolute = relative ? null : rate,
+            Rate = relative && tempBasal.RateFromSchedule ? null : rate,
+            DeliveredRate = rate,
+            Percent = tempBasal.Percent,
+            Temp = relative ? null : "absolute",
+            UtcOffset = tempBasal.UtcOffset,
+            DataSource = tempBasal.DataSource,
+            Automatic = TempBasalAutomaticFlag.Of(tempBasal.AdditionalProperties),
+            AdditionalProperties = TreatmentClientId.ToTreatment(tempBasal.AdditionalProperties),
+            RawTimestamp = TreatmentUploadedTimestamp.Of(tempBasal.AdditionalProperties),
+        };
+
+        TempBasalUploadedFields.Restore(treatment, tempBasal);
+
+        // TreatmentDecomposer reads the origin and its evidence back when an edit re-decomposes;
+        // the rest is for display
+        treatment.AdditionalProperties ??= new Dictionary<string, object>();
+        treatment.AdditionalProperties[TempBasalOriginProvenance.OriginField] = tempBasal.Origin.ToString();
+        treatment.AdditionalProperties[TempBasalOriginProvenance.EvidenceField] =
+            TempBasalOriginProvenance.EvidenceOf(tempBasal).ToString();
+        if (tempBasal.ScheduledRate.HasValue)
+            treatment.AdditionalProperties["scheduledRate"] = tempBasal.ScheduledRate.Value;
+
+        return treatment;
+    }
+
+    /// <summary>
+    /// The id the temp basal of row <paramref name="id"/> is served under. A caller-supplied ObjectId
+    /// round-trips via <paramref name="legacyId"/>; otherwise it is the UUID, which serializes to a
+    /// range-resolvable ObjectId. Update paths re-key to the stored legacy id before re-decomposing, so a
+    /// PATCH updates in place.
+    /// </summary>
+    public static string ServedId(Guid id, string? legacyId) =>
+        MongoObjectId.IsObjectId(legacyId) ? legacyId! : id.ToString();
+
+    /// <summary>
+    /// Converts multiple TempBasals to Treatments.
+    /// </summary>
+    /// <param name="tempBasals">The TempBasals to convert</param>
+    /// <returns>Collection of Treatment objects</returns>
+    public static IEnumerable<Treatment> ToTreatments(IEnumerable<TempBasal> tempBasals)
+    {
+        return tempBasals.Select(ToTreatment);
+    }
+}

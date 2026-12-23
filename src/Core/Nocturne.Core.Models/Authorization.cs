@@ -1,0 +1,235 @@
+using System.ComponentModel.DataAnnotations;
+
+namespace Nocturne.Core.Models;
+
+/// <summary>
+/// Simple permission trie implementation for organizing and checking permissions.
+/// Supports hierarchical wildcard matching using colon-separated segments
+/// (e.g., <c>"api:*"</c> grants all permissions under <c>"api:"</c>).
+/// </summary>
+/// <seealso cref="PermissionTrieResponse"/>
+/// <seealso cref="PermissionTrieNode"/>
+/// <seealso cref="Permission"/>
+public class PermissionTrie
+{
+    private readonly HashSet<string> _permissions = new();
+
+    public int Count => _permissions.Count;
+
+    /// <summary>
+    /// Whether the trie contains no permissions
+    /// </summary>
+    public bool IsEmpty => _permissions.Count == 0;
+
+    public void Add(string permission)
+    {
+        _permissions.Add(permission);
+    }
+
+    public void Add(IEnumerable<string> permissions)
+    {
+        foreach (var permission in permissions)
+        {
+            _permissions.Add(permission);
+        }
+    }
+
+    /// <summary>
+    /// Check if a permission is granted by the trie
+    /// This supports wildcard permissions and hierarchical checking
+    /// </summary>
+    /// <returns>True if permission is granted</returns>
+    public bool Check(string permission)
+    {
+        // Check for exact match
+        if (_permissions.Contains(permission))
+        {
+            return true;
+        }
+
+        // Check for wildcard permissions
+        if (_permissions.Contains("*"))
+        {
+            return true;
+        }
+
+        // Check for hierarchical wildcards (e.g., "api:*" matches "api:entries:read")
+        var parts = permission.Split(':');
+        for (int i = 1; i <= parts.Length; i++)
+        {
+            var wildcardPermission = string.Join(":", parts.Take(i)) + ":*";
+            if (_permissions.Contains(wildcardPermission))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Check if a permission exists in the trie (exact match)
+    /// </summary>
+    /// <param name="permission">Permission to check</param>
+    /// <returns>True if permission exists</returns>
+    public bool Contains(string permission)
+    {
+        return _permissions.Contains(permission);
+    }
+
+    public IEnumerable<string> GetAll()
+    {
+        return _permissions.ToList();
+    }
+}
+
+/// <summary>
+/// Authorization response containing JWT token
+/// </summary>
+public class AuthorizationResponse
+{
+    /// <summary>
+    /// Generated JWT token
+    /// </summary>
+    public string Token { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Token expiration timestamp
+    /// </summary>
+    public long Exp { get; set; }
+
+    public string Sub { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Issued at timestamp
+    /// </summary>
+    public long Iat { get; set; }
+
+    /// <summary>
+    /// The Shiro permissions the token carries, one group per grant, as Nightscout lists one per role.
+    /// </summary>
+    public List<List<string>> PermissionGroups { get; set; } = [];
+}
+
+public class Permission
+{
+    /// <summary>
+    /// Permission string (e.g., "api:treatments:read")
+    /// </summary>
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Number of times this permission has been seen/used
+    /// </summary>
+    public int Count { get; set; }
+
+    public DateTime FirstSeen { get; set; }
+
+    public DateTime LastSeen { get; set; }
+}
+
+/// <summary>
+/// List of all permissions that have been seen by the system
+/// </summary>
+public class PermissionsResponse
+{
+    public List<Permission> Permissions { get; set; } = new();
+}
+
+/// <summary>
+/// Permission hierarchy structure represented as a trie
+/// </summary>
+public class PermissionTrieResponse
+{
+    public PermissionTrieNode Root { get; set; } = new();
+
+    public int Count { get; set; }
+}
+
+public class PermissionTrieNode
+{
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Whether this node represents a complete permission (leaf node)
+    /// </summary>
+    public bool IsLeaf { get; set; }
+
+    public Dictionary<string, PermissionTrieNode> Children { get; set; } = new();
+}
+
+/// <summary>
+/// Legacy Nightscout role definition used in the v1 authorization API.
+/// </summary>
+/// <remarks>
+/// This is separate from the v4 <see cref="Nocturne.Core.Models.Authorization.Role"/> type,
+/// which is tenant-scoped and stored via EF Core.
+/// </remarks>
+/// <seealso cref="Subject"/>
+public class Role
+{
+    public string? Id { get; set; }
+
+    /// <summary>
+    /// MongoDB internal ID (for compatibility)
+    /// </summary>
+    public string? _id { get; set; }
+
+    [Required]
+    public string Name { get; set; } = string.Empty;
+
+    public List<string> Permissions { get; set; } = new();
+
+    public string? Notes { get; set; }
+
+    public bool AutoGenerated { get; set; }
+
+    /// <summary>
+    /// Creation timestamp
+    /// </summary>
+    public DateTime Created { get; set; }
+
+    /// <summary>
+    /// Last modified timestamp
+    /// </summary>
+    public DateTime Modified { get; set; }
+}
+
+/// <summary>
+/// Legacy Nightscout subject (user/device) definition used in the v1 authorization API.
+/// Subjects hold access tokens and are assigned to roles.
+/// </summary>
+/// <seealso cref="Role"/>
+public class Subject
+{
+    public string? Id { get; set; }
+
+    /// <summary>
+    /// MongoDB internal ID (for compatibility)
+    /// </summary>
+    public string? _id { get; set; }
+
+    [Required]
+    public string Name { get; set; } = string.Empty;
+
+    public List<string> Roles { get; set; } = new();
+
+    public string AccessToken { get; set; } = string.Empty;
+
+    public string? Notes { get; set; }
+
+    /// <summary>
+    /// Creation timestamp
+    /// </summary>
+    public DateTime Created { get; set; }
+
+    /// <summary>
+    /// Last modified timestamp
+    /// </summary>
+    public DateTime Modified { get; set; }
+
+    /// <summary>
+    /// Whether this subject has platform-level admin access
+    /// </summary>
+    public bool IsPlatformAdmin { get; set; }
+}

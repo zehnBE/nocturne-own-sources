@@ -1,0 +1,354 @@
+using Microsoft.EntityFrameworkCore;
+using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Connectors;
+using Nocturne.Core.Models.Services;
+using Nocturne.Core.Models.V4;
+using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Extensions;
+using Nocturne.Infrastructure.Data.Services;
+
+namespace Nocturne.Infrastructure.Data.Repositories;
+
+/// <summary>
+/// <see cref="ISourceOwnedDataReader"/> and <see cref="ISourceOwnedDataPurge"/> over
+/// <see cref="NocturneDbContext"/>, one context of the scope's reader per call.
+/// </summary>
+/// <remarks>
+/// Registered scoped: one instance backs both interfaces. The purge (<see cref="PurgedTables"/>) routes
+/// every table of <see cref="V4RecordTables"/> but the glucose ones through the strongest audited path
+/// its entity supports, each table in its own transaction. The glucose tables are deleted by their V4
+/// repositories; only their re-import release runs here. Entity interfaces decide the path:
+/// <list type="bullet">
+/// <item>An auditable, soft-deletable record takes the audited soft-delete path, which stamps the
+///   <c>deleted_by_user</c> flag the soft-delete dedup reads to block re-import
+///   (<see cref="SoftDeleteDedupExtensions"/>).</item>
+/// <item>A soft-deletable record that is not auditable (the activity tables) takes the same path,
+///   which soft-deletes and stamps it and records the bulk summary. Its create path reads the stamp on
+///   a row holding the record's sync key or primary key, so it blocks re-import the same way; once
+///   released, a record keyed by its primary key revives its row in place.</item>
+/// </list>
+/// A device status's extras row has no source, so it follows its status
+/// (<see cref="V4RecordTables.StatusExtrasLeftBy"/>) after the device status tables, uncounted and
+/// unannounced, since no alert or cache reads its writes; a release revives no row.
+/// An override span a device status opened has the status's device as its source, so it follows its status too
+/// (<see cref="StatusOverrideSpans"/>), counted with the state spans, unless a status that stays still
+/// carries it (<see cref="IStatusOverrideKeeper"/>). The spans are settled before any table is purged, so a purge
+/// that stops partway leaves the statuses that name the rest of them. A release frees its tombstone with the status's.
+/// Each purge and each release announces once, after its tables have committed, which model types it
+/// changed (<see cref="IRecordChangePublisher"/>), so the legacy read caches stop serving them and the
+/// alert rules over them are evaluated.
+/// </remarks>
+public class SourceOwnedDataRepository : ISourceOwnedDataReader, ISourceOwnedDataPurge
+{
+    private readonly INocturneDbContextFactory _contexts;
+    private readonly IAuditContext _audit;
+    private readonly IStatusOverrideKeeper _overrides;
+    private readonly IRecordChangePublisher? _changes;
+
+    /// <summary>
+    /// A module whose calls each open their own context and attribute writes to <paramref name="audit"/>.
+    /// The actor is required: a purge with no actor reads as a system mutation, which stamps no
+    /// <c>deleted_by_user</c> flag, so the next sync would re-import what the user deleted.
+    /// </summary>
+    public SourceOwnedDataRepository(
+        INocturneDbContextFactory contexts, IAuditContext audit, IStatusOverrideKeeper overrides,
+        IRecordChangePublisher? changes = null)
+    {
+        _contexts = contexts ?? throw new ArgumentNullException(nameof(contexts));
+        _audit = audit ?? throw new ArgumentNullException(nameof(audit));
+        _overrides = overrides ?? throw new ArgumentNullException(nameof(overrides));
+        _changes = changes;
+    }
+
+    private Task ReportWrittenAsync(IReadOnlyCollection<Type> models) =>
+        models.Count == 0
+            ? Task.CompletedTask
+            : _changes.PublishWrittenAsync(models);
+
+    /// <summary>The tables a purge deletes from (<see cref="SourceOwnedDataRepository"/>).</summary>
+    private static readonly IReadOnlyList<V4RecordTable> PurgedTables =
+        [.. V4RecordTables.All.Where(t => t.Kind != V4RecordKind.Glucose)];
+
+    /// <summary>The types a source's stats report the latest and oldest times of.</summary>
+    private static readonly string[] ExtentTypes = [SourceDataTypes.Glucose, SourceDataTypes.StateSpans];
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyList<GlucoseDeviceStats>> GlucoseDevicesAsync(
+        DateTime windowStart, DateTime last24Hours, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var devices = await db
+            .SensorGlucose.Where(e => e.Timestamp >= windowStart && e.Device != null && e.Device != "")
+            .GroupBy(e => e.Device)
+            .Select(g => new
+            {
+                Device = g.Key!,
+                DataSource = g.Max(e => e.DataSource),
+                LastTimestamp = g.Max(e => e.Timestamp),
+                FirstTimestamp = g.Min(e => e.Timestamp),
+                TotalCount = g.LongCount(),
+                Last24HCount = g.Count(e => e.Timestamp >= last24Hours),
+            })
+            .OrderBy(d => d.Device)
+            .ToListAsync(ct);
+
+        return devices
+            .Select(d => new GlucoseDeviceStats(
+                d.Device, d.DataSource, d.TotalCount, d.Last24HCount, d.LastTimestamp, d.FirstTimestamp))
+            .ToList();
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyList<ApsDeviceLastSeen>> ApsSnapshotDevicesAsync(
+        DateTime windowStart, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var devices = await db
+            .ApsSnapshots.Where(ds => ds.Timestamp >= windowStart && ds.Device != null && ds.Device != "")
+            .GroupBy(ds => ds.Device)
+            .Select(g => new
+            {
+                Device = g.Key!,
+                DataSource = g.Max(ds => ds.DataSource),
+                Latest = g.Max(ds => ds.Timestamp),
+                AidAlgorithm = g.OrderByDescending(ds => ds.Timestamp).Select(ds => ds.AidAlgorithm).FirstOrDefault(),
+            })
+            .ToListAsync(ct);
+
+        return devices.Select(d => new ApsDeviceLastSeen(d.Device, d.DataSource, d.Latest, d.AidAlgorithm)).ToList();
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyList<SourceBucket>> BucketsAsync(
+        DateTime windowStart, DateTime last24Hours, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var buckets = new List<SourceBucket>();
+        foreach (var table in V4RecordTables.All)
+            buckets.AddRange(await table.BucketsAsync(db, windowStart, last24Hours, ct));
+        return buckets;
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyList<WriterBucket>> WriterBucketsAsync(
+        DateTime windowStart, DateTime last24Hours, bool shownOnly, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var buckets = new List<WriterBucket>();
+        foreach (var table in V4RecordTables.All)
+            buckets.AddRange(await table.WriterBucketsAsync(db, windowStart, last24Hours, shownOnly, ct));
+        return buckets;
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlySet<string>> SourcesSinceAsync(DateTime since, CancellationToken ct)
+    {
+        var sources = (await WriterBucketsAsync(since, since, shownOnly: false, ct))
+            .SelectMany(bucket => new[] { bucket.DataSource, bucket.Device })
+            .OfType<string>()
+            .ToHashSet(StringComparer.Ordinal);
+
+        await using var db = await _contexts.CreateAsync(ct);
+        var from = new DateTimeOffset(DateTime.SpecifyKind(since, DateTimeKind.Utc));
+        sources.UnionWith(await db.ConnectorFoodEntries.AsNoTracking()
+            .Where(e => e.ConsumedAt >= from && e.Status != ConnectorFoodEntryStatus.Deleted)
+            .Select(e => e.ConnectorSource)
+            .Distinct()
+            .ToListAsync(ct));
+        return sources;
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<bool> HoldsRowsByDataSourceAsync(string dataSource, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        foreach (var table in V4RecordTables.All)
+        {
+            if (await table.HoldsDataSourceAsync(db, dataSource, ct))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<bool> HoldsRowsAsync(string source, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        foreach (var table in V4RecordTables.All)
+        {
+            if (await table.HoldsOwnedRowAsync(db, source, ct))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyDictionary<string, long>> CountsBySourceAsync(
+        string source, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var counts = new Dictionary<string, long>();
+        void Add(string type, long count)
+        {
+            if (count > 0) counts[type] = counts.GetValueOrDefault(type) + count;
+        }
+
+        var selector = RecordSelector.ForSource(source);
+        var opened = await db.OverridesOpenedByAsync(selector, includingDeleted: false, ct);
+        long openedOverrides = opened.Live.Spans.Count == 0 ? 0 : await _overrides.CountUnheldAsync(opened.Live, selector, ct);
+
+        var records = await V4RecordTables.CountRecordsAsync(db, V4RecordTables.All, selector, ct);
+        foreach (var table in V4RecordTables.All.Where(V4RecordTables.IsTallied))
+        {
+            if (table.RecordKeys is null)
+                Add(table.DataType, await table.CountAsync(db, source, ct));
+            else if (records.Remove(table.DataType, out var count))
+                Add(table.DataType, count);
+            if (table.Entity == typeof(StateSpanEntity))
+                Add(table.DataType, openedOverrides);
+        }
+
+        return counts;
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyList<SourceTypeStats>> StatsBySourceAsync(
+        string source, DateTime last24Hours, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var stats = new List<SourceTypeStats>();
+        foreach (var table in V4RecordTables.Counted)
+            stats.Add(await table.StatsAsync(db, source, last24Hours, ExtentTypes.Contains(table.Table.DataType), ct));
+        return stats;
+    }
+
+    /// <inheritdoc/>
+    public virtual IReadOnlyList<string> TreatmentDataTypes { get; } = [.. V4RecordTables.Treatments.Select(t => t.Table.DataType)];
+
+    /// <inheritdoc/>
+    public virtual Task<DateTime?> LatestTreatmentTimestampAsync(string source, CancellationToken ct) =>
+        TreatmentTimestampAsync(source, latest: true, ct);
+
+    /// <inheritdoc/>
+    public virtual Task<DateTime?> OldestTreatmentTimestampAsync(string source, CancellationToken ct) =>
+        TreatmentTimestampAsync(source, latest: false, ct);
+
+    private async Task<DateTime?> TreatmentTimestampAsync(string source, bool latest, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var timestamps = new List<DateTime>();
+        foreach (var table in V4RecordTables.Treatments)
+        {
+            if (await table.EdgeAsync(db, source, latest, ct) is { } edge)
+                timestamps.Add(edge);
+        }
+
+        return timestamps.Count == 0 ? null : latest ? timestamps.Max() : timestamps.Min();
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<SourcePurgeResult> SoftDeleteAsync(RecordSelector selector, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var deleted = new Dictionary<string, long>();
+        var written = new HashSet<Type>();
+        try
+        {
+            var opened = await db.OverridesOpenedByAsync(selector, includingDeleted: false, ct);
+            var records = await V4RecordTables.CountRecordsAsync(db, PurgedTables, selector, ct);
+            var overrides = 0;
+            if (opened.Live.Spans.Count > 0)
+            {
+                written.Add(typeof(StateSpan));
+                Guid[] unheld = [.. await _overrides.KeepHeldAsync(opened.Live, selector, ct)];
+                overrides = await DeleteSpansAsync(db, db.StateSpans.Where(s => unheld.Contains(s.Id)), unheld.Length, selector.Scope, ct);
+            }
+
+            var held = await db.OverridesHeldByOthersAsync(selector, ct);
+            foreach (var table in PurgedTables)
+            {
+                var count = held.Length > 0 && table.Entity == typeof(StateSpanEntity)
+                    ? await DeleteSpansAsync(
+                        db, db.StateSpans.Where(StatusOverrideSpans.SpansNamedBy(selector)).Where(s => !held.Contains(s.Id)),
+                        held.Length, selector.Scope, ct)
+                    : await table.SoftDeleteAsync(db, selector, _audit, ct);
+                if (count <= 0) continue;
+
+                if (V4RecordTables.IsTallied(table))
+                {
+                    deleted[table.DataType] = table.RecordKeys is null
+                        ? deleted.GetValueOrDefault(table.DataType) + count
+                        : records[table.DataType];
+                }
+
+                written.Add(table.Model);
+            }
+
+            await db.AuditedSoftDeleteAsync(V4RecordTables.StatusExtrasLeftBy(db, selector), _audit, selector.Scope, ct: ct);
+
+            if (overrides > 0)
+                deleted[SourceDataTypes.StateSpans] = deleted.GetValueOrDefault(SourceDataTypes.StateSpans) + overrides;
+        }
+        finally
+        {
+            await ReportWrittenAsync(written);
+        }
+
+        return new SourcePurgeResult(deleted);
+    }
+
+    /// <summary>
+    /// Soft-deletes <paramref name="spans"/>, which filter by <paramref name="ids"/> row ids. Another source's copy
+    /// of such a span is not deleted with it.
+    /// </summary>
+    private async Task<int> DeleteSpansAsync(
+        NocturneDbContext db, IQueryable<StateSpanEntity> spans, int ids, string scope, CancellationToken ct) =>
+        ids == 0
+            ? 0
+            : await db.ExecuteInTransactionJudgedByCommitAsync(
+                async token =>
+                {
+                    await db.PlanForEachArrayAsync(ids, token);
+                    return await db.AuditedSoftDeleteAsync(spans, _audit, scope, ct: token);
+                },
+                standsWithoutCheck: _ => false,
+                ct: ct);
+
+    /// <inheritdoc/>
+    public virtual async Task AllowReimportAsync(RecordSelector selector, CancellationToken ct)
+    {
+        await using var db = await _contexts.CreateAsync(ct);
+        var written = new HashSet<Type>();
+        try
+        {
+            foreach (var table in V4RecordTables.All)
+            {
+                if (await table.AllowReimportAsync(db, selector, _audit, ct) > 0)
+                    written.Add(table.Model);
+            }
+
+            await db.AuditedAllowReimportAsync(V4RecordTables.StatusExtrasLeftBy(db, selector), _audit, selector.Scope, ct);
+
+            var overrides = (await db.OverridesOpenedByAsync(selector, includingDeleted: true, ct)).Deleted;
+            if (overrides.Length > 0 && await ReleaseOverridesAsync(overrides) > 0)
+                written.Add(typeof(StateSpan));
+        }
+        finally
+        {
+            await ReportWrittenAsync(written);
+        }
+
+        Task<int> ReleaseOverridesAsync(Guid[] ids) => db.ExecuteInTransactionAsync(async token =>
+        {
+            await db.PlanForEachArrayAsync(ids.Length, token);
+            return await db.AuditedAllowReimportAsync(
+                db.StateSpans.Where(s => ids.Contains(s.Id)), _audit, selector.Scope, token);
+        }, ct: ct);
+    }
+}
