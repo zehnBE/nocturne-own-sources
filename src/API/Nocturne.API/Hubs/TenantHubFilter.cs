@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.SignalR;
 using Nocturne.Infrastructure.Data.Services;
+using Nocturne.API.Multitenancy;
 
 namespace Nocturne.API.Hubs;
 
@@ -37,6 +38,7 @@ public class TenantHubFilter : IHubFilter
         HubAuthorizationState.Resolve(invocationContext.Context);
         CarryReader(invocationContext.Context, invocationContext.ServiceProvider);
 
+        using var tenantLog = TenantLogScope.Begin(invocationContext.ServiceProvider);
         return await next(invocationContext);
     }
 

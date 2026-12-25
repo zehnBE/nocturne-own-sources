@@ -3,6 +3,7 @@ using Microsoft.Extensions.Options;
 using Nocturne.Core.Contracts.Jobs;
 using Nocturne.Core.Models;
 using Nocturne.Infrastructure.Data.Services;
+using Nocturne.API.Multitenancy;
 
 namespace Nocturne.API.Services.Jobs;
 
@@ -225,6 +226,7 @@ public sealed class JobScheduler : BackgroundService
     private async Task RunAsync(JobLease lease, DateTimeOffset startedAt, CancellationToken ct)
     {
         var job = _jobs[lease.Job];
+        using var tenantLog = TenantLogScope.Begin(_logger, lease.Tenant);
         var started = _time.GetTimestamp();
         var outcome = "failed";
         try

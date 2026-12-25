@@ -191,10 +191,9 @@ public class NightscoutConnectorBackgroundService
         await ListenerNeedsStartAsync(
             _socketClients, tenantId, tenantSlug, c => c.Connected, DisconnectAndDisposeAsync);
 
-        await using var tenantScope = TenantJobScope.Open(
-            _serviceProvider,
-            new TenantContext(tenantId, tenantSlug, displayName, true, IsDemo: false),
-            AuditEndpoint);
+        var tenant = new TenantContext(tenantId, tenantSlug, displayName, true, IsDemo: false);
+        using var tenantLog = TenantLogScope.Begin(Logger, tenant);
+        await using var tenantScope = TenantJobScope.Open(_serviceProvider, tenant, AuditEndpoint);
 
         var loader = tenantScope.ServiceProvider
             .GetRequiredService<IConnectorConfigurationLoader<NightscoutConnectorConfiguration>>();
