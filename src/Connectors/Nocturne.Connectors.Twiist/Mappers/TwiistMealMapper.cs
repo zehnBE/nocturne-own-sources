@@ -17,37 +17,101 @@ public class TwiistMealMapper(ILogger logger)
 
     private readonly ILogger _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
-    public IEnumerable<CarbIntake> MapMeals(List<TwiistMeal>? meals)
-    {
-        if (meals == null || meals.Count == 0) return [];
-
-        return meals
-            .Where(m => m.Grams is > 0)
-            .Select(m => ConvertMeal(m))
+    /// <param name="meals">The meals.</param>
+    /// <param name="stored">The rows held under <see cref="StoredIds"/>, by legacy id.</param>
+    public IEnumerable<CarbIntake> MapMeals(
+        List<TwiistMeal>? meals, IReadOnlyDictionary<string, CarbIntake>? stored = null) =>
+        ByStart(meals)
+            .SelectMany(sameStart => Named(sameStart.Key, sameStart.Value, stored ?? new Dictionary<string, CarbIntake>()))
             .Where(c => c != null)
             .Cast<CarbIntake>()
             .OrderBy(c => c.Mills)
             .ToList();
+
+    /// <summary>
+    /// The ids meals of these start times can be stored under. More than twiist sends now, since a meal it no longer
+    /// sends stays stored.
+    /// </summary>
+    public IReadOnlyList<string> StoredIds(List<TwiistMeal>? meals) =>
+        [.. ByStart(meals).SelectMany(sameStart => IdsAt(sameStart.Key, sameStart.Value.Count + MostRemoved))];
+
+    /// <summary>A guess of how many meals of one start time are ever removed. One stored past it is not found again.</summary>
+    private const int MostRemoved = 3;
+
+    private static Dictionary<DateTime, List<TwiistMeal>> ByStart(List<TwiistMeal>? meals) =>
+        (meals ?? [])
+            .Where(m => m.Grams is > 0 && StartOf(m) is not null)
+            .GroupBy(m => StartOf(m)!.Value)
+            .ToDictionary(sameStart => sameStart.Key, sameStart => WithoutRepeats(sameStart).OrderBy(m => m.AddedDate).ToList());
+
+    private static DateTime? StartOf(TwiistMeal meal) => (meal.StartDate ?? meal.AddedDate)?.ToUniversalTime();
+
+    /// <summary>Meals alike in everything, the time they were entered included, are one entry listed twice.</summary>
+    private static IEnumerable<TwiistMeal> WithoutRepeats(IEnumerable<TwiistMeal> meals) =>
+        meals.GroupBy(m => m.AddedDate is null ? (object)m : (m.AddedDate, m.Grams, m.AbsorptionTimeSeconds, m.FoodType))
+            .Select(repeats => repeats.First());
+
+    /// <summary>
+    /// The ids of <paramref name="count"/> meals that start at <paramref name="start"/>. Twiist gives a meal no id, so the
+    /// first is the start time alone and each further one adds its number.
+    /// </summary>
+    private static IEnumerable<string> IdsAt(DateTime start, int count) =>
+        Enumerable.Range(1, count).Select(place => place == 1
+            ? LegacyIds.Of("meal", start.ToMills())
+            : LegacyIds.Of("meal", start.ToMills(), place));
+
+    /// <summary>
+    /// The meals of one start time, each under the id that holds its carbs in <paramref name="stored"/>. A meal that no row
+    /// holds is one twiist changed when as many are stored as are sent, and is written over the row that is left.
+    /// Otherwise nothing says which row it was, so it takes an id that is free.
+    /// </summary>
+    /// <remarks>
+    /// Carbs a person changed match no meal. When the counts differ, their row goes first to one that is left, which the store then does not
+    /// write over them. Added beside them, the meal would count twice. A gap in the ids is a meal that a person
+    /// deleted, which must not come back in the row of another.
+    /// </remarks>
+    private IEnumerable<CarbIntake?> Named(
+        DateTime start, List<TwiistMeal> meals, IReadOnlyDictionary<string, CarbIntake> stored)
+    {
+        var rows = IdsAt(start, meals.Count + MostRemoved).Where(stored.ContainsKey).ToList();
+        var sameCount = rows.SequenceEqual(IdsAt(start, meals.Count));
+        var free = IdsAt(start, rows.Count > meals.Count ? meals.Count + MostRemoved : meals.Count)
+            .Where(id => !stored.ContainsKey(id)).ToList();
+        var ids = new Dictionary<TwiistMeal, string>(ReferenceEqualityComparer.Instance);
+        foreach (var meal in meals)
+            if (rows.Find(id => stored[id] is var row
+                    && !HasCarbsOfPerson(row)
+                    && row.Carbs == (double)meal.Grams!.Value) is { } held)
+            {
+                ids[meal] = held;
+                rows.Remove(held);
+            }
+
+        var left = new Queue<string>(sameCount ? rows : [.. rows.Where(id => HasCarbsOfPerson(stored[id])), .. free]);
+        foreach (var meal in meals.Where(meal => !ids.ContainsKey(meal)))
+            if (left.TryDequeue(out var id))
+                ids[meal] = id;
+
+        return meals.Where(ids.ContainsKey).Select(meal => ConvertMeal(meal, start, ids[meal]));
     }
 
-    private CarbIntake? ConvertMeal(TwiistMeal meal)
+    private static bool HasCarbsOfPerson(CarbIntake row) => row.EditedFields?.Contains(nameof(CarbIntake.Carbs)) == true;
+
+    private CarbIntake? ConvertMeal(TwiistMeal meal, DateTime start, string legacyId)
     {
         try
         {
-            var timestamp = (meal.StartDate ?? meal.AddedDate)?.ToUniversalTime();
-            if (timestamp == null || meal.Grams == null)
-                return null;
-
             var absorptionMinutes = meal.AbsorptionTimeSeconds.HasValue
                 ? (int)(meal.AbsorptionTimeSeconds.Value / 60m)
                 : (int?)null;
 
             return new CarbIntake
             {
-                Timestamp = timestamp.Value,
-                LegacyId = LegacyIds.Of("meal", timestamp.Value.ToMills()),
+                Timestamp = start,
+                LegacyId = legacyId,
+                SyncIdentifier = legacyId,
                 Device = DataSources.TwiistConnector,
-                Carbs = (double)meal.Grams.Value,
+                Carbs = (double)meal.Grams!.Value,
                 AbsorptionTime = absorptionMinutes,
             };
         }

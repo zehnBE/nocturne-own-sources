@@ -12,6 +12,9 @@ public class SyncResult
     /// <summary>Why the run did not run or failed, which the web app words; null for a run that succeeded.</summary>
     public ConnectorSyncReason? Reason { get; set; }
 
+    /// <summary>The shutdown of the source that can be behind the failure, if any.</summary>
+    public ConnectorSourceEnd? SourceEnd { get; set; }
+
     /// <summary>
     /// When the source last changed the oldest record a re-import read: the stored records it did not reach
     /// were last changed no later. Null when the source did not say, and for a run that ends with any
@@ -36,11 +39,16 @@ public class SyncResult
     /// tells when it is let go. Unset when a run in this process refused it.
     /// </summary>
     public bool LedgerHeld { get; set; }
+
+    /// <summary>
+    /// How many records of each type the run checked were saved, the unchanged ones it saved again included. A
+    /// batch whose save failed counts as 0, and a type the run did not check has no key.
+    /// </summary>
     public Dictionary<SyncDataType, int> ItemsSynced { get; init; } = new();
 
     /// <summary>
     /// Records the run fetched but did not write because the user had deleted them. Kept apart from
-    /// <see cref="ItemsSynced"/>, which counts what reached the publisher rather than what it wrote.
+    /// <see cref="ItemsSynced"/>, which counts them too when the rest of their batch was saved.
     /// </summary>
     public int ItemsSkipped { get; set; }
 
@@ -62,6 +70,9 @@ public class SyncResult
     /// </summary>
     public int DosesUnreadable { get; set; }
 
+    /// <summary>Carbs left out because the source holds them in exchanges, which are no fixed number of grams.</summary>
+    public int CarbsInExchanges { get; set; }
+
     /// <summary>The basal programs left out because a rate in them could not be read.</summary>
     public List<UnreadableBasalProgram> UnreadableBasalPrograms { get; init; } = [];
 
@@ -70,6 +81,13 @@ public class SyncResult
     /// legacy id. That row is left as it is.
     /// </summary>
     public int ItemsHeldByAnotherSource { get; set; }
+
+    /// <summary>
+    /// The history this run left out between the records stored before it and the start it was asked for,
+    /// which the next scheduled syncs read. Null when it left out none.
+    /// </summary>
+    public HistoryStretch? HistoryToCome { get; set; }
+
     public List<string> Errors { get; init; } = [];
 
     /// <summary>

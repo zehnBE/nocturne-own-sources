@@ -24,7 +24,7 @@ public class PredictionAsOfTests
 
         var forecast = await run.Service.GetPredictionsAsync("Weekend", AsOf);
 
-        run.Query!.ToMills.Should().Be(AsOfMills);
+        run.Queries.Should().NotBeEmpty().And.OnlyContain(q => q.ToMills == AsOfMills);
         run.TreatmentRange.Should().Be((AsOfMills - 24 * 60 * Minute, AsOfMills));
         run.TimesRead.Should().NotBeEmpty().And.OnlyContain(t => t == AsOfMills);
         run.ProfilesRead.Should().NotBeEmpty().And.OnlyContain(p => p == "Weekend");
@@ -33,19 +33,51 @@ public class PredictionAsOfTests
     }
 
     [Fact]
-    public async Task OrefIsGivenTheReadingsNewestFirst_WithoutThoseOfZero()
+    public async Task OrefIsGivenTheReadingsNewestFirst_WithoutTheErrorCodes()
     {
         var run = new Run(
             new Entry { Mgdl = 110, Mills = AsOfMills - 25 * Minute },
             new Entry { Mgdl = 120, Mills = AsOfMills - 20 * Minute },
             new Entry { Mgdl = 130, Mills = AsOfMills - 15 * Minute },
             new Entry { Mgdl = 140, Mills = AsOfMills - 10 * Minute },
+            new Entry { Mgdl = 38, Mills = AsOfMills - 6 * Minute },
             new Entry { Mgdl = 0, Mills = AsOfMills - 5 * Minute },
             new Entry { Mgdl = 150, Mills = AsOfMills });
 
         await run.Service.GetPredictionsAsync(asOf: AsOf);
 
         run.Service.Readings.Select(r => r.Sgv).Should().Equal(150, 140, 130, 120, 110);
+    }
+
+    [Fact]
+    public async Task ANewestReadingOfZero_IsNotTheCurrentGlucose()
+    {
+        var run = new Run(
+            new Entry { Mgdl = 0, Mills = AsOfMills },
+            new Entry { Mgdl = 150, Mills = AsOfMills - 5 * Minute },
+            new Entry { Mgdl = 140, Mills = AsOfMills - 10 * Minute });
+
+        var forecast = await run.Service.GetPredictionsAsync(asOf: AsOf);
+
+        (forecast.CurrentBg, forecast.Delta).Should().Be((150, 10));
+    }
+
+    /// <summary>The stand-in stays in what oref is given, so an alert that reads the forecast still has one.</summary>
+    [Theory]
+    [InlineData(0, "Above", true)]
+    [InlineData(40, "Below", true)]
+    [InlineData(60, "Above", false)]
+    [InlineData(0, null, false)]
+    public async Task AForecastFromAStandIn_IsMadeFromItAndMarked(int minutesAgo, string? side, bool estimate)
+    {
+        var standIn = new Entry { Mgdl = 401, Mills = AsOfMills - minutesAgo * Minute, OutsideSensorRange = side };
+        Entry[] measured = [new Entry { Mgdl = 150, Mills = AsOfMills }, new Entry { Mgdl = 150, Mills = AsOfMills - 5 * Minute }];
+        var run = new Run([.. measured.Where(e => e.Mills != standIn.Mills), standIn]);
+
+        var forecast = await run.Service.GetPredictionsAsync(asOf: AsOf);
+
+        forecast.IsEstimate.Should().Be(estimate);
+        forecast.CurrentBg.Should().Be(minutesAgo == 0 ? 401 : 150, "the stand-in is still what the forecast starts from");
     }
 
     private sealed class Run
@@ -64,7 +96,7 @@ public class PredictionAsOfTests
 
             var entries = new Mock<IEntryService>();
             entries.Setup(e => e.QueryEntriesAsync(It.IsAny<EntryQuery>(), It.IsAny<CancellationToken>()))
-                .Callback((EntryQuery query, CancellationToken _) => Query = query)
+                .Callback((EntryQuery query, CancellationToken _) => Queries.Add(query))
                 .ReturnsAsync(readings);
             var treatments = new Mock<ITreatmentService>();
             treatments.Setup(t => t.GetTreatmentsByRangeAsync(It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
@@ -90,12 +122,9 @@ public class PredictionAsOfTests
             ratio.Setup(c => c.GetCarbRatioAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((long t, string? p, CancellationToken _) => At(10, t, p));
             var targets = new Mock<ITargetRangeResolver>();
-            targets.Setup(r => r.GetLowBGTargetAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync((long t, string? p, CancellationToken _) => At(90, t, p)!.Value);
-            targets.Setup(r => r.GetHighBGTargetAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync((long t, string? p, CancellationToken _) => At(120, t, p)!.Value);
+            targets.Setup(r => r.FindBGTargetRangeAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((long t, string? p, CancellationToken _) => (At(90, t, p)!.Value, 120));
             var settings = new Mock<ITherapySettingsResolver>();
-            settings.Setup(s => s.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
             settings.Setup(s => s.GetDIAAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((long t, string? p, CancellationToken _) => At(5, t, p));
 
@@ -105,7 +134,7 @@ public class PredictionAsOfTests
         }
 
         public CapturingService Service { get; }
-        public EntryQuery? Query { get; private set; }
+        public List<EntryQuery> Queries { get; } = [];
         public (long From, long To) TreatmentRange { get; private set; }
         public List<long> TimesRead { get; } = [];
         public List<string?> ProfilesRead { get; } = [];

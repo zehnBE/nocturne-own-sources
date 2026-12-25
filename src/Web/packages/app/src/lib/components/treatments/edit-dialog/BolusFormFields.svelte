@@ -11,28 +11,42 @@
 
   interface Props {
     form: {
-      insulin: number | null;
+      insulin: number | null | undefined;
       bolusType: BolusType | undefined;
       programmed: number | undefined;
       delivered: number | undefined;
       duration: number | undefined;
+      immediateInsulin: number | undefined;
       automatic: boolean;
       insulinType: string;
       patientInsulinId: string | undefined;
-      isBasalInsulin: boolean;
     };
     patientInsulins?: PatientInsulin[];
+    /** The insulin the bolus is stored with, which it keeps also when that is used only as basal. */
+    storedInsulinId?: string;
+    /** Set for a stored bolus: its update request has no type. */
+    typeLocked?: boolean;
     onAddInsulin?: () => void;
   }
 
-  let { form = $bindable(), patientInsulins = [], onAddInsulin }: Props = $props();
+  let {
+    form = $bindable(),
+    patientInsulins = [],
+    storedInsulinId,
+    typeLocked = false,
+    onAddInsulin,
+  }: Props = $props();
 
   const bolusTypeOptions: BolusType[] = [BolusType.Normal, BolusType.Square, BolusType.Dual];
 
-  const roleOrder: Record<string, number> = { Bolus: 0, Basal: 1, Both: 2 };
+  const currentInsulins = $derived((patientInsulins ?? []).filter((i) => i.isCurrent));
+  const isBasalOnly = (insulin: PatientInsulin) => insulin.role === InsulinRole.Basal;
+  const hasBasalOnly = $derived(currentInsulins.some(isBasalOnly));
+
+  const roleOrder: Record<string, number> = { Bolus: 0, Both: 1, Basal: 2 };
   let sortedInsulins = $derived(
-    (patientInsulins ?? [])
-      .filter((i) => i.isCurrent)
+    currentInsulins
+      .filter((i) => !isBasalOnly(i) || i.id === storedInsulinId)
       .sort((a, b) => (roleOrder[a.role ?? ""] ?? 3) - (roleOrder[b.role ?? ""] ?? 3))
   );
 
@@ -50,9 +64,6 @@
     if (insulin) {
       form.patientInsulinId = insulin.id;
       form.insulinType = insulin.name ?? "";
-      if (insulin.role === InsulinRole.Basal || insulin.role === InsulinRole.Both) {
-        form.isBasalInsulin = true;
-      }
     }
   }
 </script>
@@ -66,15 +77,19 @@
     <Input id="insulin" type="number" step="0.05" min="0" bind:value={form.insulin} />
   </div>
   <div class="space-y-2">
-    <Label>Bolus type</Label>
+    <Label for="bolus-type">Bolus type</Label>
     <Select.Root
       type="single"
+      disabled={typeLocked}
       value={form.bolusType ?? ""}
       onValueChange={(v) => {
         form.bolusType = enumValue(BolusType, v);
       }}
     >
-      <Select.Trigger>
+      <Select.Trigger
+        id="bolus-type"
+        aria-describedby={typeLocked ? "bolus-type-locked" : undefined}
+      >
         {form.bolusType || "Select..."}
       </Select.Trigger>
       <Select.Content>
@@ -85,6 +100,25 @@
     </Select.Root>
   </div>
 </div>
+
+{#if form.bolusType === BolusType.Dual}
+  <div class="space-y-2">
+    <Label for="immediate-insulin">Given at once (U)</Label>
+    <Input
+      id="immediate-insulin"
+      type="number"
+      step="0.05"
+      min="0"
+      bind:value={form.immediateInsulin}
+    />
+  </div>
+{/if}
+
+{#if typeLocked}
+  <p id="bolus-type-locked" class="text-sm text-muted-foreground">
+    Nocturne cannot save a new type for a stored bolus. You cannot change it here.
+  </p>
+{/if}
 
 <div class="grid grid-cols-3 gap-4">
   <div class="space-y-2">
@@ -162,15 +196,14 @@
       </Select.Item>
     </Select.Content>
   </Select.Root>
+  {#if hasBasalOnly}
+    <p class="text-sm text-muted-foreground">
+      Record a dose of basal insulin as a "Long-acting injection", not as a bolus.
+    </p>
+  {/if}
 </div>
 
-<div class="flex gap-6">
-  <div class="flex items-center gap-2">
-    <Checkbox id="automatic" bind:checked={form.automatic} />
-    <Label for="automatic" variant="option" class="cursor-pointer">Automatic</Label>
-  </div>
-  <div class="flex items-center gap-2">
-    <Checkbox id="isBasalInsulin" bind:checked={form.isBasalInsulin} />
-    <Label for="isBasalInsulin" variant="option" class="cursor-pointer">Basal insulin</Label>
-  </div>
+<div class="flex items-center gap-2">
+  <Checkbox id="automatic" bind:checked={form.automatic} />
+  <Label for="automatic" variant="option" class="cursor-pointer">Automatic</Label>
 </div>

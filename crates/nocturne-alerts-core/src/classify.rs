@@ -5,22 +5,30 @@
 //! `lows`/`highs` mute can decide whether it silences the rule.
 //!
 //! Directional leaves and their low/high side:
-//! - `threshold`, `rate_of_change` and `predicted` by their `operator`:
-//!   `<` `<=` → low, `>` `>=` → high (`==` → none)
+//! - `threshold` and `predicted` by their `operator`: `<` `<=` → low,
+//!   `>` `>=` → high (`==` → none)
 //! - `glucose_bucket.buckets`   very_low/low → low,  high/very_high → high
 //!   (in_range/tight_range → neither; a set leaf can span both)
 //! - `glucose_extreme` by its `operator` where it agrees with `of`: `min` with
 //!   `<` `<=` → low, `max` with `>` `>=` → high; every other pairing → none
-//! - `glucose_count` by the `operator` of its `reading`, as a `threshold`'s
+//! - `glucose_count` by the `operator` of its `reading`, as a `threshold`'s;
+//!   none when its tally holds at zero
+//! - `rate_of_change`, and a `predicted` whose limit names `latest_glucose`, by
+//!   their `operator`: they say how glucose moves
+//!
+//! A mute of one side silences only a rule that needs a level of that side. So
+//! a rule that can fire without a low or a high (a fast fall from 250, a signal
+//! loss) is `undirected`, whatever stands beside the part that fires it.
 //!
 //! Containers are unwrapped; everything else is non-directional. A
 //! directional leaf under a `not` makes the whole rule `undirected`, since
 //! negation flips its clinical meaning.
 
+use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::enums::{CmpOp, GlucoseBucket, WindowExtreme};
-use crate::model::{ConditionKind, Container, Node, Payload, parse_payload};
+use crate::enums::{CmpOp, CompositeOp, GlucoseBucket, LimitFact, TrendBucket, WindowExtreme};
+use crate::model::{ConditionKind, Container, Node, Payload, Tally, parse_payload};
 
 /// A rule's low/high classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,13 +57,61 @@ impl ScopeClass {
 /// scoped mute never silences a rule it cannot classify.
 #[must_use]
 pub fn classify(condition_type: &str, condition_params: &Value) -> ScopeClass {
+    sides(condition_type, condition_params).resolve()
+}
+
+/// What the rule has conditions on, whatever its class: an `undirected` rule
+/// can alert on a low beside what makes it undirected ("below 70, or a fast
+/// fall"), although no mute of lows silences it. A condition under a `not`
+/// counts for nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlertsOn {
+    pub low: bool,
+    pub high: bool,
+    pub fall: bool,
+    pub rise: bool,
+}
+
+impl AlertsOn {
+    #[must_use]
+    pub fn wire(self) -> Vec<&'static str> {
+        [
+            (self.low, "low"),
+            (self.high, "high"),
+            (self.fall, "fall"),
+            (self.rise, "rise"),
+        ]
+        .into_iter()
+        .filter_map(|(held, name)| held.then_some(name))
+        .collect()
+    }
+
+    fn level(&mut self, side: Option<Side>) {
+        self.low |= side == Some(Side::Low);
+        self.high |= side == Some(Side::High);
+    }
+
+    fn movement(&mut self, side: Option<Side>) {
+        self.fall |= side == Some(Side::Low);
+        self.rise |= side == Some(Side::High);
+    }
+}
+
+#[must_use]
+pub fn alerts_on(condition_type: &str, condition_params: &Value) -> AlertsOn {
+    sides(condition_type, condition_params).on
+}
+
+fn sides(condition_type: &str, condition_params: &Value) -> Acc {
     let mut acc = Acc::default();
     if let Some(kind) = ConditionKind::from_wire(condition_type)
         && let Ok(payload) = parse_payload(kind, condition_params)
     {
-        walk(&Node::from(payload), false, &mut acc);
+        let root = Node::from(payload);
+        acc.undirected = !needs_a_level(&root);
+        walk(&root, false, &mut acc);
     }
-    acc.resolve()
+    acc
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,21 +124,38 @@ enum Side {
 struct Acc {
     low: bool,
     high: bool,
-    under_not: bool,
+    undirected: bool,
+    on: AlertsOn,
 }
 
 impl Acc {
+    /// Marks a leaf that says where glucose is.
+    fn mark_level(&mut self, side: Option<Side>, under_not: bool) {
+        if !under_not {
+            self.on.level(side);
+        }
+        self.mark(side, under_not);
+    }
+
+    /// Marks a leaf that says how glucose moves.
+    fn mark_movement(&mut self, side: Option<Side>, under_not: bool) {
+        if !under_not {
+            self.on.movement(side);
+        }
+        self.mark(side, under_not);
+    }
+
     fn mark(&mut self, side: Option<Side>, under_not: bool) {
         match side {
             None => {}
-            Some(_) if under_not => self.under_not = true,
+            Some(_) if under_not => self.undirected = true,
             Some(Side::Low) => self.low = true,
             Some(Side::High) => self.high = true,
         }
     }
 
     fn resolve(&self) -> ScopeClass {
-        match (self.under_not, self.low, self.high) {
+        match (self.undirected, self.low, self.high) {
             (false, true, false) => ScopeClass::Low,
             (false, false, true) => ScopeClass::High,
             (false, true, true) => ScopeClass::Composite,
@@ -100,19 +173,53 @@ fn walk(node: &Node, under_not: bool, acc: &mut Acc) {
         return;
     }
     match node.payload() {
-        Payload::Threshold(p) => acc.mark(operator_side(p.operator), under_not),
-        Payload::RateOfChange(p) => acc.mark(operator_side(p.operator), under_not),
-        Payload::Predicted(p) => acc.mark(operator_side(p.operator), under_not),
+        Payload::Threshold(p) => acc.mark_level(operator_side(p.operator), under_not),
+        Payload::RateOfChange(p) => {
+            acc.mark_movement(operator_side(p.operator), under_not);
+        }
+        Payload::GlucoseChange(p) if !under_not => acc.on.movement(operator_side(p.operator)),
+        Payload::Trend(p) if !under_not => acc.on.movement(trend_side(p.bucket)),
+        Payload::Predicted(p) if is_relative(node) => {
+            acc.mark_movement(operator_side(p.operator), under_not);
+        }
+        Payload::Predicted(p) => acc.mark_level(operator_side(p.operator), under_not),
         Payload::GlucoseBucket(p) => {
             for &bucket in &p.buckets {
-                acc.mark(bucket_side(bucket), under_not);
+                acc.mark_level(bucket_side(bucket), under_not);
             }
         }
-        Payload::GlucoseExtreme(p) => acc.mark(extreme_side(p.of, p.operator), under_not),
-        Payload::GlucoseCount(p) => acc.mark(operator_side(p.reading.operator), under_not),
-        // `glucose_change` is left undirected: a fast fall is not a low, and a mute that silenced
-        // it would fail unsafe.
+        Payload::GlucoseExtreme(p) => acc.mark_level(extreme_side(p.of, p.operator), under_not),
+        Payload::GlucoseCount(p) if needs_a_level(node) => {
+            acc.mark_level(operator_side(p.reading.operator), under_not);
+        }
         _ => {}
+    }
+}
+
+fn is_relative(node: &Node) -> bool {
+    node.payload().limit_fact() == Some(LimitFact::LatestGlucose)
+}
+
+/// Whether `node` holds only while glucose, read or forecast, is on a low or a
+/// high side.
+fn needs_a_level(node: &Node) -> bool {
+    match node.payload() {
+        Payload::Composite(p) if p.operator == CompositeOp::And => {
+            p.conditions.iter().any(needs_a_level)
+        }
+        Payload::Composite(p) => p.conditions.iter().all(needs_a_level),
+        Payload::Sustained(p) => needs_a_level(&p.child),
+        Payload::Threshold(p) => operator_side(p.operator).is_some(),
+        Payload::Predicted(p) => !is_relative(node) && operator_side(p.operator).is_some(),
+        Payload::GlucoseBucket(p) => p.buckets.iter().all(|&b| bucket_side(b).is_some()),
+        Payload::GlucoseExtreme(p) => extreme_side(p.of, p.operator).is_some(),
+        // "None below 70" says there was no low: only a tally that zero fails needs one.
+        Payload::GlucoseCount(p) => {
+            let (Tally::Count(tally) | Tally::Percent(tally)) = &p.count;
+            operator_side(p.reading.operator).is_some()
+                && !tally.operator.apply(Decimal::ZERO, tally.value)
+        }
+        _ => false,
     }
 }
 
@@ -131,6 +238,14 @@ fn operator_side(operator: CmpOp) -> Option<Side> {
         CmpOp::Lt | CmpOp::Le => Some(Side::Low),
         CmpOp::Gt | CmpOp::Ge => Some(Side::High),
         CmpOp::Eq => None,
+    }
+}
+
+fn trend_side(bucket: TrendBucket) -> Option<Side> {
+    match bucket {
+        TrendBucket::Falling | TrendBucket::FallingFast => Some(Side::Low),
+        TrendBucket::Rising | TrendBucket::RisingFast => Some(Side::High),
+        TrendBucket::Flat | TrendBucket::Unknown => None,
     }
 }
 
@@ -181,15 +296,15 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_of_change_takes_its_side_from_its_operator_whatever_its_sign() {
-        for (operator, side) in SIDES {
+    fn a_rate_of_change_is_undirected_whatever_its_sign_and_operator() {
+        for (operator, _) in SIDES {
             for value in [-2, 0, 2] {
                 assert_eq!(
                     class(
                         "rate_of_change",
                         json!({ "operator": operator, "value": value })
                     ),
-                    side,
+                    ScopeClass::Undirected,
                     "{operator} {value}"
                 );
             }
@@ -207,6 +322,263 @@ mod tests {
                 side,
                 "{operator}"
             );
+        }
+    }
+
+    fn predicted_from(fact: &str, operator: &str) -> Value {
+        json!({
+            "operator": operator,
+            "value_from": { "fact": fact, "offset": -30 },
+            "within_minutes": 30
+        })
+    }
+
+    #[test]
+    fn a_predicted_against_the_latest_glucose_is_undirected_and_against_a_target_keeps_its_side() {
+        for (operator, side) in SIDES {
+            assert_eq!(
+                class("predicted", predicted_from("latest_glucose", operator)),
+                ScopeClass::Undirected,
+                "{operator}"
+            );
+            for target in ["target_low", "target_high"] {
+                assert_eq!(
+                    class("predicted", predicted_from(target, operator)),
+                    side,
+                    "{operator} {target}"
+                );
+            }
+        }
+    }
+
+    fn composite(operator: &str, conditions: Vec<Value>) -> Value {
+        json!({ "operator": operator, "conditions": conditions })
+    }
+
+    fn relative(operator: &str) -> Value {
+        json!({ "type": "predicted", "predicted": predicted_from("latest_glucose", operator) })
+    }
+
+    fn rate(operator: &str) -> Value {
+        json!({ "type": "rate_of_change", "rate_of_change": { "operator": operator, "value": -2 } })
+    }
+
+    fn change(operator: &str) -> Value {
+        json!({ "type": "glucose_change", "glucose_change": { "operator": operator, "value": -30, "window_minutes": 15 } })
+    }
+
+    const MOVEMENTS: [fn(&str) -> Value; 3] = [relative, rate, change];
+
+    /// The rule can fire on the movement alone, at any glucose, so no mute of one side takes it.
+    #[test]
+    fn a_movement_that_can_fire_alone_makes_the_rule_undirected() {
+        let iob = json!({ "type": "iob", "iob": { "operator": ">", "value": 1 } });
+        let falling =
+            json!({ "type": "rate_of_change", "rate_of_change": { "operator": "<", "value": -2 } });
+        let in_range_or = |level: &str| {
+            let bucket = if level == "<" { "low" } else { "high" };
+            json!({ "type": "glucose_bucket", "glucose_bucket": { "buckets": ["in_range", bucket] } })
+        };
+        let either = |a: Value, b: Value| json!({ "type": "composite", "composite": composite("or", vec![a, b]) });
+        for level in ["<", ">"] {
+            for movement in MOVEMENTS.iter().flat_map(|leaf| ["<", ">", "=="].map(leaf)) {
+                for params in [
+                    composite("or", vec![threshold(level), movement.clone()]),
+                    composite("and", vec![falling.clone(), movement.clone()]),
+                    composite("and", vec![not(threshold(level)), movement.clone()]),
+                    composite(
+                        "and",
+                        vec![either(threshold(level), iob.clone()), movement.clone()],
+                    ),
+                    composite("and", vec![relative(level), movement.clone()]),
+                    composite("and", vec![threshold("=="), movement.clone()]),
+                    composite("and", vec![in_range_or(level), movement.clone()]),
+                    composite("and", vec![extreme_leaf("min", ">"), movement.clone()]),
+                    composite(
+                        "and",
+                        vec![iob.clone(), either(threshold(level), movement.clone())],
+                    ),
+                ] {
+                    assert_eq!(
+                        class("composite", params.clone()),
+                        ScopeClass::Undirected,
+                        "{params}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_can_fire_without_a_level_makes_the_rule_undirected() {
+        let part = |kind: &str, body: Value| json!({ "type": kind, kind: body });
+        let parts = [
+            part("signal_loss", json!({ "timeout_minutes": 20 })),
+            part("trend", json!({ "bucket": "falling_fast" })),
+            part("iob", json!({ "operator": ">", "value": 1 })),
+            part("reservoir", json!({ "operator": "<", "value": 10 })),
+            part("eventual_glucose", json!({ "operator": "<", "value": 80 })),
+            part("pump_suspended", json!({ "is_active": true })),
+            part("glucose_bucket", json!({ "buckets": ["in_range"] })),
+            threshold("=="),
+            extreme_leaf("min", ">"),
+        ];
+        for (level, side) in [("<", ScopeClass::Low), (">", ScopeClass::High)] {
+            for part in &parts {
+                let beside = composite("or", vec![threshold(level), part.clone()]);
+                assert_eq!(
+                    class("composite", beside.clone()),
+                    ScopeClass::Undirected,
+                    "{beside}"
+                );
+                let needed = composite("and", vec![threshold(level), part.clone()]);
+                assert_eq!(class("composite", needed.clone()), side, "{needed}");
+                let inner = json!({ "type": "composite", "composite": beside });
+                let needed = composite("and", vec![threshold(level), inner]);
+                assert_eq!(class("composite", needed.clone()), side, "{needed}");
+            }
+            let wide = if level == "<" { "low" } else { "high" };
+            assert_eq!(
+                class("glucose_bucket", json!({ "buckets": ["in_range", wide] })),
+                ScopeClass::Undirected
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_alerts_on_what_its_conditions_name_whatever_its_class() {
+        let or = |conditions: Vec<Value>| composite("or", conditions);
+        let and = |conditions: Vec<Value>| json!({ "type": "composite", "composite": composite("and", conditions) });
+        let trend = |bucket: &str| json!({ "type": "trend", "trend": { "bucket": bucket } });
+        let cases: [(Value, &[&str]); 17] = [
+            (or(vec![threshold("<")]), &["low"]),
+            (or(vec![threshold(">")]), &["high"]),
+            (or(vec![threshold("==")]), &[]),
+            (or(vec![threshold("<"), threshold(">")]), &["low", "high"]),
+            (or(vec![threshold("<"), change("<")]), &["low", "fall"]),
+            (or(vec![threshold(">"), rate("<")]), &["high", "fall"]),
+            (or(vec![rate("<")]), &["fall"]),
+            (or(vec![rate(">")]), &["rise"]),
+            (or(vec![relative("<")]), &["fall"]),
+            (or(vec![trend("falling")]), &["fall"]),
+            (or(vec![trend("falling_fast")]), &["fall"]),
+            (or(vec![trend("rising"), trend("rising_fast")]), &["rise"]),
+            (or(vec![trend("flat")]), &[]),
+            (
+                or(vec![and(vec![threshold(">"), rate("<")])]),
+                &["high", "fall"],
+            ),
+            (
+                or(vec![and(vec![threshold(">"), change("<")])]),
+                &["high", "fall"],
+            ),
+            (
+                or(vec![
+                    not(threshold("<")),
+                    not(rate("<")),
+                    not(change(">")),
+                    not(trend("falling")),
+                ]),
+                &[],
+            ),
+            (
+                or(vec![and(vec![threshold("<"), relative("<")])]),
+                &["low", "fall"],
+            ),
+        ];
+        for (mut params, expected) in cases {
+            params["schema_version"] = json!(2);
+            assert_eq!(alerts_on("composite", &params).wire(), expected, "{params}");
+        }
+        assert_eq!(alerts_on("teleport", &json!({})), AlertsOn::default());
+    }
+
+    #[test]
+    fn a_count_that_holds_with_no_such_reading_is_no_level() {
+        for tally in ["count", "percent"] {
+            for (operator, value, needs_a_reading) in [
+                ("<", 1, false),
+                ("<=", 0, false),
+                ("==", 0, false),
+                (">=", 0, false),
+                (">", 0, true),
+                (">=", 1, true),
+                ("==", 1, true),
+            ] {
+                let low_readings = json!({
+                    "reading": { "operator": "<", "value": 70 },
+                    "window_minutes": 60,
+                    tally: { "operator": operator, "value": value }
+                });
+                let params = composite(
+                    "and",
+                    vec![
+                        json!({ "type": "glucose_count", "glucose_count": low_readings }),
+                        relative("<"),
+                    ],
+                );
+                let expected = if needs_a_reading {
+                    ScopeClass::Low
+                } else {
+                    ScopeClass::Undirected
+                };
+                assert_eq!(class("composite", params.clone()), expected, "{params}");
+                let mut stored = params;
+                stored["schema_version"] = json!(2);
+                let on = alerts_on("composite", &stored);
+                assert_eq!(on.low, needs_a_reading, "{stored}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_movement_beside_a_level_the_rule_needs_takes_its_side_and_a_glucose_change_has_none() {
+        let sustained = |child: Value| json!({ "type": "sustained", "sustained": { "minutes": 5, "child": child } });
+        for (level, forecast, expected) in [
+            ("<", "<", ScopeClass::Low),
+            (">", ">", ScopeClass::High),
+            (">", "<", ScopeClass::Composite),
+            ("<", ">", ScopeClass::Composite),
+        ] {
+            let (bucket, of) = if level == "<" {
+                ("low", "min")
+            } else {
+                ("high", "max")
+            };
+            for guard in [
+                threshold(level),
+                sustained(threshold(level)),
+                json!({ "type": "predicted", "predicted": predicted_from("target_low", level) }),
+                json!({ "type": "glucose_bucket", "glucose_bucket": { "buckets": [bucket] } }),
+                extreme_leaf(of, level),
+                json!({ "type": "glucose_count", "glucose_count": count(level) }),
+                json!({ "type": "composite", "composite": composite("and", vec![
+                    threshold(level),
+                    json!({ "type": "iob", "iob": { "operator": ">", "value": 1 } }),
+                ]) }),
+                json!({ "type": "composite", "composite": composite("or", vec![
+                    threshold(level),
+                    extreme_leaf(of, level),
+                ]) }),
+            ] {
+                for (movement, expected) in [
+                    (relative(forecast), expected),
+                    (rate(forecast), expected),
+                    (
+                        change(forecast),
+                        if level == "<" {
+                            ScopeClass::Low
+                        } else {
+                            ScopeClass::High
+                        },
+                    ),
+                ] {
+                    for leaf in [movement.clone(), sustained(movement)] {
+                        let params = composite("and", vec![guard.clone(), leaf]);
+                        assert_eq!(class("composite", params.clone()), expected, "{params}");
+                    }
+                }
+            }
         }
     }
 

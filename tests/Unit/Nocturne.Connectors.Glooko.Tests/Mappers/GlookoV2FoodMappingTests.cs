@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -6,6 +7,7 @@ using Nocturne.Connectors.Glooko.Configurations;
 using Nocturne.Connectors.Glooko.Mappers;
 using Nocturne.Connectors.Glooko.Models;
 using Nocturne.Tests.Shared.Connectors;
+using Nocturne.Tests.Shared.Logging;
 using Xunit;
 
 namespace Nocturne.Connectors.Glooko.Tests.Mappers;
@@ -45,6 +47,19 @@ public class GlookoV2FoodMappingTests
     }
 
     [Theory]
+    [InlineData("""{"guid":"f1","name":"Toast","carbs":30,"timestamp":"2026-04-28T10:00:00Z"}""", "Toast", "Toast")]
+    [InlineData("""{"guid":"f1","name":"Toast","description":" ","carbs":30,"timestamp":"2026-04-28T10:00:00Z"}""", "Toast", "Toast")]
+    [InlineData("""{"guid":"f1","name":"","description":"Breakfast","carbs":30,"timestamp":"2026-04-28T10:00:00Z"}""", "Breakfast", "Breakfast")]
+    [InlineData("""{"guid":"f1","name":"Toast","description":"Breakfast","carbs":30,"timestamp":"2026-04-28T10:00:00Z"}""", "Breakfast", "Toast")]
+    public void A_food_with_one_of_its_two_texts_takes_it_as_its_name(string food, string meal, string catalog)
+    {
+        var entry = Mapper().MapFoodsToConnectorEntries(
+            new GlookoBatchData { Foods = [JsonSerializer.Deserialize<GlookoFood>(food)!] }).Single().Entry;
+
+        (entry.MealName, entry.Food!.Name).Should().Be((meal, catalog));
+    }
+
+    [Theory]
     [InlineData(true, 20, 30)]
     [InlineData(false, 0, 0)]
     [InlineData(false, -1, -2)]
@@ -80,7 +95,7 @@ public class GlookoV2FoodMappingTests
         mapper.MapFoodsToConnectorEntries(batch).Should().ContainSingle().Which.CarbIntakeLegacyId.Should().Be("glooko_food_valid");
         logger.Verify(l => l.Log(
             LogLevel.Warning, It.IsAny<EventId>(),
-            It.Is<It.IsAnyType>((value, _) => value != null && value.ToString() != null && value.ToString()!.Contains("Skipped malformed V2 food")),
+            It.Is<It.IsAnyType>((value, _) => LoggedState.Text(value).Contains("Skipped malformed V2 food")),
             It.IsAny<Exception>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Exactly(2));
     }
 }

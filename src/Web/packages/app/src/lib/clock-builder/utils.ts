@@ -35,9 +35,25 @@ const NAMED_ELEMENT_COLORS = new Map([["muted", MUTED_ELEMENT_COLOR]]);
 
 const HEX_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 
-/** Font size an element renders at before the caller's scale. */
+/**
+ * Font size an element renders at before the caller's scale: never under the type's smallest, which
+ * a face saved before the type had that limit can hold.
+ */
 export function elementSize(element: ClockElement): number {
-  return element.size || elementInfo(element.type)?.defaultSize || 20;
+  const info = elementInfo(element.type);
+  return Math.max(element.size || info?.defaultSize || 20, info?.minSize ?? 0);
+}
+
+/** Whether the face is filled with the colour of the status, so that its text sits on that colour. */
+export function isFilledByGlucose(
+  settings: ClockSettings | undefined,
+  status: GlucoseStatus | undefined
+): boolean {
+  return (
+    backgroundImageUrl(settings) === undefined &&
+    settings?.bgColor === true &&
+    getGlucoseStatusColor(status) !== undefined
+  );
 }
 
 /**
@@ -78,9 +94,8 @@ export function clockBackgroundStyle(
   if (image) {
     return `background-image: url("${cssString(image)}"); background-size: cover; background-position: center;`;
   }
-  const statusColor = getGlucoseStatusColor(status);
-  if (settings?.bgColor && statusColor) {
-    return `background-color: ${statusColor};`;
+  if (isFilledByGlucose(settings, status)) {
+    return `background-color: ${getGlucoseStatusColor(status)};`;
   }
   return `background-color: ${fallback};`;
 }
@@ -134,14 +149,19 @@ export function getFontWeightClass(weight: string | undefined): string {
 
 /**
  * Get element text color from style. A dynamic element takes the colour of the server's status for
- * the reading, muted when the status names no range, as the dashboard's tile is. Anything that is
- * neither a known token nor a hex literal takes the default: emitting it raw would be a colour the
- * browser discards, leaving the element to inherit the page foreground.
+ * the reading, or its ink where the face is filled with that colour, and is muted when the status
+ * names no range, as the dashboard's tile is. Anything that is neither a known token nor a hex
+ * literal takes the default: emitting it raw would be a colour the browser discards, leaving the
+ * element to inherit the page foreground.
  */
-export function getElementColor(element: ClockElement, status: GlucoseStatus | undefined): string {
+export function getElementColor(
+  element: ClockElement,
+  status: GlucoseStatus | undefined,
+  filled: boolean
+): string {
   const color = element.style?.color;
   if (color === "dynamic") {
-    return getGlucoseStatusColor(status) ?? MUTED_ELEMENT_COLOR;
+    return getGlucoseStatusColor(status, filled ? "foreground" : "text") ?? MUTED_ELEMENT_COLOR;
   }
   if (!color) return DEFAULT_ELEMENT_COLOR;
   return NAMED_ELEMENT_COLORS.get(color) ?? (HEX_COLOR.test(color) ? color : DEFAULT_ELEMENT_COLOR);
@@ -158,19 +178,22 @@ export function buildCustomCssString(element: ClockElement): string {
 
 /**
  * Build inline style string from element.style (including custom properties). The builder preview
- * passes a smaller `scale` than the face it previews.
+ * passes a smaller `scale` than the face it previews. A `faded` element keeps part of its own
+ * opacity.
  */
 export function buildStyleString(
   element: ClockElement,
   status: GlucoseStatus | undefined,
-  scale: number
+  scale: number,
+  filled: boolean,
+  faded = false
 ): string {
   const style = element.style;
   const parts: string[] = [];
 
   parts.push(`font-size: ${elementSize(element) * scale}px`);
-  parts.push(`color: ${getElementColor(element, status)}`);
-  parts.push(`opacity: ${style?.opacity ?? 1.0}`);
+  parts.push(`color: ${getElementColor(element, status, filled)}`);
+  parts.push(`opacity: ${(style?.opacity ?? 1.0) * (faded ? 0.6 : 1)}`);
 
   const customCss = buildCustomCssString(element);
   if (customCss) {

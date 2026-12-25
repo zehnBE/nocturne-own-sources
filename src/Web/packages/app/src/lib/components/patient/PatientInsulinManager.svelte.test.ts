@@ -1,7 +1,10 @@
 import { render } from "vitest-browser-svelte";
 import { page } from "vitest/browser";
+import { page as pageState } from "$app/state";
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { isBelow, onPhone } from "#lib/test-stubs/touch-device.js";
 import { remoteForm, remoteQuery } from "#lib/test-stubs/remote-resource.js";
+import { overlayFocused } from "#lib/test-utils/overlay-focus.js";
 
 const { deleteInsulin, updateInsulin, createInsulin } = vi.hoisted(() => ({
   deleteInsulin: vi.fn().mockResolvedValue(undefined),
@@ -31,9 +34,28 @@ import PatientInsulinManager from "./PatientInsulinManager.svelte";
 describe("PatientInsulinManager", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    pageState.data = { effectivePermissions: ["therapy.readwrite"] };
     insulinsCurrent = [];
     catalogCurrent = [];
     nameMatches = {};
+  });
+
+  it("shows the list to a reader who cannot change it, with no action", async () => {
+    pageState.data = { effectivePermissions: ["therapy.read"] };
+    insulinsCurrent = [{ id: "i1", name: "Fiasp", insulinCategory: "RapidActing" }];
+    await render(PatientInsulinManager, { variant: "dialog" });
+
+    await expect.element(page.getByText("Fiasp", { exact: true })).toBeVisible();
+    expect(page.getByRole("button").elements()).toHaveLength(0);
+  });
+
+  it("does not ask a reader who cannot change it to add the first insulin", async () => {
+    pageState.data = { effectivePermissions: ["therapy.read"] };
+    await render(PatientInsulinManager, { variant: "dialog" });
+
+    await expect.element(page.getByText("No insulins added yet")).toBeVisible();
+    expect(page.getByText(/to get started/).elements()).toHaveLength(0);
+    expect(page.getByRole("button").elements()).toHaveLength(0);
   });
 
   it.each(["inline", "dialog"] as const)(
@@ -130,6 +152,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Custom insulin");
       await page.getByRole("button", { name: "Add Insulin", exact: true }).click();
 
@@ -187,6 +210,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await expect.element(page.getByLabelText("Concentration")).toHaveValue(null);
       await page.getByLabelText("Brand / name").fill("Own mix");
       await page.getByRole("button", { name: "Add Insulin", exact: true }).click();
@@ -209,11 +233,38 @@ describe("PatientInsulinManager", () => {
       expect(createInsulin.mock.calls[0][0].concentration).toBe(200);
     });
 
+    it.each([
+      ["inline", "Add insulin"],
+      ["dialog", "Add insulin"],
+    ] as const)(
+      "empties with the formulation's other values when the category changes, %s",
+      async (variant, opener) => {
+        catalogCurrent = [humalogU200];
+        await render(PatientInsulinManager, { variant });
+
+        await page.getByRole("button", { name: opener }).click();
+        if (variant === "dialog") await overlayFocused();
+        await page.getByLabelText("Category").click();
+        await page.getByRole("option", { name: /Rapid acting/ }).click();
+        await page.getByLabelText("Formulation").click();
+        await page.getByRole("option", { name: /Humalog U200/ }).click();
+        await expect.element(page.getByLabelText("Concentration")).toHaveValue(200);
+        await page.getByLabelText("Category").click();
+        await page
+          .getByRole("option", { name: /Long acting/ })
+          .first()
+          .click();
+
+        await expect.element(page.getByLabelText("Concentration")).toHaveValue(null);
+      }
+    );
+
     it("empties again when the person clears the field", async () => {
       catalogCurrent = [humalogU200];
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Formulation").click();
       await page.getByRole("option", { name: /Humalog U200/ }).click();
       await page.getByLabelText("Concentration").fill("");
@@ -256,6 +307,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Fiasp (diluted U10)");
 
       await expect.element(page.getByRole("checkbox", { name: ownLabel })).toBeChecked();
@@ -270,6 +322,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Fiasp (diluted U10)");
       await expect.element(page.getByRole("checkbox", { name: ownLabel })).toBeChecked();
       await page.getByLabelText("Formulation").click();
@@ -295,6 +348,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("F");
       await page.getByRole("checkbox", { name: ownLabel }).click();
       await page.getByLabelText("Brand / name").fill("Fiasp");
@@ -327,6 +381,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Edit insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Fiasp 2");
 
       await expect.element(page.getByRole("checkbox", { name: ownLabel })).not.toBeChecked();
@@ -418,6 +473,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Humalog");
 
       await expect.element(page.getByText(offer)).toBeVisible();
@@ -427,6 +483,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Fiasp (diluted U10)");
 
       await expect.element(page.getByRole("checkbox", { name: ownLabel })).toBeChecked();
@@ -437,6 +494,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Humalog");
       await page.getByRole("button", { name: "Use Humalog (Insulin Lispro)" }).click();
 
@@ -455,6 +513,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Humalog");
       await page.getByRole("button", { name: "Keep as my own" }).click();
 
@@ -499,6 +558,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Humalog");
       await expect.element(page.getByText(offer)).toBeVisible();
       await page.getByLabelText("Category").click();
@@ -515,6 +575,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       await page.getByLabelText("Brand / name").fill("Humalog");
       await page.getByRole("button", { name: "Keep as my own" }).click();
       await page.getByLabelText("Brand / name").fill("Humalog KwikPen");
@@ -535,6 +596,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Edit insulin" }).click();
+      await overlayFocused();
       await expect.element(page.getByRole("checkbox", { name: ownLabel })).toBeChecked();
       await expect.element(page.getByText(/This name is in the catalog/)).not.toBeInTheDocument();
 
@@ -560,6 +622,7 @@ describe("PatientInsulinManager", () => {
       await render(PatientInsulinManager, { variant: "dialog" });
 
       await page.getByRole("button", { name: "Add insulin" }).click();
+      await overlayFocused();
       const save = page.getByRole("button", { name: "Add Insulin", exact: true });
       const end = page.getByLabelText("End date");
       await page.getByLabelText("Start date").fill("2026-03-10");
@@ -653,5 +716,19 @@ describe("PatientInsulinManager", () => {
       await expect.element(page.getByLabelText("Brand / name")).toHaveValue("Tresiba");
       await expect.element(page.getByLabelText("Start date")).toHaveValue("2026-01-15");
     });
+  });
+});
+
+describe("on a phone", () => {
+  onPhone();
+
+  it("puts the buttons of an insulin below its name in the width that a card leaves", async () => {
+    await page.viewport(286, 800);
+    pageState.data = { effectivePermissions: ["therapy.readwrite"] };
+    insulinsCurrent = [{ id: "i1", name: "Fiasp", insulinCategory: "RapidActing" }];
+    await render(PatientInsulinManager, { variant: "dialog" });
+
+    const name = page.getByText("Fiasp", { exact: true }).element();
+    expect(isBelow(page.getByRole("button", { name: "Delete Fiasp" }).element(), name)).toBe(true);
   });
 });

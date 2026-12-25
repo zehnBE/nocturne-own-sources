@@ -4,7 +4,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Nocturne.API.Controllers.V4.Analytics;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.Analytics;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Clinical.Statistics;
+using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.V4;
@@ -27,6 +29,7 @@ public class TreatmentLogControllerTests
     private readonly Mock<INoteRepository> _notes = new();
     private readonly Mock<IDeviceEventRepository> _deviceEvents = new();
     private readonly Mock<IBasalInjectionRepository> _basalInjections = new();
+    private readonly Mock<IStateSpanService> _spans = new();
     private readonly TreatmentLogController _controller;
 
     public TreatmentLogControllerTests()
@@ -56,11 +59,25 @@ public class TreatmentLogControllerTests
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync([new BasalInjection { Notes = "pen" }]);
 
+        _spans.Setup(s => s.GetStateSpansInCategoriesAsync(
+                It.Is<IReadOnlyCollection<StateSpanCategory>>(c => c.Single() == StateSpanCategory.Override), null, From, To, null, null,
+                TreatmentLogController.RecordLimit, 0, true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new StateSpan
+                {
+                    Category = StateSpanCategory.Override, State = "Custom", Source = "Loop",
+                    Metadata = new Dictionary<string, object> { ["name"] = "Jogging" },
+                },
+            ]);
+        _spans.Setup(s => s.GetTemporaryTargetRunsAsync(From, To, TreatmentLogController.RecordLimit, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new StateSpan { Category = StateSpanCategory.TemporaryTarget, State = "Active", Source = "aaps" }]);
+
         var services = new ServiceCollection()
             .AddSingleton(_boluses.Object).AddSingleton(_carbs.Object).AddSingleton(_bgChecks.Object)
             .AddSingleton(_notes.Object).AddSingleton(_deviceEvents.Object).AddSingleton(_basalInjections.Object)
+            .AddSingleton(_spans.Object)
             .BuildServiceProvider();
-        _controller = new TreatmentLogController(new TreatmentRecordsReader(services), new StatisticsService(TimeProvider.System));
+        _controller = new TreatmentLogController(new TreatmentRecordsReader(services), new StatisticsService(TimeProvider.System), InsulinDeliveryReaders.Over());
         Grant(Scope.ReportsRead, Scope.GlucoseRead, Scope.TreatmentsRead, Scope.DevicesRead);
     }
 
@@ -85,13 +102,33 @@ public class TreatmentLogControllerTests
 
         stats.Counts.Should().BeEquivalentTo(new TreatmentLogCounts
         {
-            All = 8, Bolus = 2, Carbs = 2, BgCheck = 1, Note = 1, DeviceEvent = 1, BasalInjection = 1,
+            All = 10,
+            Bolus = 2,
+            Carbs = 2,
+            BgCheck = 1,
+            Note = 1,
+            DeviceEvent = 1,
+            BasalInjection = 1,
+            Override = 1,
+            TemporaryTarget = 1,
         });
         stats.TreatmentSummary!.BolusCount.Should().Be(2);
         stats.TreatmentSummary.CarbEntryCount.Should().Be(2);
         stats.TreatmentSummary.Totals.Insulin.Bolus.Should().Be(6);
         stats.TreatmentSummary.Totals.Food.Carbs.Should().Be(65);
         stats.TreatmentSummary.DailyCarbs.Should().BeApproximately(65.0 / 3, 0.01);
+    }
+
+    [Fact]
+    public async Task The_summary_counts_of_a_running_extended_bolus_only_what_it_has_given()
+    {
+        _boluses.Setup(r => r.GetAsync(From, To, null, null, TreatmentLogController.RecordLimit, 0, true,
+                null, null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new Bolus { Insulin = 6, ImmediateInsulin = 2, BolusType = BolusType.Dual, Duration = 240, Timestamp = DateTime.UtcNow.AddHours(-1) },
+            ]);
+
+        (await Stats(TreatmentLogCategory.Bolus, null)).TreatmentSummary!.Totals.Insulin.Bolus.Should().BeApproximately(3, 0.01);
     }
 
     [Fact]
@@ -131,6 +168,11 @@ public class TreatmentLogControllerTests
     [InlineData("sitechange", TreatmentLogCategory.DeviceEvent, 1)]
     [InlineData("long-acting", TreatmentLogCategory.BasalInjection, 1)]
     [InlineData("phone-c", TreatmentLogCategory.Carbs, 1)]
+    [InlineData("overrides", TreatmentLogCategory.Override, 1)]
+    [InlineData("jogging", TreatmentLogCategory.Override, 1)]
+    [InlineData("loop", TreatmentLogCategory.Override, 1)]
+    [InlineData("temporary targets", TreatmentLogCategory.TemporaryTarget, 1)]
+    [InlineData("aaps", TreatmentLogCategory.TemporaryTarget, 1)]
     public async Task Search_matches_kind_names_and_descriptive_fields(string search, TreatmentLogCategory kind, int expected)
     {
         var stats = await Stats(TreatmentLogCategory.All, search);
@@ -150,8 +192,8 @@ public class TreatmentLogControllerTests
 
     [Theory]
     [InlineData(TreatmentLogCategory.Note, "evening", 1)]
-    [InlineData(TreatmentLogCategory.All, null, 8)]
-    [InlineData(TreatmentLogCategory.All, "  ", 8)]
+    [InlineData(TreatmentLogCategory.All, null, 10)]
+    [InlineData(TreatmentLogCategory.All, "  ", 10)]
     public async Task Named_kinds_neither_widen_the_category_nor_narrow_a_blank_search(
         TreatmentLogCategory category, string? search, int expected)
     {
@@ -191,6 +233,7 @@ public class TreatmentLogControllerTests
         _notes.VerifyNoOtherCalls();
         _basalInjections.VerifyNoOtherCalls();
         _deviceEvents.VerifyNoOtherCalls();
+        _spans.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -213,7 +256,13 @@ public class TreatmentLogControllerTests
 
         stats.Counts.Should().BeEquivalentTo(new TreatmentLogCounts
         {
-            All = 6, Bolus = 2, Carbs = 2, Note = 1, BasalInjection = 1,
+            All = 8,
+            Bolus = 2,
+            Carbs = 2,
+            Note = 1,
+            BasalInjection = 1,
+            Override = 1,
+            TemporaryTarget = 1,
         });
         stats.TreatmentSummary.Should().NotBeNull();
         _bgChecks.VerifyNoOtherCalls();
@@ -228,6 +277,8 @@ public class TreatmentLogControllerTests
         TreatmentLogCategory.Note => counts.Note,
         TreatmentLogCategory.DeviceEvent => counts.DeviceEvent,
         TreatmentLogCategory.BasalInjection => counts.BasalInjection,
+        TreatmentLogCategory.Override => counts.Override,
+        TreatmentLogCategory.TemporaryTarget => counts.TemporaryTarget,
         _ => counts.All,
     };
 }

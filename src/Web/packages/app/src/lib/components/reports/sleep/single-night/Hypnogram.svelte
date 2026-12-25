@@ -7,6 +7,7 @@
   import { getActogramData } from "#lib/api/actogram.remote.js";
   import { getBasalSeries } from "#lib/api/generated/chartDatas.generated.remote.js";
   import { bgLabel, formatLocale, toDate, bgText } from "#lib/utils/formatting.js";
+  import { shownGlucoseWithUnit } from "#lib/utils/shown-glucose.svelte.js";
   import { basalLayers, resolveChartColor } from "@nocturne/charts/core";
   import { glucoseAxisMax, paddedAxisMax } from "@nocturne/charts/core";
   import {
@@ -61,15 +62,20 @@
   const glucoseYMax = $derived(glucoseAxisMax(actogramQuery.current?.glucoseMax));
   const hasGlucose = $derived(glucosePoints.length > 0 && glucoseYMax !== null);
 
+  // The last point holds to here.
+  const basalUntil = $derived(new Date(Math.min(windowEnd.getTime(), Date.now())));
   const basalPoints = $derived.by(() => {
     if (basalQuery.error) return [];
-    const points = basalQuery.current?.points ?? [];
-    if (!points.some((p) => p.rate != null)) return [];
-    return points
-      .filter((p) => p.timestamp != null)
+    return (basalQuery.current?.points ?? [])
+      .filter((p) => p.timestamp != null && p.timestamp < basalUntil.getTime())
       .toSorted((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
   });
-  const maxBasalRate = $derived(basalQuery.error ? undefined : basalQuery.current?.maxBasalRate);
+  // A gap beside no rate above 0 still needs a lane to be drawn on.
+  const maxBasalRate = $derived.by(() => {
+    if (basalQuery.error) return undefined;
+    const max = basalQuery.current?.maxBasalRate;
+    return max === 0 && basalPoints.some((p) => p.rate == null) ? 1 : max;
+  });
   const basalAxisMax = $derived(maxBasalRate === undefined ? null : paddedAxisMax(0, maxBasalRate));
   const hasBasal = $derived(basalPoints.length > 0 && basalAxisMax !== null);
 
@@ -129,7 +135,7 @@
   // a scheduled-rate step line under the delivered rate, colored by origin.
   const basalFloor = $derived(basalTop + BASAL_LANE_HEIGHT - 2);
   function basalLaneY(rate: number, max: number): number {
-    return basalFloor - (rate / max) * (BASAL_LANE_HEIGHT - 4);
+    return basalFloor - Math.min(rate / max, 1) * (BASAL_LANE_HEIGHT - 4);
   }
 
   // Matches BasalTrack.getBasalOpacity so temp/manual delivery reads stronger
@@ -151,8 +157,8 @@
   }
 
   /**
-   * Step-after path over scheduledRate, held until the next point (last held to windowEnd). A point
-   * with no scheduled rate has no schedule covering it, so it breaks the path.
+   * Step-after path over scheduledRate, held until the next point (last held to basalUntil). A
+   * point with no scheduled rate has no schedule covering it, so it breaks the path.
    */
   function buildScheduledPath(xScale: (d: Date) => number, max: number): string {
     let d = "";
@@ -167,7 +173,7 @@
       const x2 =
         i < basalPoints.length - 1
           ? xScale(new Date(basalPoints[i + 1].timestamp ?? 0))
-          : xScale(windowEnd);
+          : xScale(basalUntil);
       const y = basalLaneY(p.scheduledRate, max);
       d += `${inRun ? "L" : "M"} ${x1} ${y} L ${x2} ${y} `;
       inRun = true;
@@ -205,7 +211,7 @@
 
   interface TooltipData {
     time: Date;
-    glucose: { sgv: number; color: string } | null;
+    glucose: { text: string; color: string } | null;
     stageLane: SleepLane | null;
     basalRate: number | null;
     /** The time has a basal lane but no known rate. */
@@ -225,7 +231,7 @@
       }
     }
     if (!best || bestDist > GLUCOSE_STALENESS_MS) return null;
-    return { sgv: best.sgv, color: best.color };
+    return { text: shownGlucoseWithUnit(best.sgv, best.outsideSensorRange), color: best.color };
   }
 
   function stageAt(at: number): SleepLane | null {
@@ -393,7 +399,7 @@
               {@const segEnd =
                 i < basalPoints.length - 1
                   ? new Date(basalPoints[i + 1].timestamp ?? 0)
-                  : windowEnd}
+                  : basalUntil}
               {#if point.rate == null}
                 {@const x1 = context.xScale(segStart)}
                 <Pattern
@@ -478,8 +484,7 @@
                     <div class="size-2 rounded-full bg-(--dot)" style:--dot={d.glucose.color}></div>
                     <span class="text-muted-foreground">Glucose</span>
                     <span class="ml-auto pl-3 font-medium tabular-nums">
-                      {bgText(d.glucose.sgv)}
-                      {bgLabel()}
+                      {d.glucose.text}
                     </span>
                   </div>
                 {/if}

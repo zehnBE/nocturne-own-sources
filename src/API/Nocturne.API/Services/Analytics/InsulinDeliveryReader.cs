@@ -53,7 +53,8 @@ public sealed record TreatmentRangeReads(
 
 /// <summary>
 /// <see cref="IStatisticsService.CalculateInsulinDeliveryStatistics"/> and its inputs, with the
-/// manual boluses behind <see cref="InsulinDeliveryStatistics.ManualBolus"/>.
+/// manual boluses behind <see cref="InsulinDeliveryStatistics.ManualBolus"/> as they are stored: a person can open
+/// one of them and save it, so none is cut to what it has given (<see cref="InsulinDeliveryReader.GivenSoFar"/>).
 /// </summary>
 public sealed record InsulinDeliveryRead(InsulinDeliveryStatistics Statistics, List<Bolus> ManualBoluses);
 
@@ -72,6 +73,7 @@ public sealed class InsulinDeliveryReader(
     ITempBasalRepository tempBasalRepository,
     IBasalInjectionRepository basalInjectionRepository,
     IStateSpanRepository stateSpanRepository,
+    IPumpSnapshotRepository pumpSnapshotRepository,
     IBasalSegmentService basalSegments,
     IStatisticsService statisticsService,
     ICategoryReadContext categoryReadContext,
@@ -122,6 +124,16 @@ public sealed class InsulinDeliveryReader(
     public Task<DeliveredBasal> DeliverAsync(
         BasalRecords records, DateTime startUtc, DateTime endUtc, BasalScheduleAccess schedule, CancellationToken ct) =>
         records.Within(startUtc, endUtc).DeliverAsync(schedule, UntilMills(endUtc), ct);
+
+    /// <summary>
+    /// Whether the person was on a pump in the window or shortly before it (<see cref="BasalRecords.ReadStart"/>): a
+    /// record of what one delivered, a suspension, or a status it sent. A status is device data, which the basal
+    /// figures do not ask for, so <see cref="DeliveredBasal.ScheduleMissingHours"/> goes by the records alone.
+    /// </summary>
+    public async Task<bool> ShowsAPumpAsync(DateTime from, DateTime to, CancellationToken ct) =>
+        (await pumpSnapshotRepository.GetLatestFromPumpAsync(to, ct) is { } status
+            && ChartDataService.PumpContactMills(status) >= BasalRecords.ReadStart(from).ToMills())
+        || (await ReadBasalAsync(from, to, ct)).HoldsAPumpRecord;
 
     /// <summary>
     /// The basal that left the pump between two instants, for the insulin its reservoir still holds. An injection does
@@ -226,6 +238,16 @@ public sealed class InsulinDeliveryReader(
             : BasalScheduleAccess.From(async ct =>
                 await ReadBasalScheduleAsync(StatisticsService.TempBasalReadStart(startUtc), endUtc, ct));
 
+    /// <summary>
+    /// <paramref name="boluses"/> with what each has given by now (<see cref="BolusDelivery.GivenBy"/>), which is what
+    /// a total counts of an extended bolus that still runs, as it does of a temp basal.
+    /// </summary>
+    public List<Bolus> GivenSoFar(IEnumerable<Bolus> boluses)
+    {
+        var now = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        return [.. boluses.Select(b => BolusDelivery.GivenBy(b, now))];
+    }
+
     private long UntilMills(DateTime endUtc) => StatisticsService.UntilMills(endUtc, timeProvider.GetUtcNow());
 
     /// <summary>Reads the profile's basal schedule over the window, as <see cref="IBasalSegmentService"/> gives it.</summary>
@@ -286,7 +308,7 @@ public sealed class InsulinDeliveryReader(
         await FillMissingScheduledRatesAsync(records.Insulin.TempBasals, schedule, ct);
         var basal = await DeliverAsync(records.Insulin.Basal, startDt, endDt, schedule, ct);
 
-        return new InsulinDeliveryRead(Calculate(records, basal, startDate, endDate), records.Insulin.ManualBoluses);
+        return new InsulinDeliveryRead(Calculate(records, basal, startDate, endDate), [.. await treatments.ManualBoluses]);
     }
 
     /// <summary>
@@ -340,8 +362,8 @@ public sealed class InsulinDeliveryReader(
 
         var (basal, algorithmBoluses) = await basalTask;
         return new InsulinRecords(
-            (await manualTask).ToList(),
-            [.. algorithmBoluses.Where(b => b.Timestamp >= from)],
+            GivenSoFar(await manualTask),
+            GivenSoFar(algorithmBoluses.Where(b => b.Timestamp >= from)),
             basal);
     }
 

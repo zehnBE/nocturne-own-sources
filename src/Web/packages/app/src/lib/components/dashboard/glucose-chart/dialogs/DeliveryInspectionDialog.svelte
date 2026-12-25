@@ -8,6 +8,7 @@
   import AlertTriangle from "@lucide/svelte/icons/triangle-alert";
   import { BasalDeliveryOrigin } from "@nocturne/charts/core";
   import { bgLabel, formatLocale, time, bgText, typedPercent } from "#lib/utils/formatting.js";
+  import { estimated, loopGlucoseText } from "#lib/utils/shown-glucose.svelte.js";
   import { missingSettingLabels } from "#lib/utils/missing-therapy-setting.svelte.js";
   import type { GlucoseThresholds, MissingTherapySetting } from "@nocturne/charts/core";
   import { getDataSourceDisplayName } from "#lib/utils/data-source-display.svelte.js";
@@ -122,7 +123,7 @@
     }
   });
 
-  // Format sensitivity ratio as percentage deviation with semantic label
+  // A ratio above 1 means the loop needs more insulin than its settings say, so less sensitivity.
   function formatSensitivity(ratio: number | undefined | null): string | null {
     if (ratio == null) return null;
     const deviation = Math.round((ratio - 1) * 100);
@@ -130,9 +131,9 @@
     if (deviation === 0) return "0% (nominal)";
     const prefix = typedPercent(deviation, true);
     // @wc-include
-    if (deviation > 0) return `${prefix} (more sensitive)`;
+    if (deviation > 0) return `${prefix} (less sensitive)`;
     // @wc-include
-    return `${prefix} (less sensitive)`;
+    return `${prefix} (more sensitive)`;
   }
 
   // Whether we have active modifiers to show
@@ -218,14 +219,19 @@
           {#if snapshot.currentBg != null}
             <span class="text-muted-foreground">Current BG</span>
             <span class="font-medium">
-              {bgText(snapshot.currentBg, glucoseUnits)} {bgLabel(glucoseUnits)}
+              {loopGlucoseText(
+                snapshot.currentBg,
+                snapshot.currentBgOutsideSensorRange,
+                glucoseUnits
+              )}
             </span>
           {/if}
 
           {#if snapshot.eventualBg != null}
             <span class="text-muted-foreground">Eventual BG</span>
             <span class="font-medium">
-              {bgText(snapshot.eventualBg, glucoseUnits)} {bgLabel(glucoseUnits)}
+              {estimated(bgText(snapshot.eventualBg, glucoseUnits), snapshot.forecastIsEstimate)}
+              {bgLabel(glucoseUnits)}
             </span>
           {/if}
 

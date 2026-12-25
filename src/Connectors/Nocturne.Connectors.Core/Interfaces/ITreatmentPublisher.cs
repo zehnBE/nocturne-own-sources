@@ -3,6 +3,7 @@ using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Contracts.V4.Repositories;
 
 namespace Nocturne.Connectors.Core.Interfaces;
 
@@ -24,6 +25,21 @@ public interface ITreatmentPublisher
 
     Task<bool> PublishCarbIntakesAsync(
         IEnumerable<CarbIntake> records,
+        string source,
+        WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Publishes the carbs of meals that a source gives twice, by the rule of <see cref="MealCarbs"/> over what is stored.
+    /// </summary>
+    /// <param name="records">The carbs of the boluses and of the entries that may be written.</param>
+    /// <param name="entries">Every entry of these meals.</param>
+    /// <param name="source">The source whose rows are compared.</param>
+    /// <param name="origin">How the write is announced.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>Whether the store took the write.</returns>
+    Task<bool> PublishMealCarbsAsync(
+        IEnumerable<CarbIntake> records,
+        IReadOnlyList<MealEntry> entries,
         string source,
         WriteOrigin origin, CancellationToken cancellationToken = default);
 
@@ -62,13 +78,21 @@ public interface ITreatmentPublisher
     /// (<see cref="SourceReadRange"/>) is then kept, whatever its stored time. Every position inside that range
     /// counts as read, so the batch must be a complete read of it.
     /// </param>
+    /// <param name="scheduleAsRead">
+    /// Whether the <see cref="TempBasal.ScheduledRate"/> of the records is the one in force when the batch was read,
+    /// not when each span ran. The newest span then keeps its rate, however long before the read it ended, so it is
+    /// wrong if the schedule changed in between. An older one that is not stored yet keeps it only
+    /// by the rule of <see cref="CompleteTempBasalsAsync"/>, and is otherwise stored with an unknown rate. The batch
+    /// must be the whole read, since the rule is judged by the rows stored for it.
+    /// </param>
     Task<bool> PublishTempBasalsAsync(
         IEnumerable<TempBasal> records,
         string source,
         WriteOrigin origin, CancellationToken cancellationToken = default,
         IReadOnlySet<string>? kept = null,
         bool reconcile = true,
-        Func<string, SourcePosition?>? positionOf = null);
+        Func<string, SourcePosition?>? positionOf = null,
+        bool scheduleAsRead = false);
 
     /// <summary>
     /// Gives each live temp basal of <paramref name="source"/> what it was stored without and the record of its
@@ -166,6 +190,45 @@ public interface ITreatmentPublisher
         string source,
         WriteOrigin origin, CancellationToken cancellationToken = default);
 
+    /// <inheritdoc cref="ISyncKeyedRepository{T}.GetLiveFromSourceAsync"/>
+    Task<IReadOnlyList<Bolus>> GetStoredBolusesAsync(
+        string source, DateTime from, DateTime to, CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="ISyncKeyedRepository{T}.GetLiveFromSourceAsync"/>
+    Task<IReadOnlyList<CarbIntake>> GetStoredCarbIntakesAsync(
+        string source, DateTime from, DateTime to, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Writes boluses whose amount the source changed onto their stored rows, where a publish would insert a second
+    /// bolus (<see cref="ISyncKeyedRepository{T}.ReplaceChangedAsync"/>). A row whose treatment Nightscout holds from
+    /// write-back is sent there again.
+    /// </summary>
+    /// <returns>How many rows changed. A failure of the store is thrown.</returns>
+    Task<int> ReplaceChangedBolusesAsync(
+        IReadOnlyList<ChangedRecord<Bolus>> changes,
+        string source,
+        WriteOrigin origin,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>As <see cref="ReplaceChangedBolusesAsync"/>, for the carbs of those boluses.</summary>
+    /// <returns>How many rows changed. A failure of the store is thrown.</returns>
+    Task<int> ReplaceChangedCarbIntakesAsync(
+        IReadOnlyList<ChangedRecord<CarbIntake>> changes,
+        string source,
+        WriteOrigin origin,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Soft-deletes each of <paramref name="rows"/>, boluses read of <paramref name="source"/>, that still holds the
+    /// amount it was read with, as a system sweep: the source can publish it again. The document that Nightscout holds
+    /// from write-back goes with it.
+    /// </summary>
+    /// <returns>How many rows were deleted. A failure of the store is thrown.</returns>
+    Task<int> DeleteUnchangedBolusesAsync(
+        IReadOnlyList<Bolus> rows,
+        string source,
+        CancellationToken cancellationToken = default);
+
     /// <param name="source">The connector data source the records were written under.</param>
     /// <param name="notAfter">Records dated later are not read (<see cref="DeviceClockSkew.LatestCredible"/>).</param>
     /// <param name="cancellationToken">Cancels the read.</param>
@@ -192,6 +255,19 @@ public interface ITreatmentPublisher
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// An estimate of the newest time <paramref name="source"/> gave, for a source with no record left whose time no
+    /// person changed, or null when none of its records was moved. The source's own time is not stored, so the
+    /// estimate can be after it.
+    /// </summary>
+    /// <param name="type">The sync data type to read, or null for every treatment type together.</param>
+    /// <param name="source">The connector data source the records were written under.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    Task<DateTime?> GetMovedTreatmentPointAsync(
+        SyncDataType? type,
+        string source,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// The legacy ids of the treatment records <paramref name="source"/> has stored with an event
     /// time in [<paramref name="from"/>, <paramref name="to"/>], each with that event time.
     /// </summary>
@@ -214,11 +290,27 @@ public interface ITreatmentPublisher
         int limit,
         CancellationToken cancellationToken = default);
 
+    /// <inheritdoc cref="ITreatmentService.GetClosedSpansFromSourceAsync"/>
+    Task<IReadOnlyList<StoredTreatmentKey>> GetClosedSpanTreatmentsAsync(
+        string source,
+        DateTime from,
+        DateTime before,
+        StoredTreatmentKey? after,
+        int limit,
+        CancellationToken cancellationToken = default);
+
     /// <summary>
-    /// The stored id of each live carb intake held under one of <paramref name="legacyIds"/>, keyed by
-    /// legacy id. A legacy id no live row holds is absent.
+    /// The live carb intakes held under one of <paramref name="legacyIds"/>, by legacy id.
     /// </summary>
-    Task<IReadOnlyDictionary<string, Guid>> GetStoredCarbIntakeIdsAsync(
+    Task<IReadOnlyDictionary<string, CarbIntake>> GetStoredCarbIntakesAsync(
+        IReadOnlyCollection<string> legacyIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The live boluses <paramref name="source"/> has stored under one of <paramref name="legacyIds"/>, by legacy id.
+    /// </summary>
+    Task<IReadOnlyDictionary<string, Bolus>> GetStoredBolusesAsync(
+        string source,
         IReadOnlyCollection<string> legacyIds,
         CancellationToken cancellationToken = default);
 
@@ -244,6 +336,20 @@ public interface ITreatmentPublisher
     /// as a system sweep, so the source can publish them again should they reappear.
     /// </summary>
     Task<int> DeleteTreatmentsAsync(
+        string source,
+        IReadOnlySet<string> legacyIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>As <see cref="DeleteTreatmentsAsync"/>, for the temp basals alone.</summary>
+    Task<int> DeleteTempBasalsAsync(
+        string source,
+        IReadOnlySet<string> legacyIds,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// As <see cref="DeleteTreatmentsAsync"/>, for the boluses and their calculations alone: carbs under the same ids stay.
+    /// </summary>
+    Task<int> DeleteBolusesAsync(
         string source,
         IReadOnlySet<string> legacyIds,
         CancellationToken cancellationToken = default);

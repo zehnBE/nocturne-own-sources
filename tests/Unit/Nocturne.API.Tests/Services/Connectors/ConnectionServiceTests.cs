@@ -328,7 +328,10 @@ public class ConnectionServiceTests
         _dataSources
             .Setup(d => d.GetDataSourceStatsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((IReadOnlyCollection<string> asked, CancellationToken _) =>
-                asked.ToDictionary(dataSource => dataSource, DataSourceStats.Empty));
+                asked.ToDictionary(dataSource => dataSource, dataSource => DataSourceStats.Empty(dataSource) with
+                {
+                    TypeBreakdown = dataSource == DataSources.OuraConnector ? new() { [SourceDataTypes.HeartRate] = 500 } : [],
+                }));
         _dataSources
             .Setup(d => d.ConnectorsWithRecordsSinceAsync(It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new HashSet<string>());
@@ -357,6 +360,23 @@ public class ConnectionServiceTests
             d => d.ConnectorHoldsDataAsync("Oura", It.IsAny<CancellationToken>()), Times.Once);
         _dataSources.Verify(
             d => d.GetConnectorDataSummaryAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task AConnectionWithAnErrorCarriesTheEndOfItsSource()
+    {
+        _statuses.Add(new ConnectorStatusDto
+        {
+            Id = "mylife", Name = "mylife", Status = ConnectionStatus.Error, IsEnabled = true, HasDatabaseConfig = true,
+            LastSuccessfulSync = Now.UtcDateTime.AddDays(-3),
+            StateReason = ConnectorSyncReason.SignInUnavailable, SourceEnd = ConnectorSourceEnd.MyLifeCloud,
+        });
+
+        var overview = await ListAsync();
+
+        var connection = overview.Connections.Should().ContainSingle().Subject;
+        connection.ErrorReason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+        connection.SourceEnd.Should().Be(ConnectorSourceEnd.MyLifeCloud);
     }
 
     [Fact]

@@ -3,8 +3,8 @@
 This repository is the source code of a modified version of Nocturne
 (<https://github.com/nightscout/nocturne>), licensed under the GNU Affero General Public License v3.0 like the original.
 
-- Based on upstream commit `95915fdde888c85e02d384924ac169b2d997c628`.
-- Modified on 2026-12-23.
+- Based on upstream commit `a2fe53d1cb5d190daa7998a492036bc9a27563f8`.
+- Modified on 2026-12-25.
 
 Files changed from that upstream commit (A added, M modified, D deleted):
 

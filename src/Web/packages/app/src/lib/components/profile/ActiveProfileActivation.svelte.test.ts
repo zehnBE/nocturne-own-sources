@@ -2,6 +2,7 @@ import { remoteQuery } from "#lib/test-stubs/remote-resource.js";
 import { render } from "vitest-browser-svelte";
 import { page } from "vitest/browser";
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { page as pageState } from "$app/state";
 
 let status_current: unknown;
 let renew_args: unknown[];
@@ -25,7 +26,8 @@ import { words } from "#lib/test-utils/words.js";
 
 const recorded = {
   id: "11111111-1111-1111-1111-111111111111",
-  baseProfileName: "Rhys",
+  baseProfileName: "Rhys@@@@@1700000000000",
+  displayName: "Rhys",
   percentage: 110,
   timeshiftHours: 1,
   origin: "User",
@@ -38,6 +40,7 @@ const recorded = {
 const reported = {
   id: "22222222-2222-2222-2222-222222222222",
   baseProfileName: "Pump",
+  displayName: "Pump",
   percentage: 100,
   timeshiftHours: 0,
   origin: "Uploader",
@@ -48,6 +51,7 @@ const reported = {
 
 describe("ActiveProfileActivation", () => {
   beforeEach(() => {
+    pageState.data = { effectivePermissions: ["therapy.readwrite"] };
     renew_args = [];
     end_args = [];
   });
@@ -110,5 +114,23 @@ describe("ActiveProfileActivation", () => {
       .element(page.getByText("No switch is active. The default profile applies."))
       .toBeVisible();
     expect(page.getByRole("button", { name: "End switch" }).elements()).toHaveLength(0);
+  });
+
+  it("shows a reader with therapy.read the switch and offers no action", async () => {
+    pageState.data = { effectivePermissions: ["therapy.read"] };
+    status_current = {
+      active: recorded,
+      recorded,
+      recordedSwitchesApply: true,
+      recordedProfileChanged: true,
+    };
+    await render(ActiveProfileActivation);
+
+    await expect.element(page.getByText("Recorded by Rhys G")).toBeVisible();
+    await expect.element(page.getByText("110%")).toBeVisible();
+    await expect
+      .element(page.getByText(/Rhys has changed since this switch was recorded/))
+      .toBeVisible();
+    expect(page.getByRole("button").elements()).toHaveLength(0);
   });
 });

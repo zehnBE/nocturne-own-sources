@@ -1,3 +1,5 @@
+using Nocturne.Infrastructure.Data.Extensions;
+
 namespace Nocturne.API.Tests.Infrastructure;
 
 /// <summary>
@@ -16,7 +18,7 @@ namespace Nocturne.API.Tests.Infrastructure;
 [Trait("Category", "Guard")]
 public class HistoryClampLiftAllowlistTests
 {
-    private const string Method = "WriteWithHistoryClampLiftedAsync";
+    private const string Method = nameof(HistoryClampLiftExtensions.WriteWithHistoryClampLiftedAsync);
 
     private static readonly string[] Allowed =
     [
@@ -61,6 +63,13 @@ public class HistoryClampLiftAllowlistTests
         // A run completed at a time before the clamp's window: it targets only running instances, which the clamp
         // shows, and reads back only the one it completed.
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/TrackerRepository.cs: TrackerRepository.CompleteInstanceAsync",
+        // A report is compared with the period of the configuration history it falls in, hidden or not, and changes it.
+        // No row is answered.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/AidConfigurationRepository.cs: AidConfigurationRepository.RecordAsync",
+        // The run a taken-back run had replaced can have ended before the clamp's window. The read only decides whether
+        // a start is refused and what it completes; the revert gives back only runs that are running again.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/TrackerRepository.cs: TrackerRepository.GetCompletedByAsync",
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/TrackerRepository.cs: TrackerRepository.RevertStartAsync",
         // The stamp of what write-back is sending and sent reaches rows the clamp hides, and returns only a count.
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/WriteBackSentStamp.cs: WriteBackSentStamp.RunAsync",
         // The pump fold judges each status against the ones around it and the spans already folded, hidden or not,
@@ -74,9 +83,14 @@ public class HistoryClampLiftAllowlistTests
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/PumpSnapshotRepository.cs: PumpSnapshotRepository.GetNearestReportingAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/PumpSnapshotRepository.cs: PumpSnapshotRepository.GetFirstOfSilenceAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/PumpSnapshotRepository.cs: PumpSnapshotRepository.GetPageAfterAsync",
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/PumpSnapshotRepository.cs: PumpSnapshotRepository.GetReportsAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/PumpSnapshotRepository.cs: PumpSnapshotRepository.GetByIdsPastClampAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/StateSpanRepository.cs: StateSpanRepository.GetStateSpansKeyedOrEndingPastClampAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/StateSpanRepository.cs: StateSpanRepository.GetStateSpansAroundPastClampAsync",
+        // The override fold opens no span for an override a person deleted, whoever uploads the status that repeats it.
+        // Both reads only decide that and are never answered.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/StateSpanRepository.cs: StateSpanRepository.GetDeletedOverridesAsync",
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/ApsSnapshotRepository.cs: ApsSnapshotRepository.GetSentOverridesAsync",
         // The same fold reads the pump suspends and resumes around an uploaded one.
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/DeviceEventRepository.cs: DeviceEventRepository.GetKeyedTimelineAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/DeviceEventRepository.cs: DeviceEventRepository.GetFirstKeyedAfterAsync",
@@ -96,7 +110,7 @@ public class HistoryClampLiftAllowlistTests
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/StateSpanRepository.cs: StateSpanRepository.SupersedersOfAsync",
         // A fold hands back the spans it read past the clamp. One the clamp hides may end earlier, never inside the
         // window, and is not answered.
-        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/StateSpanRepository.cs: StateSpanRepository.UpdateStateSpansAsync",
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/StateSpanRepository.cs: StateSpanRepository.UpdateBatchAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/SystemEventRepository.cs: SystemEventRepository.HiddenRowsAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/SystemEventRepository.cs: SystemEventRepository.SaveBatchAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/SyncUpsertRepositoryBase.cs: SyncUpsertRepositoryBase.SplitUpsertsAsync",
@@ -139,9 +153,14 @@ public class HistoryClampLiftAllowlistTests
         // A record that takes the place of a re-sent treatment's row deletes that row whether or not the clamp
         // hides it, as the upsert after it matches; nothing of it is answered.
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/V4RepositoryBase.cs: V4RepositoryBase.DeleteReplacedAsync",
+        // A move stamps the reading it has just written, by id, though the edit dated it before the window; it returns only a count.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/V4RepositoryBase.cs: V4RepositoryBase.StampNoEarlierAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/StateSpanLegacyKeys.cs: StateSpanLegacyKeys.GetHeldLegacyIdsAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/DecomposedTreatmentKeys.cs: DecomposedTreatmentKeys.GetHeldLegacyIdsAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/DecomposedTreatmentKeys.cs: DecomposedTreatmentKeys.GetStoredGroupRowsAsync",
+        // The rows at a re-sent treatment's time decide only which stored treatment it is written over. The writer is
+        // answered what it sent, under that treatment's id.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/DecomposedTreatmentKeys.cs: DecomposedTreatmentKeys.GetStoredAtAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/DeviceStatusExtrasRepository.cs: DeviceStatusExtrasRepository.FindStoredAsync",
         // The client ids held under a re-sent treatment's synthetic and content ids decide only the id it is
         // written under, and whether a user delete of its own record skips it; no row reaches the caller.
@@ -151,6 +170,13 @@ public class HistoryClampLiftAllowlistTests
         // answered as the writer sent it, under that id.
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/CarbIntakeRepository.cs: CarbIntakeRepository.GetGroupCarbsAsync",
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/CarbIntakeRepository.cs: CarbIntakeRepository.UpdateStoredMealHalvesAsync",
+        // An edit of a served food log may date its held copy before the window. Only the copy's id is read, to hand
+        // it the food lines and food entries of the served row, which the writer read.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/CarbIntakeRepository.cs: CarbIntakeRepository.FoodLogRetirement.RetireAsync",
+        // Takes the user's mark off deleted food logs that are live again in their other form. Nothing is read.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Extensions/FoodLogForms.cs: FoodLogForms.ReleaseFoodLogKeysAsync",
+        // Whether a food log is live in its other form, as the restore's key check asks. No row is answered.
+        "src/Infrastructure/Nocturne.Infrastructure.Data/Extensions/FoodLogForms.cs: FoodLogForms.LiveFoodLogKeysAsync",
         // Who wrote the boluses of a group, and the group a deleted bolus was in, decide only whose the carbs of the
         // group are and which group a bolus is written back into. No row is answered.
         "src/Infrastructure/Nocturne.Infrastructure.Data/Repositories/V4/BolusRepository.cs: BolusRepository.GetGroupBolusesAsync",
@@ -163,21 +189,29 @@ public class HistoryClampLiftAllowlistTests
         "src/Infrastructure/Nocturne.Infrastructure.Data/Services/Deduplication/LinkedRecordTypes.cs: LinkedRecordTypes.UnlinkedAsync",
     ];
 
-    private static readonly IReadOnlyList<string> Callers = Scan();
+    private static readonly AllowlistFence Callers = new(
+        $"{Method} lifts the member history clamp", Allowed, AllowlistFence.Using(typeof(HistoryClampLiftExtensions), Method));
 
     [Fact]
-    public void OnlyTheAllowlistLiftsTheClamp()
-    {
-        Callers.Except(Allowed).Should().BeEmpty(
-            $"{Method} lifts the member history clamp; allowlist a new caller here deliberately");
-    }
+    public void OnlyTheAllowlistLiftsTheClamp() => Callers.ShouldAdmitOnlyTheListed();
 
     [Fact]
-    public void EveryAllowlistEntryStillCallsIt()
-    {
-        Allowed.Except(Callers).Should().BeEmpty("a stale entry would silently cover a future call in that member");
-    }
+    public void EveryAllowlistEntryStillCallsIt() => Callers.ShouldHaveNoStaleEntry();
 
-    private static List<string> Scan() =>
-        RepoSources.Src.SelectMany(source => SourceMentions.Calling(source, [Method])).ToList();
+    [Theory]
+    [InlineData("using L = Nocturne.Infrastructure.Data.Extensions.HistoryClampLiftExtensions;\nclass C { object M(NocturneDbContext db) => L.WriteWithHistoryClampLiftedAsync(db); }")]
+    [InlineData("using static Nocturne.Infrastructure.Data.Extensions.HistoryClampLiftExtensions;\nclass C { object M(NocturneDbContext db) => db.WriteWithHistoryClampLiftedAsync(); }")]
+    [InlineData("using Nocturne.Infrastructure.Data.Extensions;\nclass C { object M(NocturneDbContext db) => db.WriteWithHistoryClampLiftedAsync(); }")]
+    public void TheGuardSeesALiftHoweverItIsSpelt(string source) =>
+        Callers.Unlisted(new SourceFile("src/X.cs", source), "global using Nocturne.Infrastructure.Data;").Should().Equal("src/X.cs: C.M");
+
+    [Fact]
+    public void AMethodOfTheSameNameOnAnotherTypeIsNotALift()
+    {
+        var found = Callers.FoundIn(new SourceFile(
+            "src/X.cs", $"class Other {{ public void {Method}() {{ }} }} class C {{ void M(Other o) => o.{Method}(); }}"));
+
+        found.Unbound.Should().BeEmpty();
+        found.Members.Should().BeEmpty();
+    }
 }

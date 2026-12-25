@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Infrastructure;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Events;
@@ -132,6 +133,63 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
         return new SyncUpsert<TModel>(await InsertAsync(ctx, entity, origin, ct), Created: true);
     }
 
+    /// <inheritdoc cref="IRepeatableCreateRepository{T}.CreateOnceAsync" />
+    /// <remarks>
+    /// Two creates of one id can run at the same time, when the sender repeats one the server still works on. The one
+    /// that loses the insert runs again and then finds the row. When it still finds none, the row is one the writer cannot reach:
+    /// another tenant's, or one the history clamp hides, which the writer could not edit by its id either.
+    /// </remarks>
+    public async Task<TModel> CreateOnceAsync(TModel model, bool repeat, WriteOrigin origin, CancellationToken ct = default)
+    {
+        for (var again = false; ; again = true)
+        {
+            try
+            {
+                return await StoreOnceAsync(model, repeat, origin, ct);
+            }
+            catch (DbUpdateException ex) when (ex.IsPrimaryKeyViolationOf<TEntity>())
+            {
+                if (again)
+                    throw IdBlocked(model.Id);
+            }
+        }
+    }
+
+    private static RecreationBlockedException IdBlocked(Guid id) =>
+        new(typeof(TModel).Name, RecreationBlockedException.RecordIdIdentity(id));
+
+    /// <remarks>
+    /// Only the lookup is cancelled with the request: a row stored or changed without its links and reactions would
+    /// wait for a repeat.
+    /// </remarks>
+    private async Task<TModel> StoreOnceAsync(TModel model, bool repeat, WriteOrigin origin, CancellationToken ct)
+    {
+        using var live = LiveWriteScope.Open(origin == WriteOrigin.Live);
+        using var untold = UntoldGroups.Watch(origin);
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var stored = await ctx.Set<TEntity>().IncludingDeleted().FirstOrDefaultAsync(e => e.Id == model.Id, ct);
+        if (stored is null)
+            return await InsertAsync(ctx, ToEntity(model), origin, CancellationToken.None);
+
+        if (stored.DeletedAt is not null || stored.SyncKey() is not null || DataSources.IsConnector(stored.DataSource))
+            throw IdBlocked(model.Id);
+
+        if (!repeat)
+            return ToDomain(stored);
+
+        var before = ToDomain(stored);
+        model.LegacyId = before.LegacyId;
+        model.AdditionalProperties ??= before.AdditionalProperties;
+        WriteSyncUpsert(stored, model, hidden: false);
+        V4RecordTables.CutRecordTimes(ctx.Entry(stored));
+        var changed = HasMaterialChange(ctx, stored);
+        if (stored is IPatientDeviceLinkedEntity { PatientDeviceId: var link } && model is IDeviceAttributed attributed)
+            attributed.PatientDeviceId = link;
+        if (changed)
+            await UpdateAsync(model.Id, model, origin, CancellationToken.None);
+        return await CompleteCreateAsync(model.Id, before, changed, origin, CancellationToken.None);
+    }
+
     /// <summary>
     /// Writes a create onto the stored row its sync key matched, on both the single and the batch
     /// path. The caller never read that row, so a type holding server-resolved state the write
@@ -149,15 +207,15 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
     /// </summary>
     /// <remarks>
     /// The caller never read the row, so a resend whose device has since become ambiguous, or could not be
-    /// looked up, would otherwise unattribute it (<see cref="V4RepositoryBase{TModel,TEntity}.SettleDeviceLink"/>).
+    /// looked up, would otherwise unattribute it (<see cref="V4RepositoryBase{TModel,TEntity}.SettleDeviceLinks"/>).
     /// </remarks>
     private void WriteSyncUpsert(TEntity existing, TModel model, bool hidden)
     {
         var storedLegacyId = existing.LegacyId;
         var storedCorrelationId = existing.CorrelationId;
-        var storedDeviceLink = DeviceLinkOf(existing);
+        var storedDeviceLinks = DeviceLinks.Of(existing);
         WriteOnto(existing, () => ApplySyncUpsert(existing, model));
-        SettleDeviceLink(existing, storedDeviceLink);
+        SettleDeviceLinks(existing, storedDeviceLinks);
         if (!string.IsNullOrEmpty(storedLegacyId))
             existing.LegacyId = storedLegacyId;
         if (hidden || existing.CorrelationId is null)
@@ -241,6 +299,23 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
         return targets;
     }
 
+    /// <inheritdoc cref="ISyncKeyedRepository{T}.FindUpsertTargetsAsync" />
+    public async Task<IEnumerable<(TModel Sent, TModel Stored)>> FindUpsertTargetsAsync(
+        IReadOnlyCollection<TModel> records, CancellationToken ct = default)
+    {
+        var keyed = records
+            .Select(record => (Record: record, Entity: ToEntity(record)))
+            .Where(r => r.Entity.SyncKey() is not null)
+            .ToList();
+        if (keyed.Count == 0)
+            return [];
+
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var stored = await ctx.Set<TEntity>().AsNoTracking().GoverningRowsBySyncKeyAsync(keyed.Select(r => r.Entity), ct);
+        return [.. keyed.Where(r => stored.ContainsKey(r.Entity.SyncKey()!))
+            .Select(r => (r.Record, ToDomain(stored[r.Entity.SyncKey()!])))];
+    }
+
     /// <inheritdoc cref="ISyncKeyedRepository{T}.OfStoredGroupsAsync" />
     public async Task<IEnumerable<TModel>> OfStoredGroupsAsync(
         IReadOnlyCollection<TModel> records, CancellationToken ct = default)
@@ -262,6 +337,139 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
             .Select(e => SoftDeleteDedupExtensions.SyncKey(e.DataSource, e.SyncIdentifier))
             .ToHashSet();
         return [.. keyed.Where(r => held.Contains(r.Entity.SyncKey())).Select(r => r.Record)];
+    }
+
+    /// <inheritdoc cref="ISyncKeyedRepository{T}.GetLiveFromSourceAsync" />
+    public async Task<IReadOnlyList<TModel>> GetLiveFromSourceAsync(
+        string dataSource, DateTime from, DateTime to, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var rows = await ctx.Set<TEntity>().AsNoTracking()
+            .Where(e => e.DataSource == dataSource && e.Timestamp >= from && e.Timestamp <= to)
+            .ToListAsync(ct);
+        return [.. rows.Select(ToDomain)];
+    }
+
+    /// <inheritdoc cref="ISyncKeyedRepository{T}.GetLiveBySyncIdentifierAsync" />
+    public async Task<IReadOnlyList<TModel>> GetLiveBySyncIdentifierAsync(
+        string dataSource, IReadOnlyCollection<string> syncIdentifiers, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var rows = await ctx.LookUpPlannedForAsync(
+            syncIdentifiers.Count,
+            token => ctx.Set<TEntity>().AsNoTracking()
+                .Where(e => e.DataSource == dataSource && syncIdentifiers.Contains(e.SyncIdentifier!))
+                .ToListAsync(token),
+            ct);
+        return [.. rows.Select(ToDomain)];
+    }
+
+    /// <inheritdoc cref="ISyncKeyedRepository{T}.ReplaceChangedAsync" />
+    /// <remarks>
+    /// The unique index on the sync key counts live rows only, so a row that a user deleted would not stop the
+    /// write. <see cref="MatchChangedAsync"/> does, as it stops an upsert. A changed row can match another
+    /// event than before, so its duplicate group is judged again once the write has committed. The stored
+    /// correlation id stays, as the two halves of a meal are changed apart: a publish that names another group moves
+    /// the rest of the stored one with it.
+    /// </remarks>
+    public Task<IReadOnlyList<TModel>> ReplaceChangedAsync(
+        string dataSource, IReadOnlyList<ChangedRecord<TModel>> changes, WriteOrigin origin, CancellationToken ct = default) =>
+        AgainAfterAnEditAsync(() => ReplaceStoredAsync(dataSource, changes, origin, ct));
+
+    private async Task<IReadOnlyList<TModel>> ReplaceStoredAsync(
+        string dataSource, IReadOnlyList<ChangedRecord<TModel>> changes, WriteOrigin origin, CancellationToken ct)
+    {
+        if (changes.Count == 0)
+            return [];
+
+        using var live = LiveWriteScope.Open(origin == WriteOrigin.Live);
+        using var untold = UntoldGroups.Watch(origin);
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var split = await ctx.ExecuteInTransactionJudgedByCommitAsync(
+            async token =>
+            {
+                var attempt = UpsertSplit.Empty([]);
+                foreach (var (row, record) in await MatchChangedAsync(ctx, dataSource, changes, token))
+                {
+                    var before = ToDomain(row);
+                    WriteSyncUpsert(row, record, hidden: false);
+                    KeepCorrelationId(row, before.CorrelationId);
+                    attempt.Classify(ctx, row, before);
+                }
+
+                await attempt.SaveAsync(ctx, token);
+                await ctx.RecordSourceChangeAsync<TEntity>(attempt.MateriallyChanged.Count, dataSource, AuditContext, token);
+                return attempt;
+            },
+            standsWithoutCheck: attempt => attempt.UpdatedInPlace.Count == 0,
+            ct: ct);
+
+        if (split.MateriallyChanged.Count == 0)
+            return [];
+
+        var moves = await RelinkCommittedAsync(split.MateriallyChanged, ct);
+        List<TModel> changed = [.. split.MateriallyChanged.Select(ToDomain)];
+        await RaiseBroadcastAsync(
+            [], changed, [], origin, ct,
+            vacated: split.Vacated,
+            hidden: moves.HiddenWith(HiddenCopies(split.MateriallyChanged)),
+            joined: moves.Joined);
+        await AnnounceShownAsync(moves, split.MateriallyChanged, origin, ct);
+        return changed;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="row"/> holds <paramref name="amount"/> of what the type counts
+    /// (<see cref="ChangedRecord{TRecord}.StoredAmount"/>). A type that counts nothing has no row to replace.
+    /// </summary>
+    protected virtual bool HoldsAmount(TEntity row, double amount) => false;
+
+    /// <summary>
+    /// The tracked row each of <paramref name="changes"/> replaces, with the record. A change is left out when its
+    /// stored keys name no row or more than one, when that row holds another amount than the change expects, when
+    /// another change names the same row or the same new key, and when the new key is held by a live row, by a row
+    /// that a user deleted or by the block of an erased one.
+    /// </summary>
+    private async Task<List<(TEntity Row, TModel Record)>> MatchChangedAsync(
+        NocturneDbContext ctx, string dataSource, IReadOnlyList<ChangedRecord<TModel>> changes, CancellationToken ct)
+    {
+        var storedKeys = changes.SelectMany(change => change.StoredKeys).Distinct().ToList();
+        var rowsByKey = (await ctx.Set<TEntity>()
+                .Where(e => e.DataSource == dataSource
+                    && (storedKeys.Contains(e.SyncIdentifier!)
+                        || (e.SyncIdentifier == null && storedKeys.Contains(e.LegacyId!))))
+                .ToListAsync(ct))
+            .ToLookup(e => e.SyncIdentifier ?? e.LegacyId!, StringComparer.Ordinal);
+
+        var matched = changes
+            .Select(change => (
+                change.Record,
+                change.StoredAmount,
+                Key: ToEntity(change.Record),
+                Rows: change.StoredKeys.Distinct().SelectMany(key => rowsByKey[key]).ToList()))
+            .Where(match => match.Rows.Count == 1
+                && HoldsAmount(match.Rows[0], match.StoredAmount)
+                && match.Key.SyncKey() is not null)
+            .ToList();
+        if (matched.Count == 0)
+            return [];
+
+        var entities = matched.Select(match => match.Key).ToList();
+        var held = await ctx.Set<TEntity>().IncludingDeleted().AsNoTracking().GoverningRowsBySyncKeyAsync(entities, ct);
+        var blocked = await ctx.GetStoredSyncKeyBlocksAsync(entities, ct);
+        var claimsOnRow = matched.CountBy(match => match.Rows[0].Id).ToDictionary();
+        var claimsOnKey = matched.CountBy(match => match.Key.SyncKey()!, StringComparer.Ordinal).ToDictionary(StringComparer.Ordinal);
+
+        return
+        [
+            .. matched
+                .Where(match => match.Key.SyncKey()! is var key
+                    && !held.ContainsKey(key)
+                    && !blocked.Contains(key)
+                    && claimsOnRow[match.Rows[0].Id] == 1
+                    && claimsOnKey[key] == 1)
+                .Select(match => (match.Rows[0], match.Record)),
+        ];
     }
 
     /// <summary>
@@ -286,9 +494,38 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
     protected virtual bool KeepsRowsMatchedByLegacyId => false;
 
     /// <summary>
-    /// SyncId-upsert split: intra-batch keep-last per (DataSource, SyncIdentifier), the last record taking
-    /// the device link of an earlier one when it has none of its own, then match existing
-    /// rows in the DB by that key and apply the write to them. Persists the updates inside the
+    /// Whether the newest document counts when a Nightscout holds more than one with one sync key: the one MongoDB made
+    /// last (<see cref="MongoObjectId.IsOlder"/>), since a document says nothing more of when it was written. The row
+    /// takes its legacy id, so a later read of either document is judged the same; one that keeps its own
+    /// (<see cref="TakenLegacyIdsAsync"/>) follows an edit of the older document until the newest is read again. In an
+    /// upload the later write counts.
+    /// </summary>
+    protected virtual bool NewestDocumentCounts => !KeepsRowsMatchedByLegacyId && NightscoutDocuments.AreUnderWay;
+
+    /// <summary>
+    /// The legacy ids of the entities of <paramref name="newer"/> that the rows they are written onto take. A row keeps its own when
+    /// write-back may have sent it, since the echo of that send is known by it, and when another row, or a record the
+    /// user deleted, holds the new one.
+    /// </summary>
+    private static async Task<IReadOnlySet<string>> TakenLegacyIdsAsync(
+        NocturneDbContext ctx, IEnumerable<(TEntity Entity, TEntity Existing)> newer, CancellationToken ct)
+    {
+        var taking = newer
+            .Where(n => n.Existing is not IWriteBackSent sent || !LegacyWireIdLookups.MaySend(
+                sent.WriteBackSentFingerprint, sent.WrittenLive, n.Existing.DataSource, DataSources.NightscoutConnector))
+            .Select(n => n.Entity)
+            .ToList();
+        if (taking.Count == 0)
+            return new HashSet<string>();
+
+        var held = (await BlockingLegacyIdsAsync(ctx, taking, ct)).Held;
+        return taking.Select(e => e.LegacyId!).Where(id => !held.Contains(id)).ToHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// SyncId-upsert split: intra-batch keep-last per (DataSource, SyncIdentifier), or keep-newest where
+    /// <see cref="NewestDocumentCounts"/>, the kept record taking each device link of another when it has none of its
+    /// own, then match existing rows in the DB by that key and apply the write to them. Persists the updates inside the
     /// transaction before returning so the base's insert loop (which clears the tracker) doesn't lose them.
     /// A key held by a row the user deleted drops the record from the batch, per
     /// <see cref="SoftDeleteDedupExtensions.WhereBlocksRecreation{TEntity}"/>, and is counted in
@@ -303,19 +540,27 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
     protected override async Task<UpsertSplit> SplitUpsertsAsync(
         NocturneDbContext ctx, List<TEntity> entities, IReadOnlySet<Guid> matchedByLegacyId, CancellationToken ct)
     {
+        var now = ctx.Clock.GetUtcNow();
+        var newestCounts = NewestDocumentCounts;
+        bool IsOlder(TEntity entity, TEntity than) => newestCounts && MongoObjectId.IsOlder(entity.LegacyId, than.LegacyId, now);
+
         // Records without both keys keep a unique grouping key so they're not collapsed.
         var byKey = entities.GroupBy(e => e.SyncKey() is { } key ? $"sync|{key}" : $"id|{e.Id}").ToList();
+        List<TEntity> heldByAnother = [];
         entities = byKey
             .Select(g =>
             {
-                var last = g.Last();
-                if (last is IPatientDeviceLinkedEntity linked)
-                    linked.PatientDeviceId ??= g.Select(DeviceLinkOf).LastOrDefault(link => link is not null);
-                return last;
+                // Starts at the last, so that one whose age is not known counts only when it is read last.
+                var kept = g.Aggregate(g.Last(), (kept, next) => IsOlder(kept, next) ? next : kept);
+                var links = DeviceLinks.Of(kept).Or(g.Select(DeviceLinks.Of).Aggregate((earlier, later) => later.Or(earlier)));
+                if (kept is IDeviceLinkedEntity device)
+                    device.DeviceId = links.DeviceId;
+                if (kept is IPatientDeviceLinkedEntity linked)
+                    linked.PatientDeviceId = links.PatientDeviceId;
+                heldByAnother.AddRange(g.Where(e => !string.IsNullOrEmpty(e.LegacyId) && e.LegacyId != kept.LegacyId));
+                return kept;
             })
             .ToList();
-        List<TEntity> heldByAnother =
-            [.. byKey.SelectMany(g => g.Where(e => !string.IsNullOrEmpty(e.LegacyId) && e.LegacyId != g.Last().LegacyId))];
 
         if (!entities.Any(e => e.SyncKey() is not null))
             return UpsertSplit.Empty(entities);
@@ -324,6 +569,16 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
             token => ctx.Set<TEntity>().IncludingDeleted().GoverningRowsBySyncKeyAsync(entities, token), ct);
         var hidden = await HiddenAsync(ctx, existingByKey.Values, ct);
         var blocked = await ctx.GetStoredSyncKeyBlocksAsync(entities, ct);
+
+        // A row of a treatment an import read as re-typed is no document of the dose any more, and is handed over later.
+        bool IsRanked(TEntity existing) => existing.DeletedAt == null
+            && !(existing.LegacyId is { } id && NightscoutImport.Rows?.IsRetyped(typeof(TModel), id) == true);
+        var takenLegacyIds = await TakenLegacyIdsAsync(
+            ctx,
+            entities.Where(e => e.SyncKey() is { } key && existingByKey.TryGetValue(key, out var row)
+                    && IsRanked(row) && !hidden.Contains(row) && IsOlder(row, e))
+                .Select(e => (e, existingByKey[e.SyncKey()!])),
+            ct);
 
         var toInsert = new List<TEntity>();
         var split = UpsertSplit.Empty(toInsert);
@@ -344,9 +599,17 @@ public abstract class SyncUpsertRepositoryBase<TModel, TEntity> : SyncKeyedRepos
                     continue;
                 }
 
+                if (IsRanked(existing) && IsOlder(entity, existing))
+                {
+                    heldByAnother.Add(entity);
+                    continue;
+                }
+
                 var before = ToDomain(existing);
                 var isHidden = hidden.Contains(existing);
                 WriteSyncUpsert(existing, ToDomain(entity), isHidden);
+                if (entity.LegacyId is { } taken && takenLegacyIds.Contains(taken))
+                    existing.LegacyId = taken;
                 if (isHidden)
                     RefuseMoveIntoWindow(ctx, existing);
                 split.Classify(ctx, existing, before, isHidden ? entity : null);

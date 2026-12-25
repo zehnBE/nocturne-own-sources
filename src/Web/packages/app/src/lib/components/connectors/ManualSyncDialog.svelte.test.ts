@@ -1,7 +1,8 @@
-import { ConnectorSyncReason } from "#lib/api/index.js";
+import { ConnectorSourceEnd, ConnectorSyncReason } from "#lib/api/index.js";
 import { render } from "vitest-browser-svelte";
 import { page } from "vitest/browser";
 import { describe, it, expect } from "vitest";
+import { page as pageState } from "$app/state";
 import { SyncPhase, type SyncResult } from "@nocturne/api-client";
 import type { SyncProgressEvent } from "#lib/websocket/types.js";
 
@@ -69,6 +70,20 @@ describe("ManualSyncDialog", () => {
     await expect.element(page.getByText(/\dms$/)).not.toBeInTheDocument();
   });
 
+  it("says that the source ended beside why the sync failed", async () => {
+    await renderDialog({
+      dexcom: {
+        success: false,
+        reason: ConnectorSyncReason.SourceUnreachable,
+        sourceEnd: ConnectorSourceEnd.MyLifeCloud,
+      },
+    });
+
+    await expect
+      .element(page.getByText(/The service did not answer.*mylife Cloud ends/))
+      .toBeVisible();
+  });
+
   it("reports a partial outcome with the failed connector's message", async () => {
     await renderDialog({
       dexcom: { success: true, durationMs: 900 },
@@ -86,20 +101,20 @@ describe("ManualSyncDialog", () => {
     await expect.element(page.getByText("40ms")).toBeVisible();
   });
 
-  it("reports the count a failed sync still landed", async () => {
+  it("counts only what was saved when the save of another kind of data failed", async () => {
     await renderDialog({
       dexcom: {
         success: false,
         reason: ConnectorSyncReason.PublishFailed,
-        errors: ["Failed to sync Notes: the source refused the request"],
-        itemsSynced: { Glucose: 288, Boluses: 12 },
+        errors: ["Boluses publish failed"],
+        itemsSynced: { Glucose: 288, Boluses: 0 },
       },
     });
 
     await expect
       .element(page.getByText("Nocturne could not save the data it fetched. Try again later."))
       .toBeVisible();
-    await expect.element(page.getByText("300 items synced")).toBeVisible();
+    await expect.element(page.getByText("288 items synced")).toBeVisible();
   });
 
   it("reports a zero count for a failed sync that landed nothing", async () => {
@@ -164,6 +179,7 @@ describe("ManualSyncDialog", () => {
 
   // A refused record was answered but not stored; without the count the sync reads as clean.
   it("says how many records could not be stored and where they are kept", async () => {
+    pageState.data = { user: { name: "Anna" }, effectivePermissions: ["tenant.settings"] };
     await renderDialog({
       dexcom: {
         success: true,
@@ -204,6 +220,21 @@ describe("ManualSyncDialog", () => {
         page.getByText(/1 dose was not added or updated because Nocturne could not read the amount/)
       )
       .toBeVisible();
+  });
+
+  it("says that the next syncs get what a sync left out", async () => {
+    await renderDialog({
+      nightscout: {
+        success: true,
+        itemsSynced: { Glucose: 10 },
+        historyToCome: {
+          from: new Date(2026, 4, 1).toISOString(),
+          to: new Date(2026, 4, 15).toISOString(),
+        },
+      },
+    });
+
+    await expect.element(page.getByText(/^In the next syncs, Nocturne gets/)).toBeVisible();
   });
 
   it("says how many records another source holds", async () => {

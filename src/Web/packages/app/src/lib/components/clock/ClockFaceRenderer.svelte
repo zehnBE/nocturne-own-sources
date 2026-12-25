@@ -28,12 +28,14 @@
     elementInfo,
     elementSize,
     getElementColor,
+    isFilledByGlucose,
     getFontClass,
     getFontWeightClass,
     isBackgroundChart,
   } from "#lib/clock-builder/index.js";
   import { faceUnits, renderClockElementValue } from "#lib/components/clock/element-value.js";
   import TrendArrow from "@nocturne/ui/ui/trend-arrow.svelte";
+  import { shownDirection } from "@nocturne/ui/glucose";
   import ClockChart from "#lib/components/clock/ClockChart.svelte";
   import ClockTrackers from "#lib/components/clock/ClockTrackers.svelte";
   import {
@@ -52,6 +54,7 @@
   } from "#lib/components/clock/screensaver-math.js";
   import ScreensaverPulse from "#lib/components/clock/ScreensaverPulse.svelte";
   import { isClockReadingStale } from "#lib/components/clock/staleness.js";
+  import { serverTime } from "#lib/stores/server-clock.svelte.js";
   import { summaryReads } from "#lib/stores/current-glucose-status.svelte.js";
   import { glucoseReadingText } from "#lib/utils/glucose-reading-text.svelte.js";
 
@@ -92,13 +95,14 @@
 
   const currentBG = $derived(glucose.currentBG);
   const direction = $derived(glucose.direction);
+  const arrowDirection = $derived(shownDirection(direction, glucose.outsideSensorRange));
   const lastUpdated = $derived(glucose.lastUpdated);
 
   const clock = new Now(1000);
   const currentTime = $derived(new Date(clock.current));
 
   const isStale = $derived(
-    isClockReadingStale(config?.settings?.staleMinutes, lastUpdated, currentTime.getTime())
+    isClockReadingStale(config?.settings?.staleMinutes, lastUpdated, serverTime(clock.current))
   );
 
   // A stale reading has no range, so neither its colours nor its text claim one.
@@ -127,6 +131,7 @@
     return null;
   });
 
+  const filled = $derived(isFilledByGlucose(config?.settings, faceStatus));
   const bgStyle = $derived(clockBackgroundStyle(config?.settings, faceStatus, "var(--background)"));
 
   const hasImage = $derived(backgroundImageUrl(config?.settings) !== undefined);
@@ -280,7 +285,10 @@
 
 {#snippet placeholder(element: ClockElement)}
   {@const info = elementInfo(element.type)}
-  <span class="leading-none italic opacity-60" style={buildStyleString(element, faceStatus, scale)}>
+  <span
+    class="leading-none italic"
+    style={buildStyleString(element, faceStatus, scale, filled, true)}
+  >
     {info ? shortElementName(info.type) : element.type}
   </span>
 {/snippet}
@@ -301,15 +309,22 @@
         />
       {/if}
     </div>
+  {:else if isStale && (element.type === "arrow" || element.type === "delta")}
+    <!-- A trend describes the reading as it was, so an old one has none. -->
+    {#if editor}
+      {@render placeholder(element)}
+    {/if}
   {:else if element.type === "arrow"}
     {@const size = elementSize(element) * scale}
     {@const customCss = buildCustomCssString(element)}
     <div
       class="flex items-center"
-      style="color: {getElementColor(element, faceStatus)}; opacity: {element.style?.opacity ??
-      1.0};{customCss ? ` ${customCss}` : ''}"
+      style="color: {getElementColor(element, faceStatus, filled)}; opacity: {element.style
+        ?.opacity ?? 1.0};{customCss ? ` ${customCss}` : ''}"
     >
-      <TrendArrow {direction} {size} />
+      {#if arrowDirection !== null}
+        <TrendArrow direction={arrowDirection} {size} />
+      {/if}
     </div>
   {:else if element.type === "tracker" || element.type === "trackers"}
     {@const trackers = visibleTrackers(element, faceData.data, clock.current)}
@@ -322,8 +337,8 @@
         show={element.show}
         size={elementSize(element) * scale}
         class="{getFontClass(element.style?.font)} {getFontWeightClass(element.style?.fontWeight)}"
-        style="color: {getElementColor(element, faceStatus)}; opacity: {element.style?.opacity ??
-        1.0};{customCss ? ` ${customCss}` : ''}"
+        style="color: {getElementColor(element, faceStatus, filled)}; opacity: {element.style
+          ?.opacity ?? 1.0};{customCss ? ` ${customCss}` : ''}"
       />
     {/if}
   {:else}
@@ -341,8 +356,14 @@
       <span
         class="leading-none tabular-nums {getFontClass(element.style?.font)} {getFontWeightClass(
           element.style?.fontWeight
-        )} {isStale && element.type === 'sg' ? 'line-through opacity-60' : ''}"
-        style={buildStyleString(element, faceStatus, scale)}
+        )} {isStale && element.type === 'sg' ? 'line-through' : ''}"
+        style={buildStyleString(
+          element,
+          faceStatus,
+          scale,
+          filled,
+          isStale && element.type === "sg"
+        )}
       >
         {value}
       </span>
@@ -382,12 +403,12 @@
   <div
     data-testid="clock-face-rows"
     class="relative z-10 flex flex-col items-center p-2"
-    style="gap: {3 * scale}px;"
+    style="gap: min({12 * scale}px, 2vmin);"
   >
     {@render editor?.above()}
     {#each config?.rows ?? [] as row, rowIndex (rowIndex)}
       {#snippet rowContent()}
-        <div class="flex items-center" style="gap: {2 * scale}px;">
+        <div class="flex items-center" style="gap: min({8 * scale}px, 2vmin);">
           {#each row.elements ?? [] as element, elementIndex (elementIndex)}
             {#if !isBackgroundChart(element)}
               {#snippet content()}

@@ -31,7 +31,8 @@ namespace Nocturne.API.Controllers.V4.Analytics;
 [ClientPropertyName("treatmentLog")]
 public class TreatmentLogController(
     TreatmentRecordsReader reader,
-    IStatisticsService statisticsService) : ControllerBase
+    IStatisticsService statisticsService,
+    InsulinDeliveryReader insulinDelivery) : ControllerBase
 {
     /// <summary>Records read per kind: <see cref="TreatmentRecordsReader.RecordLimit"/>.</summary>
     public const int RecordLimit = TreatmentRecordsReader.RecordLimit;
@@ -48,7 +49,8 @@ public class TreatmentLogController(
     private static readonly TreatmentRecordKind[] LogKinds =
     [
         TreatmentRecordKind.Bolus, TreatmentRecordKind.Carbs, TreatmentRecordKind.BgCheck, TreatmentRecordKind.Note,
-        TreatmentRecordKind.DeviceEvent, TreatmentRecordKind.BasalInjection,
+        TreatmentRecordKind.DeviceEvent, TreatmentRecordKind.BasalInjection, TreatmentRecordKind.Override,
+        TreatmentRecordKind.TemporaryTarget,
     ];
 
     /// <summary>
@@ -90,14 +92,16 @@ public class TreatmentLogController(
 
         var read = await reader.ReadAsync(LogKinds, HttpContext.GetGrantedScopes(), from, to, ct);
         var records = TreatmentLogFilter.Apply(
-            new TreatmentLogRecords(read.Boluses, read.CarbIntakes, read.BgChecks, read.Notes, read.DeviceEvents, read.BasalInjections),
+            new TreatmentLogRecords(
+                read.Boluses, read.CarbIntakes, read.BgChecks, read.Notes, read.DeviceEvents, read.BasalInjections,
+                read.Overrides, read.TemporaryTargets),
             category, search, kindsNamed);
 
         return Ok(new TreatmentLogStats
         {
             Counts = TreatmentLogFilter.Count(records),
             TreatmentSummary = records.Boluses.Count > 0 || records.CarbIntakes.Count > 0
-                ? statisticsService.CalculateTreatmentSummary(records.Boluses, records.CarbIntakes, dayCount: dayCount)
+                ? statisticsService.CalculateTreatmentSummary(insulinDelivery.GivenSoFar(records.Boluses), records.CarbIntakes, dayCount: dayCount)
                 : null,
         });
     }

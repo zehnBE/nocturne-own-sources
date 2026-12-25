@@ -85,7 +85,7 @@ public class AlertRuleEntity : ITenantScoped, IAuditable
     public AlertRuleSeverity Severity { get; set; } = AlertRuleSeverity.Warning;
 
     /// <summary>
-    /// Client-side presentation config (audio, visual, snooze). Stored as JSONB.
+    /// Client-side presentation config (visual, snooze). Stored as JSONB.
     /// The server stores this but does not make decisions based on it.
     /// </summary>
     [Column("client_configuration", TypeName = "jsonb")]
@@ -168,11 +168,11 @@ public class AlertRuleEntity : ITenantScoped, IAuditable
     public string? Renotify { get; set; }
 
     /// <summary>
-    /// Why the rule needs its owner to look at it, one of <see cref="AlertRuleReviewReasons"/>:
+    /// Why the rule needs its owner to look at it, as <see cref="AlertRuleReviewReasons.Stored"/> writes it:
     /// a data repair changed or disabled it. Null otherwise; an edit clears it.
     /// </summary>
     [Column("review_reason")]
-    [MaxLength(64)]
+    [MaxLength(AlertRuleReviewReasons.MaxStoredLength)]
     public string? ReviewReason { get; set; }
 
     /// <summary>

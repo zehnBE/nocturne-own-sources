@@ -127,6 +127,8 @@ internal abstract class ConnectorPublisherBase
     /// attribution as <see cref="PublishAsync"/>. <paramref name="beforeWrite"/> runs on the moved rows
     /// before any is written. They are written newest first, <see cref="StoredRedate.WriteChunk"/> to a
     /// transaction, so a run that stops leaves the older rows for the next one.
+    /// With <paramref name="keyed"/> a record also names the row that holds its sync key: a row whose amount the source
+    /// changed has a new one beside its first legacy id (<see cref="ISyncKeyedRepository{T}.ReplaceChangedAsync"/>).
     /// </summary>
     /// <remarks>
     /// A batch upsert inserts a row it does not find live, and the id of a system-deleted row then fails the
@@ -138,18 +140,19 @@ internal abstract class ConnectorPublisherBase
         string source,
         Func<TRecord, TRecord, bool> redate,
         CancellationToken ct,
-        Func<List<TRecord>, CancellationToken, Task>? beforeWrite = null)
+        Func<List<TRecord>, CancellationToken, Task>? beforeWrite = null,
+        WriteOrigin origin = WriteOrigin.Backfill,
+        ISyncKeyedRepository<TRecord>? keyed = null)
         where TRecord : class, IV4Record
     {
-        var wanted = StoredRedate.ByLegacyId(records);
         var moved = new List<TRecord>();
         try
         {
             using (SystemAuditScope.Push(_auditContext))
             {
-                moved.AddRange((await StoredRedate.ReadAsync(repository, wanted.Keys, source, ct))
-                    .Where(pair => redate(pair.Value, wanted[pair.Key]))
-                    .Select(pair => pair.Value)
+                moved.AddRange((await StoredRedate.ReadNamedAsync(repository, keyed, records, source, ct))
+                    .Where(named => redate(named.Row, named.Record))
+                    .Select(named => named.Row)
                     .OrderByDescending(row => row.Timestamp));
                 if (moved.Count == 0)
                     return true;
@@ -158,14 +161,14 @@ internal abstract class ConnectorPublisherBase
                     await beforeWrite(moved, ct);
                 foreach (var rows in moved.Chunk(StoredRedate.WriteChunk))
                 {
-                    var live = (await StoredRedate.ReadAsync(repository, rows.Select(row => row.LegacyId!), source, ct))
-                        .Values.Select(row => row.Id).ToHashSet();
-                    await repository.BulkUpsertAsync(rows.Where(row => live.Contains(row.Id)), WriteOrigin.Backfill, ct);
+                    var live = (await StoredRedate.ReadNamedAsync(repository, keyed, rows, source, ct))
+                        .Select(named => named.Row.Id).ToHashSet();
+                    await repository.BulkUpsertAsync(rows.Where(row => live.Contains(row.Id)), origin, ct);
                 }
             }
 
             Logger.LogInformation(
-                "Moved {Count} stored {RecordType} records of {Source} to the times the source now reads",
+                "Gave {Count} stored {RecordType} records of {Source} what the source now reads for them",
                 moved.Count, typeof(TRecord).Name, source);
             return true;
         }
@@ -174,66 +177,6 @@ internal abstract class ConnectorPublisherBase
             LogPublishFailure(ex, moved, source);
             return false;
         }
-    }
-
-    /// <summary>
-    /// Publishes the records of <paramref name="records"/> that none of <paramref name="heldBy"/>
-    /// holds, under their id or under the <see cref="ProcessableDocumentBase.UpstreamIdentifier"/>
-    /// a written-back copy returns with. Records without an id are dropped: nothing could tell them
-    /// apart from what is stored.
-    /// </summary>
-    /// <param name="records">The candidate records, held or not.</param>
-    /// <param name="publish">Writes the unheld records and returns whether the write succeeded.</param>
-    /// <param name="source">The connector source named in the failure log.</param>
-    /// <param name="heldBy">One lookup per table the record type decomposes into, such as <see cref="HeldAsync"/>.</param>
-    /// <returns>How many were written, or null when a lookup or the write failed.</returns>
-    protected Task<int?> PublishUnheldAsync<TRecord>(
-        IEnumerable<TRecord> records,
-        Func<List<TRecord>, Task<bool>> publish,
-        string source,
-        params Func<IReadOnlyCollection<string>, Task<IReadOnlySet<string>>>[] heldBy)
-        where TRecord : ProcessableDocumentBase
-        => PublishUnheldAsync(
-            records,
-            async unheld => await publish(unheld) ? unheld.Count : (int?)null,
-            source, heldBy);
-
-    /// <summary>
-    /// As the other overload, for a <paramref name="publish"/> that reports how many records it
-    /// wrote, or null when the write failed.
-    /// </summary>
-    protected async Task<int?> PublishUnheldAsync<TRecord>(
-        IEnumerable<TRecord> records,
-        Func<List<TRecord>, Task<int?>> publish,
-        string source,
-        params Func<IReadOnlyCollection<string>, Task<IReadOnlySet<string>>>[] heldBy)
-        where TRecord : ProcessableDocumentBase
-    {
-        List<TRecord> unheld;
-        try
-        {
-            var identified = records.Where(r => r.Id is { Length: > 0 }).ToList();
-            var ids = identified.SelectMany(KeysOf).ToHashSet(StringComparer.Ordinal);
-            var held = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var lookup in heldBy)
-            {
-                if (identified.Any(r => !KeysOf(r).Any(held.Contains)))
-                    held.UnionWith(await lookup(ids));
-            }
-
-            unheld = identified.Where(r => !KeysOf(r).Any(held.Contains)).ToList();
-        }
-        catch (Exception ex) when (StoreFailure.Is(ex))
-        {
-            Logger.LogError(ex, "Failed to compare recent {RecordType} records with what is stored for {Source}",
-                typeof(TRecord).Name, source);
-            return null;
-        }
-
-        if (unheld.Count == 0)
-            return 0;
-
-        return await publish(unheld);
     }
 
     /// <summary>
@@ -329,29 +272,6 @@ internal abstract class ConnectorPublisherBase
         yield return record.Id!;
         if (record.UpstreamIdentifier is { Length: > 0 } identifier)
             yield return identifier;
-    }
-
-    /// <summary>
-    /// The ids among <paramref name="ids"/> <paramref name="repository"/> holds as legacy ids, or as
-    /// the 24-hex prefix a held uuid-shaped legacy id is written back under
-    /// (<see cref="ILegacyKeyedRepository{TRecord}.ResolveUuidLegacyIdsAsync"/>).
-    /// </summary>
-    protected static async Task<IReadOnlySet<string>> HeldAsync<TRecord>(
-        ILegacyKeyedRepository<TRecord> repository, IReadOnlyCollection<string> ids, CancellationToken ct)
-        where TRecord : class, IV4Record
-    {
-        var resolved = (await repository.ResolveUuidLegacyIdsAsync(ids, ct)).ToList();
-        var held = new HashSet<string>(
-            (await repository.GetHeldLegacyIdsAsync(
-                ids.Concat(resolved.Select(r => r.LegacyId)).ToHashSet(StringComparer.Ordinal), ct)).Held,
-            StringComparer.Ordinal);
-        foreach (var uuid in resolved)
-        {
-            if (held.Contains(uuid.LegacyId))
-                held.Add(uuid.WireId);
-        }
-
-        return held;
     }
 
     /// <summary>
