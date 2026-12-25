@@ -250,7 +250,7 @@ public class TotalIobAgreementTests
             activeProfile.Object, schedules.Object, Mock.Of<ITherapySettingsRepository>(),
             Mock.Of<IPatientRecordRepository>(), new ProfileVersionCache(cache));
         _timeline = new TherapyTimelineResolver(
-            _therapy.Object, activeProfile.Object, Mock.Of<ITherapySettingsRepository>(),
+            _therapy.Object, activeProfile.Object, Mock.Of<ITherapySettingsRepository>(), Mock.Of<IPatientRecordRepository>(),
             Mock.Of<ISensitivityScheduleRepository>(), Mock.Of<ICarbRatioScheduleRepository>(),
             new ProfileVersionCache(cache), NullLogger<TherapyTimelineResolver>.Instance);
         _calculator = new IobCalculator(
@@ -313,7 +313,7 @@ public class TotalIobAgreementTests
             entries.Object, treatments.Object, Reader(ReadingMills), _calculator, basalRate, _sensitivity.Object,
             Mock.Of<ICarbRatioResolver>(c => c.GetCarbRatioAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())
                 == Task.FromResult<double?>(10)),
-            Mock.Of<ITargetRangeResolver>(), _therapy.Object, Mock.Of<IPatientInsulinRepository>(),
+            PredictionServiceTests.TargetsSet(), _therapy.Object, Mock.Of<IPatientInsulinRepository>(),
             new FakeTimeProvider(Reading), NullLogger<PredictionService>.Instance)
         {
             Version = "test",
@@ -402,6 +402,18 @@ public class TotalIobAgreementTests
     }
 
     [Fact]
+    public async Task WithNoTreatmentAndNoDevice_TheAlertsReadNoTotalAsTheDisplaysDo()
+    {
+        _noTreatments = true;
+
+        var reading = await Reader(ReadingMills).ReadTotalAsync(ReadingMills, live: false);
+
+        reading.Iob.Iob.Should().Be(0, "the calculator counts nothing");
+        reading.HasIob.Should().BeFalse();
+        (await AlertsAsync()).Should().BeNull();
+    }
+
+    [Fact]
     public async Task APumpOnlyInstant_EveryReaderReportsThePumpTotal()
     {
         PumpReports(iob: 0.777, minutesBefore: 3);
@@ -487,7 +499,7 @@ public class TotalIobAgreementTests
         var trackers = new Mock<ITrackerRepository>();
         trackers.Setup(t => t.GetActiveInstancesAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var service = new WidgetSummaryService(
-            entries.Object, Mock.Of<ICanonicalGlucoseService>(), Reader(now), InsulinDeliveryReaders.Over(),
+            entries.Object, Mock.Of<ICanonicalGlucoseService>(), Mock.Of<Nocturne.API.Services.Glucose.IPrimaryCgm>(), Reader(now), InsulinDeliveryReaders.Over(),
             CurrentBasalReaders.Over(InsulinDeliveryReaders.Over(), _aps.Object), trackers.Object, Mock.Of<IEngineAlarmRelay>(),
             Mock.Of<IGlucoseStatusClassifier>(), Mock.Of<IAlertRepository>(),
             Mock.Of<ICategoryReadContext>(),
@@ -575,7 +587,7 @@ public class TotalIobAgreementTests
         var service = new SummaryService(
             ddata.Object, properties.Object, Reader(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
             ActiveProfileResolverMock.WithDefault().Object, therapySettings.Object,
-            Mock.Of<IProfileProjectionService>(), TimeProvider.System, NullLogger<SummaryService>.Instance);
+            new ProfileVersionCache(TestTenantCache.Create()), Mock.Of<IProfileProjectionService>(), TimeProvider.System, NullLogger<SummaryService>.Instance);
 
         return (await service.GetSummaryAsync()).State.Iob;
     }
@@ -591,8 +603,8 @@ public class TotalIobAgreementTests
             ddata.Object, NullLogger<PropertiesService>.Instance, Reader(now),
             Mock.Of<IAr2Service>(), Mock.Of<IDeviceAgeService>(), Mock.Of<ITherapySettingsResolver>(), Mock.Of<ICarbRatioResolver>(), Mock.Of<ISensitivityResolver>(), Mock.Of<ICobCalculator>(),
             Mock.Of<IBasalRateResolver>(),
-            new BolusWizardPreviewReader(Mock.Of<ITherapySettingsResolver>(), Mock.Of<ISensitivityResolver>(), Mock.Of<ITargetRangeResolver>(), new BolusWizardService()), new OpenApsService(), TimeProvider.System,
-            Options.Create(new DbSizeOptions()));
+            new BolusWizardPreviewReader(Mock.Of<ITherapySettingsResolver>(), Mock.Of<ISensitivityResolver>(), Mock.Of<ITargetRangeResolver>(), new BolusWizardService()), new OpenApsService(),
+            Mock.Of<IDeviceStatusExtrasRepository>(), Mock.Of<ITenantGlucoseUnits>(), TimeProvider.System, Options.Create(new DbSizeOptions()));
 
         var properties = await service.GetPropertiesAsync(["iob"], CancellationToken.None);
 

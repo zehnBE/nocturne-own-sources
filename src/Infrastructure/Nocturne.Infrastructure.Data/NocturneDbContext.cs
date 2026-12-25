@@ -195,6 +195,8 @@ public class NocturneDbContext : DbContext, IDataProtectionKeyContext
 
     public DbSet<ExerciseAdjustmentSettingsEntity> ExerciseAdjustmentSettings { get; set; }
 
+    public DbSet<GlucoseProcessingSettingsEntity> GlucoseProcessingSettings { get; set; }
+
     public DbSet<SampleDataTimelineEntity> SampleDataTimelines { get; set; }
 
     public DbSet<StepCountEntity> StepCounts { get; set; }
@@ -204,10 +206,6 @@ public class NocturneDbContext : DbContext, IDataProtectionKeyContext
     public DbSet<HeartRateEntity> HeartRates { get; set; }
 
     public DbSet<BodyWeightEntity> BodyWeights { get; set; }
-
-    public DbSet<DiscrepancyAnalysisEntity> DiscrepancyAnalyses { get; set; }
-
-    public DbSet<DiscrepancyDetailEntity> DiscrepancyDetails { get; set; }
 
     // Authentication and Authorization entities
 
@@ -435,6 +433,8 @@ public class NocturneDbContext : DbContext, IDataProtectionKeyContext
     public DbSet<BasalInjectionEntity> BasalInjections { get; set; }
 
     public DbSet<SitePlacementEntity> SitePlacements { get; set; }
+
+    public DbSet<AidConfigurationEntity> AidConfigurations { get; set; }
 
     public DbSet<CarbIntakeEntity> CarbIntakes { get; set; }
 
@@ -1186,6 +1186,8 @@ public class NocturneDbContext : DbContext, IDataProtectionKeyContext
             CutToStored(entry, isRelational);
             ApplyUpstreamFingerprint(entry);
             ApplyWrittenLive(entry);
+            if (entry.Entity is IMovedRow { Moved: true } and ISoftDeletable { DeletedAt: null })
+                entry.Property(nameof(IMovedRow.Moved)).CurrentValue = false;
             ApplyLegacyIdCase(entry);
             if (isAdded && entry.Entity is IWriterStamped { WriterGrantId: null } written)
                 written.WriterGrantId = AuditContext?.WriterGrantId;

@@ -1,10 +1,12 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Nocturne.API.Helpers;
+using Nocturne.API.Services.Uploads;
 using Nocturne.API.Services.V4;
 using Nocturne.Core.Contracts.Entries;
 using Nocturne.Core.Contracts.Events;
 using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.Uploads;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
@@ -37,6 +39,7 @@ internal class EntryService : IEntryService
     private readonly TimeProvider _time;
     private readonly ILogger<EntryService> _logger;
     private readonly IUpstreamDeletion<Entry>? _upstreamDeletion;
+    private readonly IRejectedUploadRecorder? _rejected;
 
     /// <summary>
     /// Initializes a new instance of <see cref="EntryService"/>.
@@ -49,6 +52,7 @@ internal class EntryService : IEntryService
     /// <param name="time">The server time a reading's date is checked against (<see cref="FutureDatedReadings"/>).</param>
     /// <param name="logger">The logger instance.</param>
     /// <param name="upstreamDeletion">None where no write-back connector is installed.</param>
+    /// <param name="rejected">Keeps the entries that were refused; none in tests that do not look.</param>
     public EntryService(
         IEntryStore store,
         IEntryDecomposer decomposer,
@@ -57,7 +61,8 @@ internal class EntryService : IEntryService
         IDocumentProcessingService processing,
         TimeProvider time,
         ILogger<EntryService> logger,
-        IUpstreamDeletion<Entry>? upstreamDeletion = null)
+        IUpstreamDeletion<Entry>? upstreamDeletion = null,
+        IRejectedUploadRecorder? rejected = null)
     {
         _store = store;
         _decomposer = decomposer;
@@ -67,6 +72,7 @@ internal class EntryService : IEntryService
         _time = time;
         _logger = logger;
         _upstreamDeletion = upstreamDeletion;
+        _rejected = rejected;
     }
 
     /// <inheritdoc />
@@ -115,8 +121,9 @@ internal class EntryService : IEntryService
         string? uploader,
         CancellationToken cancellationToken = default)
     {
-        var refused = FutureDated(processed, uploader);
+        var futureDated = FutureDated(processed, uploader).ToDictionary(r => r.Index);
         _processing.PurifyDocuments(processed);
+        var refused = new List<BulkWriteRejection<Entry>>();
 
         var probes = processed
             .Select(entry => new EntryDuplicateProbe(entry.Device, entry.Type, entry.Mills))
@@ -139,8 +146,10 @@ internal class EntryService : IEntryService
             var entry = processed[i];
             // NIGHTSCOUT-COMPAT: Nightscout stores an entry at any date. A refused one is echoed but
             // not written, because a response shorter than the upload is retried forever.
-            if (refused.Contains(i))
+            if (futureDated.TryGetValue(i, out var refusal))
             {
+                entry.Refusal = refusal.Reason;
+                refused.Add(refusal);
                 response.Add(entry);
                 continue;
             }
@@ -152,7 +161,10 @@ internal class EntryService : IEntryService
 
             if (match is null)
             {
-                toWrite.Add(entry);
+                if (ReasonNotToWrite(entry) is { } reason)
+                    refused.Add(new BulkWriteRejection<Entry>(i, entry, entry.Refusal = reason));
+                else
+                    toWrite.Add(entry);
                 response.Add(entry);
                 continue;
             }
@@ -167,11 +179,15 @@ internal class EntryService : IEntryService
 
             var merged = MergeOntoStored(match.Entry, entry);
             merged.Id = match.LegacyId;
-            toWrite.Add(merged);
+            if (ReasonNotToWrite(merged) is { } mergedReason)
+                refused.Add(new BulkWriteRejection<Entry>(i, merged, merged.Refusal = mergedReason));
+            else
+                toWrite.Add(merged);
             response.Add(merged);
         }
 
         LogReuploadLoop(processed.Count, stored, uploader);
+        await UnstorableText.RecordAsync(refused, UnstorableText.Of, _rejected);
 
         var written = await WriteEntriesAsync(toWrite, WriteOrigin.Live, cancellationToken);
 
@@ -263,8 +279,8 @@ internal class EntryService : IEntryService
     /// <see cref="IEntryDecomposer.DecomposeBatchAsync"/>. The repository chokepoint fires the
     /// real-time <c>entries</c> broadcast per-type-batch, so this service no longer emits events directly.
     /// Entries with unrecognised types are silently filtered out. An entry <see cref="FutureDatedReadings"/>
-    /// refuses, or one the writer's history clamp does, is not written and is returned in
-    /// <see cref="BulkWrite{TRecord}.Rejected"/>.
+    /// or <see cref="UnstorableText"/> refuses, or one the writer's history clamp does, is not written and is returned
+    /// in <see cref="BulkWrite{TRecord}.Rejected"/>.
     /// </remarks>
     public async Task<BulkWrite<Entry>> CreateEntriesAsync(
         IEnumerable<Entry> entries,
@@ -272,40 +288,55 @@ internal class EntryService : IEntryService
         CancellationToken cancellationToken = default)
     {
         var entryList = entries.ToList();
-        var refused = FutureDated(entryList, uploader: null);
-        var accepted = refused.Count == 0
-            ? entryList
-            : [.. entryList.Where((_, i) => !refused.Contains(i))];
-        _processing.PurifyDocuments(accepted);
+        var (accepted, refused) = await RefuseAsync(entryList);
 
         var written = await WriteEntriesAsync(accepted, origin, cancellationToken);
         if (refused.Count == 0 && written.Rejected.Count == 0)
             return written;
 
-        var positions = Enumerable.Range(0, entryList.Count).Where(i => !refused.Contains(i)).ToList();
         return new BulkWrite<Entry>(written, written.SkippedDeleted)
         {
             Invalidated = written.Invalidated,
-            Rejected =
-            [
-                .. refused.Select(i => new BulkWriteRejection<Entry>(i, entryList[i], FutureDatedReadings.Message))
-                    .Concat(written.Rejected.Select(r => r with { Index = positions[r.Index] }))
-                    .OrderBy(r => r.Index),
-            ],
+            Rejected = refused.WithLater(written.Rejected),
         };
     }
 
     /// <summary>
-    /// The positions of the entries of <paramref name="entries"/> that <see cref="FutureDatedReadings"/>
-    /// refuses, with one warning line for the batch that names the uploader (User-Agent), the count
-    /// and the latest date.
+    /// Purifies <paramref name="entries"/> and parts those that can be written from those <see cref="FutureDatedReadings"/>
+    /// or <see cref="UnstorableText"/> refuses, whose cause it keeps in the rejected uploads.
     /// </summary>
-    private HashSet<int> FutureDated(IReadOnlyList<Entry> entries, string? uploader)
+    private async Task<(IReadOnlyList<Entry> Accepted, IReadOnlyList<BulkWriteRejection<Entry>> Refused)> RefuseAsync(
+        IReadOnlyList<Entry> entries)
+    {
+        var futureDated = FutureDated(entries, uploader: null);
+        _processing.PurifyDocuments(entries);
+        var (_, unstorable) = UnstorableText.Split(entries, ReasonNotToWrite);
+        if (futureDated.Count + unstorable.Count == 0)
+            return (entries, []);
+
+        IReadOnlyList<BulkWriteRejection<Entry>> refused =
+            [.. futureDated.Concat(unstorable).DistinctBy(r => r.Index).OrderBy(r => r.Index)];
+        await UnstorableText.RecordAsync(refused, UnstorableText.Of, _rejected);
+        var positions = refused.Select(r => r.Index).ToHashSet();
+        return ([.. entries.Where((_, i) => !positions.Contains(i))], refused);
+    }
+
+    /// <summary><see cref="UnstorableText.ReasonFor(Entry)"/> for an entry that is written: one of an unknown type is ignored.</summary>
+    private static string? ReasonNotToWrite(Entry entry) =>
+        IsStored(entry) ? UnstorableText.ReasonFor(entry) : null;
+
+    private static bool IsStored(Entry entry) => entry.Type is { } type && ValidEntryTypes.Contains(type);
+
+    /// <summary>
+    /// The entries of <paramref name="entries"/> that <see cref="FutureDatedReadings"/> refuses, with one warning line
+    /// for the batch that names the uploader (User-Agent), the count and the latest date. One of an unknown type is
+    /// ignored whatever its date.
+    /// </summary>
+    private IReadOnlyList<BulkWriteRejection<Entry>> FutureDated(IReadOnlyList<Entry> entries, string? uploader)
     {
         var now = _time.GetUtcNow();
-        var refused = Enumerable.Range(0, entries.Count)
-            .Where(i => FutureDatedReadings.IsRefused(entries[i].Mills, now))
-            .ToHashSet();
+        var (_, refused) = UnstorableText.Split(
+            entries, e => IsStored(e) && FutureDatedReadings.IsRefused(e.Mills, now) ? FutureDatedReadings.Message : null);
         if (refused.Count == 0)
             return refused;
 
@@ -314,7 +345,7 @@ internal class EntryService : IEntryService
             refused.Count,
             entries.Count,
             FutureDatedReadings.Margin,
-            DateTimeOffset.FromUnixTimeMilliseconds(refused.Max(i => entries[i].Mills)),
+            DateTimeOffset.FromUnixTimeMilliseconds(refused.Max(r => r.Record.Mills)),
             LogText.Sanitize(uploader));
         return refused;
     }
@@ -323,7 +354,7 @@ internal class EntryService : IEntryService
         IReadOnlyList<Entry> entries, WriteOrigin origin, CancellationToken cancellationToken)
     {
         var validEntries = entries
-            .Where(e => !string.IsNullOrEmpty(e.Type) && ValidEntryTypes.Contains(e.Type))
+            .Where(IsStored)
             .ToList();
 
         if (validEntries.Count == 0)
@@ -351,13 +382,10 @@ internal class EntryService : IEntryService
         IReadOnlyList<Entry> entries,
         CancellationToken cancellationToken = default)
     {
-        var refused = FutureDated(entries, uploader: null);
-        if (refused.Count > 0)
-            entries = [.. entries.Where((_, i) => !refused.Contains(i))];
-        _processing.PurifyDocuments(entries);
+        var (accepted, refused) = await RefuseAsync(entries);
 
-        var result = await _decomposer.DecomposeBatchAsync(entries, WriteOrigin.Backfill, cancellationToken);
-        result.SkippedUnsupported += refused.Count;
+        var result = await _decomposer.DecomposeBatchAsync(accepted, WriteOrigin.Backfill, cancellationToken);
+        result.RefusedAlone += refused.Count;
         return result;
     }
 
@@ -374,8 +402,8 @@ internal class EntryService : IEntryService
     /// <inheritdoc />
     /// <returns>The updated <see cref="Entry"/>, or <see langword="null"/> if no entry with the given <paramref name="id"/> exists.</returns>
     /// <remarks>
-    /// Verifies the entry exists via the store, then writes the edit onto the stored reading
-    /// <paramref name="id"/> names, as reads resolve it, through <see cref="IEntryDecomposer.DecomposeAsync"/>.
+    /// Writes the edit through <see cref="IEntryDecomposer.EditAsync"/> onto the stored reading the store resolved
+    /// <paramref name="id"/> to.
     /// The repository chokepoint fires the real-time <c>entries</c> update.
     /// </remarks>
     public async Task<Entry?> UpdateEntryAsync(
@@ -385,8 +413,9 @@ internal class EntryService : IEntryService
     {
         if (await _store.GetForEditAsync(id, cancellationToken) is not { } existing) return null;
 
-        entry.Id = EditedId(id, existing.PrimaryId, existing.Entry.Type, entry.Type);
-        await _decomposer.DecomposeAsync(entry, WriteOrigin.Live, cancellationToken);
+        entry.Id = id;
+        await UnstorableText.RefuseEditAsync(entry, UnstorableText.ReasonFor, UnstorableText.Of, _rejected);
+        await _decomposer.EditAsync(entry, existing.StoredFor(entry.Type), WriteOrigin.Live, cancellationToken);
 
         entry.Id = id;
         return entry;
@@ -396,35 +425,26 @@ internal class EntryService : IEntryService
     /// <returns>The patched <see cref="Entry"/>, or <see langword="null"/> if no entry with the given <paramref name="id"/> exists.</returns>
     /// <remarks>
     /// JSON merge-patch: overlays <paramref name="patchData"/> onto the existing entry, then writes it
-    /// through <see cref="IEntryDecomposer.DecomposeAsync"/>, as <see cref="UpdateEntryAsync"/> does. AAPS's NSClientV3 PATCHes rather than PUTs entry updates.
+    /// through <see cref="IEntryDecomposer.EditAsync"/>, as <see cref="UpdateEntryAsync"/> does. AAPS's NSClientV3 PATCHes rather than PUTs entry updates.
     /// </remarks>
     public async Task<Entry?> PatchEntryAsync(
         string id,
         JsonElement patchData,
         CancellationToken cancellationToken = default)
     {
-        if (await _store.GetForEditAsync(id, cancellationToken) is not { Entry: var existing, PrimaryId: var primaryId })
+        if (await _store.GetForEditAsync(id, cancellationToken) is not { } edited)
             return null;
 
-        var storedType = existing.Type;
+        var existing = edited.Entry;
         ApplyJsonPatch(existing, patchData, _processing);
-        existing.Id = EditedId(id, primaryId, storedType, existing.Type);
+        existing.Id = id;
+        await UnstorableText.RefuseEditAsync(existing, UnstorableText.ReasonFor, UnstorableText.Of, _rejected);
 
-        await _decomposer.DecomposeAsync(existing, WriteOrigin.Live, cancellationToken);
+        await _decomposer.EditAsync(existing, edited.StoredFor(existing.Type), WriteOrigin.Live, cancellationToken);
 
         existing.Id = id;
         return existing;
     }
-
-    /// <summary>
-    /// The id the decomposer resolves an edit's stored reading by: the one the request named, unless it
-    /// names a duplicate group's identity, whose edit is written onto the group's primary. An edit that
-    /// changes the type moves the named reading alone, and leaves the group's other copies where they are.
-    /// </summary>
-    private static string EditedId(string id, Guid? primaryId, string storedType, string editedType) =>
-        primaryId is { } primary && string.Equals(storedType, editedType, StringComparison.OrdinalIgnoreCase)
-            ? primary.ToString()
-            : id;
 
     private static void ApplyJsonPatch(Entry entry, JsonElement patchData, IDocumentProcessingService processing)
     {
@@ -439,6 +459,7 @@ internal class EntryService : IEntryService
         entry.Id = originalId;
         if (EntryTypePatch.KeepsStoredType(patchData))
             entry.Type = originalType;
+        EntryTypePatch.SettleCalibration(entry, originalType, patchData.TryGetProperty("isCalibration", out _));
     }
 
     private static void CarrySgvAndMgdl(Entry patched, JsonElement patchData)

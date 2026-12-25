@@ -23,10 +23,16 @@ public class UploadedTextLengthGuardTests
     [
         typeof(DeviceStatusExtrasEntity), typeof(DeviceEntity), typeof(FoodEntity), typeof(TreatmentFoodEntity),
         typeof(SettingsEntity), typeof(ConnectorFoodEntryEntity), typeof(SystemEventEntity), typeof(SleepSessionEntity),
+        typeof(AidConfigurationEntity),
     ];
 
-    /// <summary>Refused with the whole upload today, second pull request. That one empties this list.</summary>
-    private static readonly string[] RefusedWithTheWholeUpload =
+    /// <summary>
+    /// Identities and texts something reads whole, which are never cut. A legacy upload with a longer one is refused
+    /// alone: <c>UnstorableText</c> in the API leaves the record out before the write, and a treatment's write tells
+    /// which record the store refused. A v3 array of settings is refused whole. A V4 body is capped by its validator. A
+    /// V4 record a connector builds is not checked, so a longer identity still fails that write.
+    /// </summary>
+    private static readonly string[] RefusedAlone =
     [
         .. Column("legacy_id",
             "sensor_glucose", "meter_glucose", "calibrations", "boluses", "carb_intakes", "bolus_calculations",
@@ -39,7 +45,7 @@ public class UploadedTextLengthGuardTests
             "device_events", "bg_checks", "notes", "aps_snapshots", "pump_snapshots", "uploader_snapshots",
             "sensor_state_reports", "temp_basals", "basal_injections", "site_placements", "profile_activations",
             "therapy_settings", "basal_schedules", "carb_ratio_schedules", "sensitivity_schedules",
-            "target_range_schedules", "heart_rates", "step_counts", "fluid_intakes", "body_weights"),
+            "target_range_schedules", "heart_rates", "step_counts", "fluid_intakes", "body_weights", "sleep_sessions"),
         .. Column("sync_identifier",
             "sensor_glucose", "boluses", "carb_intakes", "device_events", "bg_checks", "notes", "aps_snapshots",
             "pump_snapshots", "uploader_snapshots", "temp_basals", "basal_injections", "profile_activations",
@@ -50,7 +56,7 @@ public class UploadedTextLengthGuardTests
             "target_range_schedules"),
         "therapy_settings.timezone", "therapy_settings.units", "therapy_settings.start_date",
         "profile_activations.base_profile_name",
-        "foods.external_id",
+        "foods.external_id", "foods.external_source",
         "connector_food_entries.external_entry_id", "connector_food_entries.external_food_id",
         "system_events.original_id",
         "settings.key", "settings.created_at",
@@ -59,6 +65,7 @@ public class UploadedTextLengthGuardTests
     private const string ParsedValue = "the name of a value the upload is parsed to";
     private const string ObjectId = "only a 24-character ObjectId is stored in it";
     private const string ConnectorConstant = "a constant of the connector";
+    private const string ConfigurationText = "AapsConfigurationReader cuts it";
     private const string SleepLabel = "written by a health import or a V4 body, not by a legacy upload";
 
     /// <summary>Columns no text of an upload reaches at a length of its sender's choice, each with the reason.</summary>
@@ -99,12 +106,18 @@ public class UploadedTextLengthGuardTests
         ["foods.original_id"] = ObjectId,
         ["settings.original_id"] = ObjectId,
         ["body_weights.created_at"] = "a time a connector formats, or a V4 body",
-        ["foods.external_source"] = ConnectorConstant,
         ["connector_food_entries.connector_source"] = ConnectorConstant,
         ["system_events.event_type"] = ParsedValue,
         ["system_events.category"] = ParsedValue,
         ["system_events.code"] = "a code of the connector's service, or a V4 body",
         ["system_events.source"] = ConnectorConstant,
+        ["aid_configurations.app"] = ConfigurationText,
+        ["aid_configurations.version"] = ConfigurationText,
+        ["aid_configurations.aps_plugin"] = ConfigurationText,
+        ["aid_configurations.sensitivity_plugin"] = ConfigurationText,
+        ["aid_configurations.insulin_plugin"] = ConfigurationText,
+        ["aid_configurations.smoothing_plugin"] = ConfigurationText,
+        ["aid_configurations.pump"] = ConfigurationText,
         ["sleep_sessions.timezone"] = SleepLabel,
         ["sleep_sessions.source_device"] = SleepLabel,
         ["sleep_sessions.source_app"] = SleepLabel,
@@ -131,20 +144,20 @@ public class UploadedTextLengthGuardTests
     [Fact]
     public void EveryLimitedTextColumnAnUploadWritesIsCutOrListedWithAReason()
     {
-        UncutColumns().Except(RefusedWithTheWholeUpload).Except(NotTooLong.Keys).Should().BeEmpty(
+        UncutColumns().Except(RefusedAlone).Except(NotTooLong.Keys).Should().BeEmpty(
             "a longer text in one of these refuses every record of its upload: cut it with [FitToColumn] when it is only read, or check it before the write");
     }
 
     [Fact]
     public void EveryListedColumnIsStillAnUncutColumnOfAnUploadTable()
     {
-        RefusedWithTheWholeUpload.Concat(NotTooLong.Keys).Except(UncutColumns()).Should().BeEmpty(
+        RefusedAlone.Concat(NotTooLong.Keys).Except(UncutColumns()).Should().BeEmpty(
             "a column that is cut now, or is gone, leaves the list");
     }
 
     [Fact]
     public void NoColumnIsInBothLists()
     {
-        RefusedWithTheWholeUpload.Intersect(NotTooLong.Keys).Should().BeEmpty();
+        RefusedAlone.Intersect(NotTooLong.Keys).Should().BeEmpty();
     }
 }

@@ -1,10 +1,14 @@
+using System.Linq.Expressions;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Models;
+using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Entities.V4;
+using Nocturne.Infrastructure.Data.Interceptors;
 using Nocturne.Infrastructure.Data.Mappers.V4;
 
 namespace Nocturne.Infrastructure.Data.Extensions;
@@ -21,7 +25,7 @@ namespace Nocturne.Infrastructure.Data.Extensions;
 /// since no sync would fill it again.
 /// <para>
 /// A field that no form lets a person change (a key, provenance, a link to another record or to a device, the UTC
-/// offset, which a form fills in from the browser) is never marked, so it follows the source. Values that only mean
+/// offset, which a client can fill in by itself) is never marked, so it follows the source. Values that only mean
 /// something together are one field.
 /// </para>
 /// </remarks>
@@ -40,6 +44,8 @@ public static class PersonEdits
             (e, v) => (e.Automatic, e.BolusKind) = v,
             (before, after) => IsAlgorithm(before) != IsAlgorithm(after)),
         Of<BolusEntity, double?>(nameof(Bolus.Duration), e => e.Duration, (e, v) => e.Duration = v),
+        Of<BolusEntity, double?>(
+            nameof(Bolus.ImmediateInsulin), e => e.ImmediateInsulin, (e, v) => e.ImmediateInsulin = v, UnlessLeftOut),
         Of<BolusEntity, (string? Type, string? Context)>(
             nameof(Bolus.InsulinType),
             e => (e.InsulinType, e.InsulinContextJson),
@@ -135,14 +141,57 @@ public static class PersonEdits
             row.EditedFields = edited.Length == 0 ? null : edited;
     }
 
+    /// <summary>The time an edit replaced, read from the changes <see cref="MutationAuditInterceptor"/> records, or null when it kept the time.</summary>
+    internal static DateTime? TimeReplacedBy(string changesJson)
+    {
+        using var changes = JsonDocument.Parse(changesJson);
+        return changes.RootElement.TryGetProperty(nameof(V4RecordBase.Timestamp), out var time)
+               && time.TryGetProperty("old", out var old) && old.TryGetDateTime(out var at)
+            ? DateTime.SpecifyKind(at, DateTimeKind.Utc)
+            : null;
+    }
+
+    /// <summary>
+    /// A filter for the rows whose time a person changed, or for the others. The names are stored as one text joined
+    /// by commas, which the cast reads past its value converter.
+    /// </summary>
+    internal static Expression<Func<T, bool>> IsMoved<T>(bool moved) where T : class =>
+        row => (("," + (string?)EF.Property<object?>(row, nameof(IPersonEditedEntity.EditedFields)) + ",")
+            .Contains("," + nameof(V4RecordBase.Timestamp) + ",")) == moved;
+
+    /// <summary>The credentials whose write <see cref="AuditContextExtensions.IsPerson"/> can take for a person's, as the audit log keeps them.</summary>
+    private static readonly string[] PersonAuthTypes =
+        [.. Enum.GetValues<AuthType>().Where(AuditContextExtensions.IsPersonCredential).Select(type => type.ToString())];
+
+    /// <summary>
+    /// The rows that hold a person's edit, or the others. A table that marks no edited fields is read from the audit log,
+    /// and a row of it stored before <paramref name="auditedSince"/> and changed since counts as edited: the log no longer
+    /// holds all that was done to it.
+    /// </summary>
+    internal static IQueryable<T> WhereEdited<T>(
+        this IQueryable<T> rows, NocturneDbContext context, bool edited, DateTime? auditedSince)
+        where T : class, IIdentified, ISystemTimestamped
+    {
+        if (typeof(IPersonEditedEntity).IsAssignableFrom(typeof(T)))
+            return rows.Where(row => ((string?)EF.Property<object?>(row, nameof(IPersonEditedEntity.EditedFields)) != null) == edited);
+
+        var type = MutationAuditInterceptor.EntityName(typeof(T));
+        var since = auditedSince ?? DateTime.MinValue.ToUniversalTime();
+        return rows.Where(row =>
+            ((row.SysCreatedAt < since && row.SysUpdatedAt > row.SysCreatedAt)
+                || context.MutationAuditLog.Any(a =>
+                    a.EntityType == type && a.EntityId == row.Id && a.Action == "update"
+                    && a.ActorSubjectId != null && PersonAuthTypes.Contains(a.AuthType!))) == edited);
+    }
+
     private static Field<T> Time<T>() where T : V4TimeSeriesEntityBase =>
         Of<T, DateTime>(
             nameof(V4RecordBase.Timestamp), e => e.Timestamp, (e, v) => e.Timestamp = v,
             (before, after) => RecordTime.AtMillisecond(before) != RecordTime.AtMillisecond(after));
 
     /// <summary>
-    /// Whether the value changed to another one, for a field the web app's forms do not send, or send a default for: an
-    /// edit there of something else clears it, which is not the person's change.
+    /// Whether the value changed to another one, for a field that an edit of something else can leave out, which is not
+    /// the person's change.
     /// </summary>
     private static bool UnlessLeftOut<TValue>(TValue before, TValue after) =>
         after is not null && !EqualityComparer<TValue>.Default.Equals(before, after);
@@ -153,16 +202,25 @@ public static class PersonEdits
     private static bool IsMmol(string? units) => units == nameof(GlucoseUnit.Mmol);
 
     /// <summary>
-    /// An edit that names the person's insulin carries its settings of today, so only another insulin is a change,
-    /// not newer settings or another spelling. An edit that names none says which insulin by its type alone.
+    /// With an insulin's settings, only another insulin is a change, or a name for one that had none: not newer
+    /// settings or another spelling. An edit without them says which insulin by its type alone.
     /// </summary>
-    private static bool IsAnotherInsulin((string? Type, string? Context) before, (string? Type, string? Context) after) =>
-        InsulinOf(after.Context) is { } insulin
-            ? insulin != InsulinOf(before.Context)
-            : (before.Type ?? "") != (after.Type ?? "");
+    private static bool IsAnotherInsulin((string? Type, string? Context) before, (string? Type, string? Context) after)
+    {
+        var stored = ContextOf(before.Context);
+        if (ContextOf(after.Context) is { } context)
+        {
+            if (context.PatientInsulinId != stored?.PatientInsulinId)
+                return true;
+            if (stored.NamesAnInsulin() || TreatmentInsulinContext.IsInsulinName(before.Type))
+                return false;
+        }
 
-    private static Guid? InsulinOf(string? context) =>
-        context is null ? null : JsonSerializer.Deserialize<TreatmentInsulinContext>(context)?.PatientInsulinId;
+        return (before.Type ?? "") != (after.Type ?? "");
+    }
+
+    private static TreatmentInsulinContext? ContextOf(string? json) =>
+        json is null ? null : JsonSerializer.Deserialize<TreatmentInsulinContext>(json);
 
     private static Field<T> Of<T, TValue>(
         string name, Func<T, TValue> read, Action<T, TValue> write, Func<TValue, TValue, bool>? edited = null,

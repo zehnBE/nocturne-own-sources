@@ -55,7 +55,9 @@ public class IobResult
     [JsonIgnore]
     public double? DeviceBasaliob { get; set; }
 
-    /// <summary>Most recent <see cref="Bolus"/>.</summary>
+    /// <summary>
+    /// The newest bolus that still acts, or whose action time is unknown, as Nightscout names it; null when none does.
+    /// </summary>
     public Bolus? LastBolus { get; set; }
 
     /// <summary>Source of the IOB calculation (e.g., "iob", "openaps").</summary>
@@ -74,6 +76,10 @@ public class IobResult
     /// <summary>The last instant a device's own total holds, in Unix milliseconds; null for a calculation.</summary>
     [JsonIgnore]
     public long? DeviceHoldsUntil { get; set; }
+
+    /// <summary>Shared by every record of the device status a device's own total came from; null for a calculation.</summary>
+    [JsonIgnore]
+    public Guid? DeviceCorrelationId { get; set; }
 
     /// <summary>Timestamp of the IOB calculation (Unix milliseconds).</summary>
     public long? Mills { get; set; }

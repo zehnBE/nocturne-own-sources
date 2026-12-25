@@ -8,6 +8,7 @@ using Nocturne.API.Services.Glucose;
 using Nocturne.Core.Clinical.Statistics;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Alerts;
+using Nocturne.Core.Contracts.Analytics;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
@@ -638,10 +639,10 @@ public partial class TenantOverviewService : ITenantOverviewService
             .ToList();
     }
 
-    /// <summary>What the caller may see of one tenant's item, and the clamp it is read under.</summary>
-    /// <param name="Goals">
-    /// The read asked for goals, and the caller may read reports there, as the person's own goals read needs.
-    /// </param>
+    /// <summary>
+    /// What the caller may see of one tenant's item, and the clamp it is read under. <paramref name="Goals"/> is true
+    /// when the read asked for goals and the caller may read reports there, as the person's own goals read needs.
+    /// </summary>
     private readonly record struct ItemAccess(bool Alerts, bool Therapy, bool Devices, bool Goals, bool HistoryClamped)
     {
         public static ItemAccess Of(GlucoseReadTenant readable, bool credentialLimitTo24Hours, bool goals = false) => new(
@@ -654,6 +655,7 @@ public partial class TenantOverviewService : ITenantOverviewService
     }
 
     /// <summary>A person's item as the run judged it.</summary>
+    /// <param name="Item">The item as the overview returns it.</param>
     /// <param name="MatchesFilters">Whether every fact filter of the run matched for them (<see cref="ViewerJudgement.MatchesFilters"/>).</param>
     private readonly record struct BuiltItem(TenantOverviewItem Item, bool MatchesFilters);
 
@@ -727,7 +729,8 @@ public partial class TenantOverviewService : ITenantOverviewService
         // The overview's trace and latest reading cannot mark a reading invalid, so they leave invalid ones out.
         var recent = (await canonical.GetRecentAsync(nowUtc - TraceWindow, ct)).Where(r => r.IsTrusted()).ToList();
         // The recent read is newest first and bounded as GetLatestTrustedAsync is, so its first reading is the latest whenever it has one.
-        var latest = recent.Count > 0 ? recent[0] : await canonical.GetLatestTrustedAsync(ct);
+        var latest = await canonical.GetPrimaryAsync(nowUtc, ct)
+            ?? (recent.Count > 0 ? recent[0] : await canonical.GetLatestTrustedAsync(ct));
 
         await using var db = await services
             .GetRequiredService<INocturneDbContextFactory>()
@@ -849,7 +852,8 @@ public partial class TenantOverviewService : ITenantOverviewService
             ThinToBuckets(reads.Recent),
             reads.Therapy, reads.Devices, reads.Trackers,
             attention,
-            FirstGroupId: null) { Goals = goals }, matchesFilters);
+            FirstGroupId: null)
+        { Goals = goals }, matchesFilters);
     }
 
     /// <summary>Oldest first, the newest reading of each 5-minute bucket.</summary>

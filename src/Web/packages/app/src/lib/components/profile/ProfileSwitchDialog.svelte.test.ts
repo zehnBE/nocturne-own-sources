@@ -1,5 +1,4 @@
 import { remoteQuery } from "#lib/test-stubs/remote-resource.js";
-import { render } from "vitest-browser-svelte";
 import { page } from "vitest/browser";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { error } from "@sveltejs/kit";
@@ -18,13 +17,13 @@ vi.mock("#lib/api/generated/profileActivations.generated.remote.js", () => ({
 }));
 
 import ProfileSwitchDialog from "./ProfileSwitchDialog.svelte";
+import { renderDialog } from "#lib/test-utils/overlay-focus.js";
 import { words } from "#lib/test-utils/words.js";
 
-// The dialog focuses its first field a frame after it opens. A `fill` of another field that
-// lands before that frame has its text typed into the first field instead.
 async function open_dialog() {
-  await render(ProfileSwitchDialog, { props: { open: true, profileName: "Rhys" } });
-  await expect.element(page.getByLabelText("Percentage")).toHaveFocus();
+  await renderDialog(ProfileSwitchDialog, {
+    props: { open: true, profileName: "Rhys@@@@@1700000000000", displayName: "Rhys" },
+  });
 }
 
 const percentageRule = CreateProfileActivationRequestSchema.shape.percentage.unwrap();
@@ -84,13 +83,16 @@ describe("ProfileSwitchDialog", () => {
   it("records a permanent switch at 100% with no shift by default", async () => {
     await open_dialog();
 
+    await expect
+      .element(page.getByRole("heading", { name: "Switch to Rhys", exact: true }))
+      .toBeVisible();
     await record().click();
 
     await expect
       .poll(() => create_args)
       .toEqual([
         {
-          baseProfileName: "Rhys",
+          baseProfileName: "Rhys@@@@@1700000000000",
           percentage: 100,
           timeshiftHours: 0,
           durationMinutes: null,
@@ -114,7 +116,7 @@ describe("ProfileSwitchDialog", () => {
       .poll(() => create_args)
       .toEqual([
         {
-          baseProfileName: "Rhys",
+          baseProfileName: "Rhys@@@@@1700000000000",
           percentage: 110,
           timeshiftHours: -2,
           durationMinutes: 180,

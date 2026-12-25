@@ -208,7 +208,7 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
     public async Task<SensorGlucose?> GetServedForEntriesAsync(SensorGlucose reading, CancellationToken ct = default)
     {
         await using var ctx = await ContextFactory.CreateAsync(ct);
-        var served = await DuplicateGroupServing.ServeAsync<SensorGlucoseEntity, SensorGlucose>(ctx, [reading], ToDomain, ct);
+        var served = await DuplicateGroupServing.ServeAsync<SensorGlucoseEntity, SensorGlucose>(ctx, [reading], ToDomain, ct, fresh: true);
         return served[0] is { } record && (record.ServedAsAnother || !ReferenceEquals(record.Record, reading))
             ? ServedUnderIdentity(record)
             : null;
@@ -383,6 +383,23 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
     }
 
     /// <inheritdoc />
+    public async Task<SensorGlucose?> GetLatestUsableOfDeviceAsync(
+        Guid patientDeviceId, DateTime from, DateTime to, string? source, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        var query = ctx.SensorGlucose.AsNoTracking()
+            .WithUsableValue()
+            .Where(e => e.PatientDeviceId == patientDeviceId && e.Timestamp >= from && e.Timestamp <= to);
+        query = source is null ? WithoutEphemeral(query) : query.Where(e => e.DataSource == source);
+        var entity = await query
+            .OrderByDescending(e => e.Timestamp)
+            .ThenBy(e => e.IsDuplicate)
+            .ThenByDescending(e => e.Id)
+            .FirstOrDefaultAsync(ct);
+        return entity is null ? null : SensorGlucoseMapper.ToDomainModel(entity);
+    }
+
+    /// <inheritdoc />
     public async Task<int> CountTrustedAsync(DateTime? from, DateTime? to, CancellationToken ct = default)
     {
         await using var ctx = await ContextFactory.CreateAsync(ct);
@@ -394,6 +411,19 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
     {
         await using var ctx = await ContextFactory.CreateAsync(ct);
         return await TrustedCanonical(ctx, from, to).Select(e => e.Timestamp).ToListAsync(ct);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<DateTime>> GetHeldTimesAsync(
+        string source, DateTime from, DateTime to, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        return await ctx.SensorGlucose.IncludingDeleted().AsNoTracking()
+            .WhereBlocksRecreation()
+            .InWindow(from, to)
+            .Where(e => e.DataSource == source)
+            .Select(e => e.Timestamp)
+            .ToListAsync(ct);
     }
 
     private IQueryable<SensorGlucoseEntity> TrustedCanonical(NocturneDbContext ctx, DateTime? from, DateTime? to) =>
@@ -446,6 +476,7 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
                 Direction = SensorGlucoseMapper.ParseDirection(e.Direction),
                 TrendRate = e.TrendRate,
                 Noise = e.Noise,
+                OutsideSensorRange = SensorGlucoseWireFields.ParseRangeSide(e.OutsideSensorRange),
             })
             .ToListAsync(ct);
     }
@@ -495,10 +526,13 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
                 ? query.CanonicalOrDeliveredAsDeleted()
                 : query.Where(Canonical);
         if (streams == GlucoseStreams.CanonicalExcludingEphemeral)
-            query = query.Where(e => e.DataSource == null
-                || (e.DataSource != DataSources.DemoService && e.DataSource != DataSources.Testing));
+            query = WithoutEphemeral(query);
         return query;
     }
+
+    private static IQueryable<SensorGlucoseEntity> WithoutEphemeral(IQueryable<SensorGlucoseEntity> query) =>
+        query.Where(e => e.DataSource == null
+            || (e.DataSource != DataSources.DemoService && e.DataSource != DataSources.Testing));
 
     /// <inheritdoc />
     public override async Task<SyncUpsert<SensorGlucose>> UpsertAsync(
@@ -515,6 +549,15 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
         CancellationToken ct)
     {
         var written = await base.BulkWriteAsync(records, origin, updateByLegacyId, replaced, ct);
+        await AdvanceTenantLastReadingAsync([.. written], ct);
+        return written;
+    }
+
+    /// <inheritdoc />
+    public override async Task<BulkWrite<SensorGlucose>> MoveHereAsync(
+        SensorGlucose record, IReadOnlyList<IRecordRetirement> from, WriteOrigin origin, CancellationToken ct = default)
+    {
+        var written = await base.MoveHereAsync(record, from, origin, ct);
         await AdvanceTenantLastReadingAsync([.. written], ct);
         return written;
     }
@@ -855,8 +898,8 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
             ct);
 
         return await ServeForEntriesAsync(ctx, [.. entities
-            .Select(e => (Reading: ToDomain(e), e.DeletedAt))
-            .Select(r => new HistoryRecord<SensorGlucose>(r.Reading, r.DeletedAt is not null || !r.Reading.IsTrusted()))], ct);
+            .Select(e => (Reading: ToDomain(e), e.DeletedAt, e.Moved))
+            .Select(r => new HistoryRecord<SensorGlucose>(r.Reading, r.DeletedAt is not null || !r.Reading.IsTrusted()) { Moved = r.DeletedAt is not null && r.Moved })], ct);
     }
 
     /// <inheritdoc />
@@ -881,5 +924,15 @@ public class SensorGlucoseRepository : SyncUpsertRepositoryBase<SensorGlucose, S
 
         return await AuditedSoftDeleteAndBroadcastAsync(
             ctx, query, $"timestamp={from:O}..{to:O}", DuplicateDelete.PromoteSurvivor, origin, ct);
+    }
+
+    /// <inheritdoc />
+    public async Task<int> DeleteAtInstantsAsync(
+        IReadOnlyCollection<DateTime> instants, WriteOrigin origin, CancellationToken ct = default)
+    {
+        await using var ctx = await ContextFactory.CreateAsync(ct);
+        return await AuditedSoftDeleteAndBroadcastAsync(
+            ctx, ctx.SensorGlucose.AtInstants(instants), $"timestamp={instants.Count} instants, {instants.Min():O}..{instants.Max():O}",
+            DuplicateDelete.PromoteSurvivor, origin, ct);
     }
 }

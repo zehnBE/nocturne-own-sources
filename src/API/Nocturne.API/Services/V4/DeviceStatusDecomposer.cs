@@ -1,7 +1,8 @@
-using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
+using Nocturne.API.Services.AidConfigurations;
 using Nocturne.API.Services.DeviceStatuses;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Audit;
@@ -27,8 +28,8 @@ namespace Nocturne.API.Services.V4;
 /// Extracts APS (<see cref="V4Models.ApsSnapshot"/> for OpenAPS/AAPS/Trio and Loop), pump
 /// (<see cref="V4Models.PumpSnapshot"/>), and uploader (<see cref="V4Models.UploaderSnapshot"/>)
 /// snapshots, and persists them with idempotent create-or-update via <c>LegacyId</c> matching. The
-/// sections no snapshot holds go to <see cref="V4Models.DeviceStatusExtras"/>, and a sensor state the
-/// status reports (<see cref="ReportedSensorStates"/>) to a <see cref="V4Models.SensorStateReport"/>
+/// sections no snapshot holds go to <see cref="V4Models.DeviceStatusExtras"/>, and what the status
+/// reports of its CGM sensor (<see cref="ReportedSensorStates"/>) to a <see cref="V4Models.SensorStateReport"/>
 /// written with them.
 /// Device override state is folded into one <see cref="StateSpanCategory.Override"/> span per
 /// override period.
@@ -45,6 +46,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     private readonly IDeviceService _deviceService;
     private readonly IAuditContext _auditContext;
     private readonly ILoopClosedLoopStamper _closedLoop;
+    private readonly AidConfigurationRecorder _configurations;
     private readonly PumpModeFolder _pumpModes;
     private readonly TimeProvider _time;
 
@@ -64,6 +66,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         IDeviceService deviceService,
         IAuditContext auditContext,
         ILoopClosedLoopStamper closedLoop,
+        AidConfigurationRecorder configurations,
         TimeProvider timeProvider,
         ILogger<DeviceStatusDecomposer> logger)
         : base(logger)
@@ -77,6 +80,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         _deviceService = deviceService;
         _auditContext = auditContext;
         _closedLoop = closedLoop;
+        _configurations = configurations;
         _pumpModes = new PumpModeFolder(pumpRepo, stateSpanService);
         _time = timeProvider;
     }
@@ -113,9 +117,10 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
                 await _apsRepo.DeleteAsync(aps.Id, origin, ct);
             if (group.Pump is { } pump && ds.Pump == null)
                 await _pumpRepo.DeleteAsync(pump.Id, origin, ct);
-            if (group.Uploader is { } uploader && ds.Uploader == null && !ds.UploaderBattery.HasValue)
+            if (group.Uploader is { } uploader && !HasUploader(ds))
                 await _uploaderRepo.DeleteAsync(uploader.Id, origin, ct);
-            await _extrasRepo.DeleteByCorrelationIdAsync(group.CorrelationId, ct);
+            if (!StaysAlone(group, ds))
+                await _extrasRepo.DeleteByCorrelationIdAsync(group.CorrelationId, ct);
             await _sensorStateRepo.DeleteByCorrelationIdAsync(group.CorrelationId, origin, ct);
             withdrawn = await RetractOverrideAsync(group, origin, ct);
         }
@@ -123,6 +128,8 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         var replaced = withdrawn
             .FirstOrDefault(s => IsSameKey(s.OriginalId, group.LegacyId) && IsAsSent(s, group.Aps?.OverrideJson));
 
+        // A section the edit adds has no fingerprint, which beside its siblings' would read as a change of the source.
+        using var restated = OpenRestatedScope([group.LegacyId]);
         BatchStatus status = new(ds, group.LegacyId, group.CorrelationId, ResolveTimestamp(ds));
         var result = new DeviceStatusDecomposition { CorrelationId = status.CorrelationId };
         result.Begin([status.CorrelationId]);
@@ -132,6 +139,12 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             await EraseReplacedAsync(recordId, ct);
         return result;
     }
+
+    /// <summary>
+    /// Whether the replacement <paramref name="ds"/> writes onto the extras row <paramref name="group"/> is: a status
+    /// that gains a snapshot has that hold its id.
+    /// </summary>
+    private bool StaysAlone(StoredGroup group, DeviceStatus ds) => group.Alone is not null && !HasLegacyKeyedSnapshot(ds);
 
     private async Task EraseReplacedAsync(Guid spanId, CancellationToken ct)
     {
@@ -150,7 +163,9 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     /// <see cref="BuildModels"/>.</remarks>
     public bool HasLegacyKeyedSnapshot(DeviceStatus ds)
         => ds.Pump != null || ds.OpenAps != null || ds.Loop != null
-            || ds.Uploader != null || ds.UploaderBattery.HasValue;
+            || HasUploader(ds);
+
+    private static bool HasUploader(DeviceStatus ds) => ds.Uploader is not null || ds.UploaderBattery is not null;
 
     /// <summary>
     /// AAPS sends <c>date</c> instead of <c>mills</c>. A status without <c>created_at</c> is dated
@@ -292,6 +307,8 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         {
             CorrelationId = correlationId,
             Timestamp = ResolveTimestamp(ds),
+            Device = ds.Device ?? "",
+            UtcOffset = ds.UtcOffset,
             Extras = extras,
         };
     }
@@ -313,7 +330,11 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         V4Models.ApsSnapshot? Aps,
         V4Models.PumpSnapshot? Pump,
         V4Models.UploaderSnapshot? Uploader,
-        bool OverrideRebuilt = false);
+        bool OverrideRebuilt = false)
+    {
+        /// <summary>The extras of a status that has no snapshot, whose row id is the only id it is addressed by.</summary>
+        public V4Models.DeviceStatusExtras? Alone { get; init; }
+    }
 
     /// <summary>
     /// Resolves <paramref name="storedId"/>, the id a projected status carries (its legacy id, else its
@@ -333,7 +354,15 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         }
 
         if (anchor is null)
-            return null;
+        {
+            return Guid.TryParse(storedId, out var extrasId) && await _extrasRepo.GetByIdAsync(extrasId, ct) is { } extras
+                ? new StoredGroup(
+                    MongoObjectId.FromGuid(extras.Id), extras.CorrelationId, extras.Timestamp, Aps: null, Pump: null, Uploader: null)
+                {
+                    Alone = extras,
+                }
+                : null;
+        }
 
         var correlationId = anchor.CorrelationId is { } stored && stored != Guid.Empty
             ? stored
@@ -375,7 +404,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     private static string StoredKey(V4Models.ApsSnapshotMark mark) => mark.LegacyId ?? MongoObjectId.FromGuid(mark.Id);
 
     /// <summary>
-    /// The <see cref="StoredKey"/> of the status whose snapshots were just written, so an override
+    /// The <see cref="StoredKey(V4Models.IV4Record)"/> of the status whose snapshots were just written, so an override
     /// uploaded with a status that has no id is still stored under the key a replace or delete finds.
     /// <see langword="null"/> when no snapshot was written.
     /// </summary>
@@ -431,6 +460,10 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     /// <returns>The spans withdrawn, without the copies that went with them.</returns>
     private async Task<IReadOnlyList<StateSpan>> RetractOverrideAsync(StoredGroup group, WriteOrigin origin, CancellationToken ct)
     {
+        // One stored before its device was kept names none, so a span that names none would pass for its own
+        if (group.Alone is not null)
+            return [];
+
         var device = group.Aps?.Device ?? group.Pump?.Device ?? group.Uploader?.Device;
         var opened = (await _stateSpanService.GetAllCopiesAsync(
                 StateSpanCategory.Override, group.Timestamp, group.Timestamp, ct))
@@ -530,9 +563,9 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     /// <summary>
     /// Moves <paramref name="span"/> to what carries it on once the statuses <paramref name="leaving"/> names are
     /// gone: the status that holds it at its start, else its device's next status within it. A
-    /// <paramref name="hidden"/> copy has no next one.
+    /// <paramref name="hidden"/> copy has no next one. <paramref name="origin"/> is how the move is written, or null to
+    /// decide only.
     /// </summary>
-    /// <param name="origin">How the move is written, or null to decide only.</param>
     /// <returns>Whether the span has a carrier. One without is left as it was.</returns>
     private async Task<bool> KeepAsync(
         StateSpan span, OverrideStatus? sent, bool hidden, LeavingStatuses leaving,
@@ -796,7 +829,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     }
 
     /// <summary>A stored status that holds a span at the time it starts.</summary>
-    /// <param name="Key">The status's <see cref="StoredKey"/>.</param>
+    /// <param name="Key">The status's <see cref="StoredKey(V4Models.IV4Record)"/>.</param>
     /// <param name="Reported">The active override it sent, or null when it stored none that can be read.</param>
     /// <param name="DeclaredEnd">
     /// The latest end declared by the statuses of that time, but the retracted one, that report
@@ -888,7 +921,8 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     /// <remarks>
     /// Four phases, each a fixed number of queries whatever the batch's size: the preload, the models
     /// built in memory, one bulk upsert per table, and the override and pump-mode folds over the
-    /// spans the preload read, written back in one update and one upsert.
+    /// spans the preload read, written back in one update and one upsert. Written with no connector publish
+    /// under way, the snapshots' upstream fingerprints are cleared (<see cref="DecomposerBase.OpenRestatedScope"/>).
     /// </remarks>
     public async Task<DeviceStatusDecomposition> DecomposeBatchAsync(
         IReadOnlyList<DeviceStatus> statuses, string? source, WriteOrigin origin, CancellationToken ct = default,
@@ -918,6 +952,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         result.Stored = stored;
         result.Begin([.. batch.Select(s => s.CorrelationId)]);
 
+        using var restated = OpenRestatedScope(batch.Select(s => s.LegacyId));
         var writing = await SettleInvalidAsync(batch, source, origin, result, ct);
         return writing.Count == 0 ? result : await DecomposeAsync(writing, source, group: null, origin, result, ct);
     }
@@ -1049,11 +1084,11 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
 
     /// <summary>
     /// <see cref="DecomposerBase.PointAtStoredRecordsAsync"/> across the snapshot tables. A status
-    /// with no legacy id is named by its anchor snapshot's id, as <see cref="StoredKey"/> puts it on
+    /// with no legacy id is named by its anchor snapshot's id, as <see cref="StoredKey(V4Models.IV4Record)"/> puts it on
     /// the wire, and the anchor's siblings follow it through their shared correlation id.
     /// </summary>
     /// <remarks>
-    /// An override uploaded with such a status is stored under that same <see cref="StoredKey"/>, so
+    /// An override uploaded with such a status is stored under that same <see cref="StoredKey(V4Models.IV4Record)"/>, so
     /// the adopted legacy id is the override's key too, and its upsert updates the span in place.
     /// </remarks>
     /// <returns>The write-back echoes, which store nothing.</returns>
@@ -1121,7 +1156,16 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         await FoldOverridesAsync(batch, spans, result, result.SpanOwners, ct);
         await _pumpModes.FoldAsync(result.StoredRecords.OfType<V4Models.PumpSnapshot>(), spans, result.SpanOwners, ct);
         await spans.WriteAsync(_stateSpanService, result, result.SpanOwners, origin, ct);
+        await RecordConfigurationsAsync();
         return result;
+
+        // Of the extras stored, as those of a status deleted here before are withheld. The result can hold earlier batches.
+        Task RecordConfigurationsAsync()
+        {
+            var groups = models.Select(m => m.Extras?.CorrelationId).OfType<Guid>().ToHashSet();
+            return _configurations.RecordAsync(
+                result.StoredRecords.OfType<V4Models.DeviceStatusExtras>().Where(e => groups.Contains(e.CorrelationId)), ct);
+        }
     }
 
     /// <summary>
@@ -1180,17 +1224,17 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         _pumpRepo.GetArrivalsAsync(from, storedAfter, count, ct);
 
     /// <inheritdoc />
-    public async Task<IReadOnlyDictionary<string, DateTime>> ReplayPumpModesAsync(
-        IReadOnlyCollection<Guid> snapshotIds, WriteOrigin origin,
-        bool moveEndsWithStarts = false, CancellationToken ct = default)
+    public async Task<IReadOnlySet<string>> ReplayPumpModesAsync(
+        IReadOnlyCollection<Guid> snapshotIds, WriteOrigin origin, bool moveEndsWithStarts = false,
+        PumpFoldSpans? rebuilt = null, CancellationToken ct = default)
     {
         var pumps = await _pumpRepo.GetByIdsAsync(snapshotIds, ct);
         if (pumps.Count == 0)
-            return new Dictionary<string, DateTime>();
+            return new HashSet<string>();
 
         var spans = await _pumpModes.FoldAndWriteAsync(
-            pumps, origin, ct, storedBy: pumps.Max(p => p.CreatedAt), moveEndsWithStarts);
-        return spans.OpenedArrivals();
+            pumps, origin, ct, storedBy: pumps.Max(p => p.CreatedAt), moveEndsWithStarts, rebuilt);
+        return spans.Opened.Select(s => s.OriginalId).OfType<string>().ToHashSet(StringComparer.Ordinal);
     }
 
     /// <inheritdoc />
@@ -1201,7 +1245,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     /// those stored by then, so a snapshot whose every snapshot at the latest date before it was stored no
     /// later and is in its state has a prior in its state, when the upload it is folded in holds the snapshots
     /// it held when stored. For the suspension, the prior is the latest snapshot that says whether the pump is
-    /// suspended, and a snapshot that does not say is left to the folds when it can expire a suspension
+    /// suspended, and a snapshot that does not contradict it is left to the folds when it can expire a suspension
     /// (<see cref="ReportedSuspensions"/>). The rest are left to the folds
     /// (<see cref="IPumpSnapshotRepository.GetStateChangesAsync"/>).
     /// The exception is a delivering snapshot while a snapshot's suspension is open, which can end it
@@ -1252,7 +1296,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             if (ds.Cgm != null)
                 sightings.Add(new(V4Models.DeviceCategory.CGM, ds.Cgm.Manufacturer, ds.Cgm.Serial ?? ds.Cgm.Model, status.Mills));
 
-            if (ds.Uploader != null || ds.UploaderBattery.HasValue)
+            if (HasUploader(ds))
             {
                 uploader = sightings.Count;
                 sightings.Add(new(V4Models.DeviceCategory.Uploader, ds.Uploader?.Name, ds.Uploader?.Type ?? "unknown", status.Mills));
@@ -1302,7 +1346,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         }
 
         V4Models.UploaderSnapshot? uploader = null;
-        if (ds.Uploader != null || ds.UploaderBattery.HasValue)
+        if (HasUploader(ds))
         {
             uploader = MapToUploaderSnapshot(ds, legacyId, source, correlationId);
             uploader.DeviceId = uploaderDeviceId;
@@ -1339,6 +1383,20 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
                 await WriteOntoStoredAsync(_apsRepo, group.Aps, aps, result, origin, ct);
             foreach (var uploader in uploaderList)
                 await WriteOntoStoredAsync(_uploaderRepo, group.Uploader, uploader, result, origin, ct);
+            if (group.Alone is { } alone && apsList.Count + pumpList.Count + uploaderList.Count == 0)
+            {
+                var replacement = extrasList.SingleOrDefault()
+                    ?? new V4Models.DeviceStatusExtras
+                    {
+                        CorrelationId = alone.CorrelationId, Timestamp = alone.Timestamp, Device = alone.Device, UtcOffset = alone.UtcOffset,
+                    };
+                replacement.Id = alone.Id;
+                if (await _extrasRepo.UpdateAsync(replacement, ct) is { } updated)
+                    result.UpdatedRecords.Add(updated);
+                await BulkCreateAsync(_sensorStateRepo, sensorStates, result, origin, ct);
+                return;
+            }
+
             await WriteExtrasAsync(Unheld(extrasList));
             return;
         }
@@ -1385,8 +1443,10 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             var stored = await _extrasRepo.FindStoredAsync(unkeyed, ct);
             var matched = unkeyed.Zip(stored).Where(m => m.Second is not null).ToList();
             result.UnchangedRecords.AddRange(matched.Select(m => m.Second!));
-            var held = matched.Select(m => m.First).ToHashSet();
-            return [.. extras.Where(e => !held.Contains(e))];
+            foreach (var (sent, held) in matched)
+                (result as GroupedDecomposition)?.RecordOwners.Add(held!, sent.CorrelationId);
+            var resent = matched.Select(m => m.First).ToHashSet();
+            return [.. extras.Where(e => !resent.Contains(e))];
         }
 
         // Extras carry no legacy id, so nothing holds them when a group's snapshots are all withheld;
@@ -1459,11 +1519,150 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             observing[^1].Timestamp, observing[0].Timestamp, OverrideQueryLimit, silent, ct);
         var stored = result.StoredRecords.OfType<V4Models.IV4Record>().ToLookup(r => r.CorrelationId);
 
+        var deleted = await ReadDeletedOverridesAsync(observing, spans, ct);
+
         foreach (var status in observing)
         {
             var key = status.LegacyId ?? GroupKey(stored[status.CorrelationId]);
-            foreach (var span in FoldOverride(status, key, spans, marks))
+            foreach (var span in FoldOverride(status, key, spans, marks, deleted))
                 owners[span] = status.CorrelationId;
+        }
+    }
+
+    private const int SentOverridePage = 500;
+
+    /// <summary>An override a person deleted, which an observation of it opens no span for.</summary>
+    /// <param name="Device">The device whose statuses reported it, or null when a treatment did.</param>
+    /// <param name="Metadata">What it was sent with.</param>
+    /// <param name="From">The earliest time an observation repeats it at.</param>
+    /// <param name="Through">The latest such time, or null when it has no end.</param>
+    /// <param name="Span">The span deleted, whose source's next override ends one a treatment left open.</param>
+    private sealed record DeletedOverride(
+        string? Device, Dictionary<string, object> Metadata, DateTime From, DateTime? Through, StateSpan Span)
+    {
+        public bool IsRepeatedBy(string? device, DateTime at, Dictionary<string, object> observed, SpanState spans)
+        {
+            if (at < From || at > Through)
+                return false;
+            if (!Span.Metadata.IsFromTreatment())
+                return Device == device && IsSameSentOverride(Metadata, observed);
+            return Metadata.IsSameOverrideAs(observed)
+                && !spans[StateSpanCategory.Override].Any(s =>
+                    s.Source == Span.Source && s.StartTimestamp > From && s.StartTimestamp <= at);
+        }
+    }
+
+    /// <summary>
+    /// The overrides a person deleted that <paramref name="observing"/> can repeat. A deleted span takes no more
+    /// observations, so how long its override went on is read from the statuses around it: they repeat it until one
+    /// reports none or another one, or comes after the end the ones before it declared. An override from a treatment
+    /// states its own end, as in <see cref="FoldOverride"/>.
+    /// </summary>
+    /// <remarks>A span whose own status is gone is not one of them: a client that deletes a status deletes its span too.</remarks>
+    private async Task<IReadOnlyList<DeletedOverride>> ReadDeletedOverridesAsync(
+        IReadOnlyList<BatchStatus> observing, SpanState spans, CancellationToken ct)
+    {
+        var opening = observing.Where(s => s.Status.Override!.Active == true && !IsHeld(s)).ToList();
+        if (opening.Count == 0)
+            return [];
+
+        var (from, through) = (opening[^1].Timestamp, opening[0].Timestamp);
+        var devices = opening.Select(s => s.Status.Device).Distinct().ToList();
+        var result = new List<DeletedOverride>();
+        foreach (var span in await _stateSpanService.GetDeletedOverridesAsync(devices, from, through, OverrideQueryLimit, ct))
+        {
+            if (span.Metadata.IsFromTreatment())
+            {
+                result.Add(new DeletedOverride(null, span.Metadata!, span.StartTimestamp, span.EndTimestamp, span));
+                continue;
+            }
+
+            foreach (var device in devices.Where(d => StateSpan.StoredSource(d) == span.Source))
+            {
+                if (await RunOfAsync(span, device, from, through, ct) is { } run)
+                    result.Add(run);
+            }
+        }
+
+        return result;
+
+        bool IsHeld(BatchStatus status) => spans[StateSpanCategory.Override].Any(s =>
+            IsUploaderSpan(s, status.Status.Device) && s.StartTimestamp <= status.Timestamp
+            && !(s.EndTimestamp < status.Timestamp) && NamesOverride(s.Metadata, BuildOverrideMetadata(status.Status.Override!)));
+    }
+
+    /// <summary>
+    /// The time the statuses of <paramref name="device"/> reported the override of <paramref name="deleted"/>, read no
+    /// further than <paramref name="from"/> and <paramref name="through"/>; null when no status reports it where it starts.
+    /// </summary>
+    private async Task<DeletedOverride?> RunOfAsync(
+        StateSpan deleted, string? device, DateTime from, DateTime through, CancellationToken ct)
+    {
+        Dictionary<string, object>? sent = null;
+        DateTime? end = null;
+        await foreach (var status in SentOverridesAsync(device, deleted.StartTimestamp, forward: true, ct))
+        {
+            var at = status.Mark.Timestamp;
+            // As in the fold, an override object that does not say whether it is active says nothing.
+            if (DeviceStatusProjectionService.DeserializeOrNull<OverrideStatus>(status.OverrideJson, Logger) is not { Active: { } active } said)
+                continue;
+            var reported = active ? said : null;
+            if (sent is null)
+            {
+                if (at != deleted.StartTimestamp)
+                    return null;
+                if (reported is null)
+                    continue;
+                sent = BuildOverrideMetadata(reported);
+                end = DeclaredOverrideEnd(reported, at);
+                continue;
+            }
+
+            if (at > through || at > end)
+                break;
+            if (at == deleted.StartTimestamp)
+                continue;
+            if (reported is null || !IsSameSentOverride(sent, BuildOverrideMetadata(reported)))
+            {
+                end = at;
+                break;
+            }
+
+            var declared = DeclaredOverrideEnd(reported, at);
+            end = declared is null || declared > end ? declared : end;
+        }
+
+        if (sent is null)
+            return null;
+
+        var start = deleted.StartTimestamp;
+        if (from < start)
+        {
+            await foreach (var status in SentOverridesAsync(device, start, forward: false, ct))
+            {
+                var at = status.Mark.Timestamp;
+                if (at < from
+                    || ReportedOverride(status.OverrideJson) is not { } reported
+                    || !IsSameSentOverride(sent, BuildOverrideMetadata(reported))
+                    || DeclaredOverrideEnd(reported, at) < start)
+                    break;
+                start = at;
+            }
+        }
+
+        return new DeletedOverride(device, sent, start, end, deleted);
+    }
+
+    private async IAsyncEnumerable<V4Models.SentOverride> SentOverridesAsync(
+        string? device, DateTime from, bool forward, [EnumeratorCancellation] CancellationToken ct)
+    {
+        for (var offset = 0; ; offset += SentOverridePage)
+        {
+            var page = await _apsRepo.GetSentOverridesAsync(device, from, forward, offset, SentOverridePage, ct);
+            foreach (var status in page)
+                yield return status;
+            if (page.Count < SentOverridePage)
+                yield break;
         }
     }
 
@@ -1479,7 +1678,8 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     /// </remarks>
     /// <returns>The spans the observation opened or changed.</returns>
     private List<StateSpan> FoldOverride(
-        BatchStatus status, string? key, SpanState spans, IReadOnlyList<V4Models.ApsSnapshotMark> marks)
+        BatchStatus status, string? key, SpanState spans, IReadOnlyList<V4Models.ApsSnapshotMark> marks,
+        IReadOnlyList<DeletedOverride> deleted)
     {
         var (ds, _, _, at) = status;
         var device = ds.Device;
@@ -1555,6 +1755,9 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             return touched;
         }
 
+        if (deleted.Any(d => d.IsRepeatedBy(device, at, observed, spans)))
+            return touched;
+
         var opened = BuildOverrideSpan(ds.Override!, device, at, key);
 
         if (next is not null
@@ -1586,10 +1789,12 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
     internal V4Models.ApsSnapshot? MapToApsSnapshot(
         DeviceStatus ds, string? legacyId, string? source, Guid? correlationId)
     {
-        if (ds.OpenAps != null)
-            return MapToApsSnapshotFromOpenAps(ds, legacyId, source, correlationId);
-
-        return ds.Loop != null ? MapToApsSnapshotFromLoop(ds, legacyId, source, correlationId) : null;
+        var snapshot = ds.OpenAps != null ? MapToApsSnapshotFromOpenAps(ds, legacyId, source, correlationId)
+            : ds.Loop != null ? MapToApsSnapshotFromLoop(ds, legacyId, source, correlationId)
+            : null;
+        if (snapshot is not null)
+            snapshot.OverrideJson = ds.Override is null ? null : JsonSerializer.Serialize(ds.Override, JsonOptions);
+        return snapshot;
     }
 
     private V4Models.ApsSnapshot MapToApsSnapshotFromOpenAps(
@@ -1614,7 +1819,7 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             Cob = openAps.Cob ?? command?.COB,
             CurrentBg = command?.Bg,
             EventualBg = command?.EventualBG,
-            TargetBg = command?.TargetBG,
+            TargetBg = ApsStoredColumns.TargetMgdl(command),
             RecommendedBolus = command?.InsulinReq,
             SensitivityRatio = command?.SensitivityRatio,
             Enacted = openAps.Enacted != null
@@ -1672,7 +1877,6 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
         };
         ApsSnapshotCurves.FillColumns(snapshot, ds.Loop);
         snapshot.LoopJson = ApsSnapshotCurves.SerializeLoop(ds.Loop, snapshot, JsonOptions);
-        snapshot.OverrideJson = ds.Override is null ? null : JsonSerializer.Serialize(ds.Override, JsonOptions);
         return snapshot;
     }
 
@@ -1697,27 +1901,14 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             Suspended = ds.Pump.ReportedSuspended(),
             PumpStatus = ds.Pump.Status?.Status,
             PumpMode = ds.Pump.PumpMode,
-            Clock = ClockToStore(ds.Pump.Clock),
+            // The folds read the clock back from the stored snapshot.
+            Clock = RecordTime.FitUploaded(ds.Pump.Clock, ColumnLengths.PumpSnapshot.Clock),
             Iob = ds.Pump.Iob?.Iob,
             BolusIob = ds.Pump.Iob?.BolusIob,
             AdditionalProperties = UploadedExtras.OfPump(ds.Pump),
         };
     }
 
-    /// <summary>
-    /// <paramref name="clock"/> as sent, or the time it names when it is longer than its column: the folds read the
-    /// clock back from the stored snapshot, and a cut date string such as JavaScript's with a long zone name does
-    /// not parse.
-    /// </summary>
-    private static string? ClockToStore(string? clock) =>
-        clock?.Length > ColumnLengths.PumpSnapshot.Clock && RecordTime.ParseUploaded(clock) is { } at
-            ? at.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture)
-            : clock;
-
-    /// <remarks>
-    /// The battery is <c>uploader.battery</c> when the status sends one, else the flattened <c>uploaderBattery</c>,
-    /// so a V3 edit of <c>uploader.battery</c> takes effect.
-    /// </remarks>
     private V4Models.UploaderSnapshot MapToUploaderSnapshot(
         DeviceStatus ds, string? legacyId, string? source, Guid? correlationId)
     {
@@ -1730,13 +1921,13 @@ internal class DeviceStatusDecomposer : DecomposerBase, IDeviceStatusDecomposer,
             DataSource = source,
             CorrelationId = correlationId,
             Name = ds.Uploader?.Name,
-            Battery = ds.Uploader?.Battery ?? ds.UploaderBattery,
+            Battery = ds.ReportedUploaderBattery,
             BatteryVoltage = ds.Uploader?.BatteryVoltage,
             IsCharging = ds.IsCharging ?? ds.Uploader?.IsCharging,
             Temperature = ds.Uploader?.Temperature,
             Type = ds.Uploader?.Type,
-            HasUploaderBlock = ds.HasUploaderKey,
-            AdditionalProperties = UploadedExtras.OfUploader(ds.Uploader),
+            HasUploaderBlock = ds.Uploader is not null,
+            AdditionalProperties = UploadedExtras.OfUploader(ds),
         };
     }
 

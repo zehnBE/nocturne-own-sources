@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Events;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Treatments;
@@ -10,7 +11,9 @@ using Nocturne.Infrastructure.Data.Services;
 namespace Nocturne.API.Services.Treatments;
 
 /// <summary>
-/// The rows of treatments one V4 action wrote, as the repositories report them, for <see cref="V4TreatmentWrites"/>.
+/// The rows of treatments one V4 action wrote, as the repositories report them, for <see cref="V4TreatmentWrites"/>, and
+/// the meals a v1 or v3 write left joined from records that do not go upstream as one (<see cref="SendMealsAsync"/>), and
+/// the records a connector changed in place (<see cref="SendChangedByConnectorAsync"/>).
 /// It is apart from it because every repository depends on its subscribers, so one cannot depend on a repository.
 /// </summary>
 /// <remarks>
@@ -26,8 +29,10 @@ internal sealed class V4TreatmentChanges(
 
     private static readonly TimeSpan AnswerWithin = TimeSpan.FromSeconds(5);
 
-    /// <summary>A stored row of a treatment.</summary>
-    /// <param name="Key">What upstream finds its own document by: its legacy id, else its uuid.</param>
+    /// <summary>
+    /// A stored row of a treatment. <paramref name="Key"/> is what upstream finds its own document by: its legacy id, else
+    /// its uuid.
+    /// </summary>
     internal sealed record Row(Type Model, Guid Id, long Mills, string Key, string? LegacyId, Guid? CorrelationId, string? DataSource, object Record);
 
     public ConcurrentDictionary<Guid, Row> Written { get; } = new();
@@ -40,6 +45,28 @@ internal sealed class V4TreatmentChanges(
     /// <summary>The carb intakes whose foods were written, which give the treatment they are served as its food type, fat and protein.</summary>
     public ConcurrentDictionary<Guid, byte> CarbsWithFoods { get; } = new();
 
+    /// <summary>
+    /// The rows whose dose or time a v1 or v3 write gave, of which only those in one of its meals are sent; null for a V4
+    /// action, whose <see cref="Written"/> holds them all.
+    /// </summary>
+    public IReadOnlySet<Guid>? Touched { get; init; }
+
+    /// <summary>
+    /// Whether an upload took the <see cref="Deleted"/> rows back, which says nothing of a copy another source sent: a
+    /// dose one still reports stays upstream.
+    /// </summary>
+    public bool AreTakenBack { get; init; }
+
+    /// <summary>
+    /// Whether only the rows that upstream holds already are sent: a connector's own change corrects their documents
+    /// and gives upstream nothing new.
+    /// </summary>
+    public bool OnlySent { get; init; }
+
+    /// <summary>Whether a connector stored the record, other than the Nightscout one, whose records upstream holds itself.</summary>
+    public static bool IsOfAConnector(string? dataSource) =>
+        DataSources.IsConnector(dataSource) && !DataSources.IsNightscoutConnector(dataSource);
+
     /// <summary>Whether what the scope writes is kept, which it is only during a V4 action.</summary>
     private bool _collecting;
 
@@ -50,14 +77,66 @@ internal sealed class V4TreatmentChanges(
     public async Task EndAsync()
     {
         _collecting = false;
-        if (IsEmpty)
-            return;
+        if (!IsEmpty)
+            await Task.WhenAny(SendApartAsync(), Task.Delay(AnswerWithin));
+    }
 
+    /// <summary>
+    /// Sends the meals <paramref name="served"/>, as a V4 action that edited them does: each half to the document that
+    /// holds it. It is not bounded in time, since a v1 or v3 delete that follows does not wait for it.
+    /// </summary>
+    /// <param name="served">The meals, or what is left of one, each named by its bolus, or by its carbs when they are left.</param>
+    /// <param name="written">What the write did.</param>
+    /// <param name="gone">The halves it took out of them.</param>
+    public Task SendMealsAsync(IReadOnlyCollection<Treatment> served, LinkedCopies written, IReadOnlyCollection<Row> gone)
+    {
+        var meals = new V4TreatmentChanges(scopes, tenant, logger) { Touched = written.Dosed };
+        foreach (var treatment in served)
+        {
+            if (treatment.RecordId is { } id)
+                meals.Written[id] = new Row(
+                    treatment.Insulin is null && treatment.Carbs is not null ? typeof(CarbIntake) : typeof(Bolus),
+                    id, treatment.Mills, id.ToString(), null, null, null, treatment);
+        }
+
+        foreach (var id in written.Inserted.SelectMany(ids => ids))
+            meals.Created[id] = 0;
+        foreach (var half in gone)
+            meals.Deleted[half.Id] = half;
+        return meals.SendApartAsync();
+    }
+
+    /// <summary>
+    /// Sends that an upload took back <paramref name="rows"/>, a bolus and what was deleted with it: the documents
+    /// write-back sent of them go, and carbs that stay get one of their own. As <see cref="SendMealsAsync"/>, it is not
+    /// bounded in time: what the upload sends next may take the place of what goes.
+    /// </summary>
+    public Task SendTakenBackAsync(IReadOnlyCollection<Row> rows)
+    {
+        var takenBack = new V4TreatmentChanges(scopes, tenant, logger) { Touched = new HashSet<Guid>(), AreTakenBack = true };
+        foreach (var row in rows)
+            takenBack.Deleted[row.Id] = row;
+        return takenBack.SendApartAsync();
+    }
+
+    /// <inheritdoc cref="ITreatmentService.SendChangedByConnectorAsync"/>
+    public Task SendChangedByConnectorAsync(
+        IReadOnlyCollection<IV4Record> changed, IReadOnlyCollection<IV4Record> deleted)
+    {
+        var changes = new V4TreatmentChanges(scopes, tenant, logger) { OnlySent = true };
+        foreach (var row in changed.Select(RowOf).OfType<Row>())
+            changes.Written[row.Id] = row;
+        foreach (var row in deleted.Select(RowOf).OfType<Row>())
+            changes.Deleted[row.Id] = row;
+        return changes.IsEmpty ? Task.CompletedTask : changes.SendApartAsync();
+    }
+
+    /// <summary>Sends in a scope that no ambient state of the caller's reaches.</summary>
+    private Task SendApartAsync()
+    {
         var caller = tenant.Context;
-        Task sending;
         using (ExecutionContext.SuppressFlow())
-            sending = Task.Run(() => SendAsync(caller));
-        await Task.WhenAny(sending, Task.Delay(AnswerWithin));
+            return Task.Run(() => SendAsync(caller));
     }
 
     private async Task SendAsync(TenantContext? caller)

@@ -65,6 +65,12 @@ public class TherapySettingsRepository : ProfileScopedRepositoryBase<TherapySett
     public async Task<IReadOnlyList<ProfileStoreRow>> GetStoreIndexAsync(CancellationToken ct = default)
     {
         await using var ctx = await ContextFactory.CreateAsync(ct);
+        return await StoreIndexOfAsync(ctx, ct);
+    }
+
+    /// <summary>As <see cref="GetStoreIndexAsync"/>, on the caller's context and in its transaction.</summary>
+    public static async Task<IReadOnlyList<ProfileStoreRow>> StoreIndexOfAsync(NocturneDbContext ctx, CancellationToken ct)
+    {
         var rows = await DocumentRows(ctx)
             .Select(d => new ProfileStoreRow(
                 d.DocumentId, d.Row.LegacyId != null, d.Row.ProfileName, d.Row.Timestamp, d.Row.IsDefault,
@@ -432,17 +438,42 @@ public class TherapySettingsRepository : ProfileScopedRepositoryBase<TherapySett
     }
 
     /// <inheritdoc />
-    public async Task SetDefaultAsync(Guid? id, CancellationToken ct = default)
+    /// <remarks>
+    /// The rows are locked before they are read: a delete that holds one of them commits first, and the read then
+    /// leaves the deleted row out.
+    /// </remarks>
+    public async Task<bool> SetDefaultAsync(Guid? id, CancellationToken ct = default)
     {
         await using var ctx = await ContextFactory.CreateAsync(ct);
-        var affected = await ctx
-            .TherapySettings
-            .Where(e => e.IsDefault || (id != null && e.Id == id))
-            .ToListAsync(ct);
-        foreach (var entity in affected)
-            entity.IsDefault = entity.Id == id;
-        await ctx.SaveChangesAsync(ct);
-        await ReportWrittenAsync();
+        // Kept across attempts: a replay of a commit whose reply was lost finds nothing left to change.
+        var changed = false;
+        var set = await ctx.ExecuteInTransactionAsync(
+            async token =>
+            {
+                await ctx.LockProfileWritesAsync(token);
+                if (ctx.Database.IsNpgsql())
+                    await ctx.Database.ExecuteSqlAsync(
+                        $"""
+                        SELECT 1 FROM therapy_settings
+                         WHERE tenant_id = {ctx.TenantId} AND (is_default OR id = {id})
+                         FOR UPDATE
+                        """, token);
+                var affected = await ctx
+                    .TherapySettings
+                    .Where(e => e.IsDefault || (id != null && e.Id == id))
+                    .ToListAsync(token);
+                if (id is not null && affected.All(e => e.Id != id))
+                    return false;
+                foreach (var entity in affected)
+                    entity.IsDefault = entity.Id == id;
+                changed |= await ctx.SaveChangesAsync(token) > 0;
+                return true;
+            },
+            ct: ct);
+        // A connector claims the default on every sync, mostly for the row that holds it already.
+        if (changed)
+            await ReportWrittenAsync();
+        return set;
     }
 
     /// <inheritdoc />

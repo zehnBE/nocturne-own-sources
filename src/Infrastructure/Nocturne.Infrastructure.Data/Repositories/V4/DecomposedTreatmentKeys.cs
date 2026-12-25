@@ -3,6 +3,7 @@ using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Models;
 using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Entities.V4;
 using Nocturne.Infrastructure.Data.Extensions;
 using Nocturne.Infrastructure.Data.Mappers;
 using Nocturne.Infrastructure.Data.Services;
@@ -30,6 +31,28 @@ public sealed class DecomposedTreatmentKeys(INocturneDbContextFactory contexts, 
         await using var db = await contexts.CreateAsync(ct);
         HashSet<string> ids = [.. legacyIds];
         return await db.WriteWithHistoryClampLiftedAsync(token => HeldAsync(db, ids, token), ct);
+    }
+
+    /// <inheritdoc />
+    public async Task<StoredTreatmentRecords> GetStoredAtAsync(
+        IReadOnlyCollection<DateTime> times, CancellationToken ct = default)
+    {
+        await using var db = await contexts.CreateAsync(ct);
+        DateTime[] at = [.. times.Distinct()];
+        return await db.WriteWithHistoryClampLiftedAsync(
+            lifted => db.LookUpPlannedForAsync(
+                at.Length,
+                async token =>
+                {
+                    var records = new List<Core.Models.V4.IV4Record>();
+                    foreach (var table in DecomposedTreatmentTables.All)
+                        records.AddRange(await table.StoredAtAsync(db, at, token));
+                    var spans = await TreatmentSpans(db).AsNoTracking()
+                        .Where(s => at.Contains(s.StartTimestamp)).OrderBy(s => s.Id).ToListAsync(token);
+                    return new StoredTreatmentRecords(records, [.. spans.Select(StateSpanMapper.ToDomainModel)]);
+                },
+                lifted),
+            ct);
     }
 
     /// <inheritdoc />
@@ -88,6 +111,22 @@ public sealed class DecomposedTreatmentKeys(INocturneDbContextFactory contexts, 
         held.AddRange((await db.HeldKeysAsync<StateSpanEntity>(RecreationBlockKind.LegacyId, ids, ct))
             .Select(key => new HeldClientIds(key, false, SoftDeleteDedupExtensions.ErasedRecordClientIds)));
         return held;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<(Type Model, string SyncIdentifier), string>> GetFreedSyncIdentifiersAsync(
+        string source, IReadOnlyCollection<string> syncIdentifiers, CancellationToken ct = default)
+    {
+        await using var db = await contexts.CreateAsync(ct);
+        string[] ids = [.. syncIdentifiers];
+        var freed = new Dictionary<(Type Model, string SyncIdentifier), string>();
+        foreach (var table in DecomposedTreatmentTables.All)
+        {
+            foreach (var (syncIdentifier, legacyId) in await table.FreedSyncIdentifiersAsync(db, source, ids, ct))
+                freed[(table.Model, syncIdentifier)] = legacyId;
+        }
+
+        return freed;
     }
 
     /// <inheritdoc />
@@ -408,7 +447,7 @@ public sealed class DecomposedTreatmentKeys(INocturneDbContextFactory contexts, 
             // Stryker disable once Equality : with no row ids the lookups it skips find nothing
             if (stamp.ByRow.Count > 0)
             {
-                Guid[] rowIds = [.. stamp.ByRow.Keys];
+                Guid[] rowIds = [.. stamp.ByRow.Where(r => r.Value.Rows is null).Select(r => r.Key)];
                 foreach (var table in DecomposedTreatmentTables.All)
                 {
                     foreach (var (id, correlationId) in await table.CorrelationsAsync(db, rowIds, token))
@@ -433,6 +472,33 @@ public sealed class DecomposedTreatmentKeys(INocturneDbContextFactory contexts, 
     public Task<IReadOnlySet<Guid>> GetSentDeletedRowsAsync(IReadOnlyCollection<Guid> rowIds, CancellationToken ct = default) =>
         SentRowsAsync(rowIds, deleted: true, ct);
 
+    /// <inheritdoc />
+    public async Task<IReadOnlySet<Guid>> GetConnectorsOwnRowsAsync(IReadOnlyCollection<Guid> rowIds, CancellationToken ct = default)
+    {
+        var own = new HashSet<Guid>();
+        if (rowIds.Count == 0)
+            return own;
+
+        await using var db = await contexts.CreateAsync(ct);
+        Guid[] ids = [.. rowIds];
+        await AddAsync(db.Boluses.Where(e => e.WriterGrantId == null && e.EditedFields == null));
+        await AddAsync(db.CarbIntakes.Where(e => e.WriterGrantId == null && e.EditedFields == null));
+        await AddAsync(db.BolusCalculations.Where(e => e.WriterGrantId == null));
+        return own;
+
+        async Task AddAsync<T>(IQueryable<T> rows) where T : V4TimeSeriesEntityBase, IWriteBackSent
+        {
+            var untouched = await rows.AsNoTracking()
+                .Where(e => ids.Contains(e.Id)
+                    && (e.WriteBackSentFingerprint == null || e.WriteBackSentFingerprint.StartsWith(WriteBackFingerprint.NoSendAccepted)))
+                .Select(e => new { e.Id, e.DataSource })
+                .ToListAsync(ct);
+            own.UnionWith(untouched
+                .Where(e => DataSources.IsConnector(e.DataSource) && !DataSources.IsNightscoutConnector(e.DataSource))
+                .Select(e => e.Id));
+        }
+    }
+
     private async Task<IReadOnlySet<Guid>> SentRowsAsync(IReadOnlyCollection<Guid> rowIds, bool deleted, CancellationToken ct)
     {
         var sent = new HashSet<Guid>();
@@ -448,6 +514,19 @@ public sealed class DecomposedTreatmentKeys(INocturneDbContextFactory contexts, 
             .Select(s => s.Id)
             .ToListAsync(ct));
         return sent;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlySet<Guid>> GetRowsWithLiveCopiesAsync(IReadOnlyCollection<Guid> rowIds, CancellationToken ct = default)
+    {
+        var found = new HashSet<Guid>();
+        if (rowIds.Count == 0)
+            return found;
+
+        await using var db = await contexts.CreateAsync(ct);
+        foreach (var type in (RecordType[])[RecordType.Bolus, RecordType.CarbIntake])
+            found.UnionWith(await DuplicateGroupServing.WithLiveCopiesAsync(db, type, [.. rowIds], ct));
+        return found;
     }
 
     /// <inheritdoc />

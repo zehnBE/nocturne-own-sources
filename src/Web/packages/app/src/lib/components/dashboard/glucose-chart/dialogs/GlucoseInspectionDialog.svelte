@@ -14,7 +14,9 @@
   } from "#lib/utils/formatting.js";
   import { rangeSideOf, shownGlucose } from "#lib/utils/shown-glucose.svelte.js";
   import { getDataSourceDisplayName } from "#lib/utils/data-source-display.svelte.js";
+  import { glucoseTextColor } from "#lib/utils/glucose-status.js";
   import { getDirectionInfo } from "#lib/utils/direction-info.svelte.js";
+  import { shownDirection } from "@nocturne/ui/glucose";
   import { chartSpanStateLabel } from "../chart-labels.svelte";
   import { useApsPrediction } from "./aps-prediction.svelte";
   import InspectionChart from "./InspectionChart.svelte";
@@ -25,14 +27,16 @@
     glucoseUnits?: GlucoseUnits;
     open: boolean;
     timestamp: Date;
-    glucoseValue: number;
-    glucoseColor: string;
+    /** Absent when no reading is near the time. */
+    glucoseValue?: number;
+    glucoseColor?: string;
     /** The side of the sensor's range the reading was past, so the value is a stand-in. */
     outsideSensorRange?: string;
     /** The sensor marked the reading invalid: it has no range and no delta. */
     invalid?: boolean;
     direction?: string;
     previousGlucoseValue?: number;
+    minutesSincePrevious?: number;
     dataSource?: string;
     glucoseData: {
       time: Date;
@@ -65,11 +69,12 @@
     open = $bindable(),
     timestamp,
     glucoseValue,
-    glucoseColor,
+    glucoseColor = "var(--muted-foreground)",
     outsideSensorRange,
     invalid = false,
     direction,
     previousGlucoseValue,
+    minutesSincePrevious,
     dataSource,
     glucoseData,
     thresholds,
@@ -102,7 +107,7 @@
 
   // Determine range status (at-threshold is "In range", matching getGlucoseColor)
   const rangeStatus = $derived.by(() => {
-    if (!thresholds) return null;
+    if (!thresholds || glucoseValue === undefined) return null;
     if (glucoseValue > thresholds.high) return "High";
     if (glucoseValue < thresholds.low) return "Low";
     return "In range";
@@ -110,7 +115,9 @@
 
   // Delta from previous reading
   const delta = $derived(
-    previousGlucoseValue != null && !invalid ? glucoseValue - previousGlucoseValue : null
+    glucoseValue !== undefined && previousGlucoseValue != null && !invalid
+      ? glucoseValue - previousGlucoseValue
+      : null
   );
 
   // Format basal rate with origin context
@@ -132,7 +139,9 @@
   <Dialog.Content class="max-w-lg max-h-[85vh] overflow-y-auto print:hidden">
     <Dialog.Header>
       <Dialog.Title class="flex items-center gap-3">
-        {#if invalid}
+        {#if glucoseValue === undefined}
+          <span class="text-muted-foreground">No glucose reading at this time</span>
+        {:else if invalid}
           <span class="text-3xl font-bold text-muted-foreground">
             {bgText(glucoseValue, glucoseUnits)}
           </span>
@@ -140,8 +149,8 @@
           <Badge variant="outline">Sensor error</Badge>
         {:else}
           <span
-            class="text-3xl font-bold text-(--glucose-color)"
-            style:--glucose-color={glucoseColor}
+            class="text-3xl font-bold text-(--glucose-text)"
+            style:--glucose-text={glucoseTextColor(glucoseColor)}
           >
             {shownGlucose(glucoseValue, side, glucoseUnits)}
           </span>
@@ -152,15 +161,17 @@
             <!-- eslint-disable shadcn/no-restyle -- the only badge tinted by the reading's own color; a Badge variant would serve this one call site. -->
             <Badge
               variant="outline"
-              class="border-(--glucose-color)/30 bg-(--glucose-color)/20 text-(--glucose-color)"
-              style="--glucose-color: {glucoseColor}"
+              class="border-(--glucose-color)/30 bg-(--glucose-color)/20 text-(--glucose-text)"
+              style="--glucose-color: {glucoseColor}; --glucose-text: {glucoseTextColor(
+                glucoseColor
+              )}"
             >
               {rangeStatus}
             </Badge>
             <!-- eslint-enable shadcn/no-restyle -->
           {/if}
         {/if}
-        {#if direction}
+        {#if direction && shownDirection(direction, side) !== null}
           <span class="text-muted-foreground text-sm">{getDirectionInfo(direction).label}</span>
         {/if}
       </Dialog.Title>
@@ -179,7 +190,11 @@
       {#if delta != null}
         <span class="text-muted-foreground">Delta</span>
         <span class="font-medium">
-          {bgDelta(delta, true, glucoseUnits)} {bgLabel(glucoseUnits)}
+          {bgDelta(delta, true, glucoseUnits)}
+          {bgLabel(glucoseUnits)}
+          {#if minutesSincePrevious !== undefined}
+            in {minutesSincePrevious} min
+          {/if}
         </span>
       {/if}
 

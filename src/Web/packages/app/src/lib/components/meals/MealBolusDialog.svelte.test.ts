@@ -1,6 +1,6 @@
 import { remoteQuery } from "#lib/test-stubs/remote-resource.js";
 import { render } from "vitest-browser-svelte";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { beforeEach, describe, it, expect, vi } from "vitest";
 
 const removeBolus = vi.hoisted(() => vi.fn());
@@ -32,6 +32,7 @@ vi.mock("#lib/api/generated/patientRecords.generated.remote.js", () => ({
   getInsulins: () => remoteQuery(() => []),
 }));
 
+import { STORED_ENTRIES, storedValues } from "#lib/components/entries/stored-entry-fixtures.js";
 import type { RealtimeStore } from "#lib/stores/realtime-store.svelte.js";
 import Wrapper from "./meal-bolus-dialog-test-wrapper.svelte";
 
@@ -95,6 +96,7 @@ describe("MealBolusDialog", () => {
     const before = store.treatmentRevision;
 
     await page.getByRole("button", { name: "Add bolus" }).click();
+    await page.getByLabelText("Insulin (U)").fill("2.03");
     await page.getByRole("button", { name: "Save" }).click();
 
     await vi.waitFor(() => expect(onSave).toHaveBeenCalled());
@@ -107,6 +109,7 @@ describe("MealBolusDialog", () => {
     const before = store.treatmentRevision;
 
     await page.getByRole("button", { name: "Add bolus" }).click();
+    await page.getByLabelText("Insulin (U)").fill("2.03");
     await page.getByRole("button", { name: "Save" }).click();
 
     await vi.waitFor(() => expect(toastError).toHaveBeenCalled());
@@ -120,6 +123,7 @@ describe("MealBolusDialog", () => {
     const before = store.treatmentRevision;
 
     await page.getByRole("button", { name: "Add bolus" }).click();
+    await page.getByLabelText("Insulin (U)").fill("2.03");
     await page.getByRole("button", { name: "Save" }).click();
 
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith("Insulin is too high"));
@@ -132,16 +136,40 @@ describe("MealBolusDialog", () => {
     await mount({ correlationId: "0192f0e4-0000-7000-8000-000000000001" });
 
     await page.getByRole("button", { name: "Add bolus" }).click();
+    await page.getByLabelText("Insulin (U)").fill("2.03");
     await page.getByRole("button", { name: "Save" }).click();
 
     await vi.waitFor(() => expect(createBolus).toHaveBeenCalledOnce());
     const body = createBolus.mock.calls[0][0];
     expect(body).toMatchObject({
-      insulin: expect.any(Number),
+      insulin: 2.03,
       kind: "Manual",
       correlationId: "0192f0e4-0000-7000-8000-000000000001",
     });
     expect(body).not.toHaveProperty("mills");
+  });
+
+  it("saves again under the same id after a lost answer, and the next bolus under its own", async () => {
+    createBolus.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await mount();
+    const save = page.getByRole("button", { name: "Save" });
+
+    await page.getByRole("button", { name: "Add bolus" }).click();
+    await page.getByLabelText("Insulin (U)").fill("2.03");
+    await save.click();
+    await vi.waitFor(() => expect(toastError).toHaveBeenCalled());
+    await expect.element(save).toBeEnabled();
+    await save.click();
+    await page.getByRole("button", { name: "Add bolus" }).click();
+    await page.getByLabelText("Insulin (U)").fill("2.03");
+    await save.click();
+
+    await vi.waitFor(() => expect(createBolus).toHaveBeenCalledTimes(3));
+    const [lost, again, next] = createBolus.mock.calls.map(([body]) => body.recordId);
+    expect(lost).toMatch(/^[0-9a-f-]{36}$/);
+    expect(again).toBe(lost);
+    expect(next).not.toBe(lost);
+    expect(createBolus.mock.calls.map(([body]) => body.isRepeat)).toEqual([false, true, false]);
   });
 
   it("posts an edited bolus under request, as the update schema takes it", async () => {
@@ -184,6 +212,114 @@ describe("MealBolusDialog", () => {
         patientInsulinId,
       },
     });
+  });
+
+  it("posts every field of the stored bolus that the update request takes", async () => {
+    mount({ boluses: [STORED_ENTRIES.bolus.record.data] });
+
+    await page.getByRole("button", { name: "Edit bolus" }).click();
+    await expect
+      .element(page.getByText("Nocturne cannot save a new type for a stored bolus."))
+      .toBeVisible();
+    await page.getByRole("button", { name: "Save" }).click();
+
+    await vi.waitFor(() => expect(updateBolus).toHaveBeenCalledOnce());
+    expect(updateBolus.mock.calls[0][0].request).toEqual(storedValues("bolus"));
+  });
+
+  const save = page.getByRole("button", { name: "Save" });
+  const insulin = page.getByLabelText("Insulin (U)");
+  const programmed = page.getByLabelText("Programmed");
+
+  it("saves no new bolus without its insulin, and takes a typed 0", async () => {
+    await mount();
+    await page.getByRole("button", { name: "Add bolus" }).click();
+
+    await expect.element(page.getByText("Enter the insulin for this bolus.")).toBeVisible();
+    await expect.element(save).toBeDisabled();
+    await insulin.fill("0");
+    await save.click();
+
+    await vi.waitFor(() => expect(createBolus).toHaveBeenCalledOnce());
+    expect(createBolus.mock.calls[0][0]).toMatchObject({ insulin: 0 });
+  });
+
+  it("holds a stored bolus whose insulin was cleared, or whose numbers cannot be saved", async () => {
+    await mount();
+    await page.getByRole("button", { name: "Edit bolus" }).click();
+    await expect.element(save).toBeEnabled();
+
+    await insulin.fill("");
+    await expect.element(save).toBeDisabled();
+    await programmed.click();
+    await expect
+      .element(
+        page.getByText("This record is stored with an amount. You cannot save it without one.")
+      )
+      .toBeVisible();
+    await insulin.fill("-1");
+    await programmed.click();
+    await expect.element(page.getByText("Enter 0 or more in Insulin (U).")).toBeVisible();
+    await expect.element(save).toBeDisabled();
+    await insulin.fill("4");
+    await expect.element(save).toBeEnabled();
+    expect(updateBolus).not.toHaveBeenCalled();
+  });
+
+  it("saves an automatic bolus as manual once its box is cleared", async () => {
+    await mount({ boluses: [{ id: "b1", mills: Date.now(), insulin: 4, automatic: true }] });
+    await page.getByRole("button", { name: "Edit bolus" }).click();
+    await page.getByRole("checkbox", { name: "Automatic" }).click();
+    await save.click();
+
+    await vi.waitFor(() => expect(updateBolus).toHaveBeenCalledOnce());
+    expect(updateBolus.mock.calls[0][0]).toMatchObject({ request: { automatic: false } });
+  });
+
+  it("offers no box that no request takes", async () => {
+    await mount();
+    await page.getByRole("button", { name: "Edit bolus" }).click();
+
+    await expect.element(page.getByRole("checkbox", { name: "Automatic" })).toBeVisible();
+    expect(page.getByRole("checkbox").elements()).toHaveLength(1);
+  });
+
+  it("holds a new dual bolus until its parts are entered, and sends them", async () => {
+    await mount();
+    const save = page.getByRole("button", { name: "Save" });
+
+    await page.getByRole("button", { name: "Add bolus" }).click();
+    await page.getByLabelText("Insulin (U)").fill("5");
+    await page.getByLabelText("Bolus type").click();
+    await page.getByRole("option", { name: "Dual" }).click();
+    await page.getByLabelText("Duration (min)").fill("120");
+    await userEvent.tab();
+    await expect.element(page.getByText(/Enter the insulin given at once/)).toBeVisible();
+    await expect.element(save).toBeDisabled();
+    await page.getByLabelText("Given at once (U)").fill("2");
+    await save.click();
+
+    await vi.waitFor(() => expect(createBolus).toHaveBeenCalledOnce());
+    expect(createBolus.mock.calls[0][0]).toMatchObject({
+      insulin: 5,
+      bolusType: "Dual",
+      duration: 120,
+      immediateInsulin: 2,
+    });
+  });
+
+  it("takes the part given at once for a stored dual bolus that lacks it", async () => {
+    await mount({
+      boluses: [{ id: "b1", mills: Date.now(), insulin: 4, bolusType: "Dual", duration: 60 }],
+    });
+
+    await page.getByRole("button", { name: "Edit bolus" }).click();
+    await expect.element(page.getByRole("button", { name: "Save" })).toBeEnabled();
+    await page.getByLabelText("Given at once (U)").fill("1");
+    await page.getByRole("button", { name: "Save" }).click();
+
+    await vi.waitFor(() => expect(updateBolus).toHaveBeenCalledOnce());
+    expect(updateBolus.mock.calls[0][0]).toMatchObject({ request: { immediateInsulin: 1 } });
   });
 
   it("does not offer a bolus on a meal with no correlation id", async () => {

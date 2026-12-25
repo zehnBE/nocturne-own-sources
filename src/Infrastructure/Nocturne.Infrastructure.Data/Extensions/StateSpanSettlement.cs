@@ -80,12 +80,16 @@ internal sealed class StateSpanSettlement(
     /// </remarks>
     /// <param name="ct">The cancellation token.</param>
     /// <param name="check">Judges the rows once their ends are final, and throws to leave the store as it was.</param>
+    /// <param name="beforeSave">
+    /// Runs just before the save, in its transaction and with the clamp lifted as for the save, and throws to leave the
+    /// store as it was.
+    /// </param>
     /// <returns>
     /// The neighbours the settle changed, as stored, by start: the spans it released, ended or moved that the
     /// write did not take. They are read under the caller's own history clamp, so one it hides is not among them.
     /// </returns>
     public async Task<IReadOnlyList<StateSpanEntity>> SaveAsync(
-        CancellationToken ct, Action? check = null)
+        CancellationToken ct, Action? check = null, Func<CancellationToken, Task>? beforeSave = null)
     {
         HashSet<Guid> moved = [.. _taken.Keys
             .Where(r => _before.TryGetValue(r.Id, out var before) && Moved(before, r))
@@ -112,7 +116,7 @@ internal sealed class StateSpanSettlement(
         {
             // Stryker disable once Statement : only PostgreSQL hides a row from the writer; HistoryClampedResendIntegrationTests and StateSpanSupersessionClampTests pin the refusal, which Stryker.NET does not run
             check?.Invoke();
-            await SaveLiftedAsync(ct);
+            await SaveLiftedAsync(beforeSave, ct);
             return [];
         }
 
@@ -128,7 +132,7 @@ internal sealed class StateSpanSettlement(
             var released = await ctx.ReopenSupersededAsync(
                 [.. moved, .. endingNothing], StateSpanSupersessionExtensions.ReleaseCause.Rewritten, token);
             ctx.TakeReleased(released);
-            await SaveLiftedAsync(token);
+            await SaveLiftedAsync(beforeSave, token);
             var settled = await ctx.SupersedeByArrivedAsync(arrived, asGiven: false, token);
             ctx.AcceptWrittenEnds(settled, [.. ctx.ChangeTracker.Entries<StateSpanEntity>().Select(e => e.Entity)]);
             // Stryker disable once Statement : only PostgreSQL hides a row from the writer; HistoryClampedResendIntegrationTests and StateSpanSupersessionClampTests pin the refusal, which Stryker.NET does not run
@@ -152,7 +156,7 @@ internal sealed class StateSpanSettlement(
         }, ct: ct);
     }
 
-    private Task<int> SaveLiftedAsync(CancellationToken ct)
+    private Task<int> SaveLiftedAsync(Func<CancellationToken, Task>? beforeSave, CancellationToken ct)
     {
         // A span that a writer with the whole history gives an end is in the window, if it is, by that end. A clamped
         // writer's job gives one an end only because of what that writer took away.
@@ -168,7 +172,18 @@ internal sealed class StateSpanSettlement(
             }
         }
 
-        return ctx.WriteWithHistoryClampLiftedAsync(ctx.SaveChangesAsync, ct);
+        if (beforeSave is null)
+            return ctx.WriteWithHistoryClampLiftedAsync(ctx.SaveChangesAsync, ct);
+
+        return ctx.ExecuteInTransactionAsync(
+            token => ctx.WriteWithHistoryClampLiftedAsync(
+                async lifted =>
+                {
+                    await beforeSave(lifted);
+                    return await ctx.SaveChangesAsync(lifted);
+                },
+                token),
+            ct: ct);
     }
 
     /// <summary>
@@ -247,7 +262,9 @@ internal sealed class StateSpanSettlement(
     /// the row for the settle to end. Any other end is an upload's (<see cref="UploadedEnd"/>). A person's row that
     /// now starts after an end the store gave it opens too when its category is exclusive, whatever its line, and
     /// so does one whose superseder the history clamp hides, since whether that span gave the end cannot be read.
-    /// In any other category it keeps the end, for the edit to be refused.
+    /// In any other category it keeps the end, for the edit to be refused. An upload with no end keeps the stored
+    /// one of a category with a <see cref="StateSpanLongestRun"/>: its sources do not always send the end, so none
+    /// does not say that the span is open, and the stored one can be a person's.
     /// </summary>
     /// <param name="row">The row, mapped, with the end and pointer it had before the write.</param>
     /// <param name="sent">The span it takes.</param>
@@ -260,6 +277,10 @@ internal sealed class StateSpanSettlement(
         StateSpanEntity? storedSuperseder, StateSpanEntity? superseder)
     {
         var supersededEnd = StateSpanSupersessionExtensions.SupersededEnd(row, storedSuperseder);
+        if (by == SpanEndBy.Upload && sent.EndTimestamp is null && row.EndTimestamp >= row.StartTimestamp
+            && EnumNames.TryParseDefined<StateSpanCategory>(row.Category, out var category)
+            && StateSpanLongestRun.Of(category) is not null)
+            return (row.EndTimestamp, row.SupersededById);
         if (by == SpanEndBy.Upload)
             return UploadedEnd(row, sent, supersededEnd, superseder);
 

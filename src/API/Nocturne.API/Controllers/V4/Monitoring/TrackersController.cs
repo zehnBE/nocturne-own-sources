@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
@@ -340,7 +341,8 @@ public class TrackersController : ControllerBase, IWriteScopedController
     /// <summary>
     /// The run that a start of this definition would complete, and the reason it would store for it.
     /// The run is null for an Event definition, when nothing runs, and when the running run started
-    /// at or after the start time, which refuses the start.
+    /// at or after the start time, which refuses the start. A run that another record of the same
+    /// change began is passed over: the start takes its place, and completes the run before it.
     /// </summary>
     /// <param name="id">The definition to start.</param>
     /// <param name="startedAt">When the start would be. Defaults to now if not provided.</param>
@@ -477,7 +479,6 @@ public class TrackersController : ControllerBase, IWriteScopedController
     [HttpPost("instances/{id:guid}/ack")]
     [RequireDeclaredWriteScope]
     [Authorize]
-    [RemoteCommand(Invalidates = ["GetActiveInstances"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     public async Task<ActionResult> AckInstance(Guid id, [FromBody] AckTrackerRequest request) =>
         await _trackers.AcknowledgeInstanceAsync(
@@ -950,6 +951,7 @@ public class CreateNotificationThresholdRequest
 public class StartTrackerInstanceRequest
 {
     [Required]
+    [JsonRequired]
     public Guid DefinitionId { get; set; }
     public string? StartNotes { get; set; }
     public string? StartTreatmentId { get; set; }
@@ -975,6 +977,7 @@ public class StartTrackerInstanceRequest
 public class ReplacedRunRequest
 {
     [Required]
+    [JsonRequired]
     public Guid InstanceId { get; set; }
 
     [Required]
@@ -987,6 +990,7 @@ public class ReplacedRunRequest
 public class CorrectTrackerInstanceRequest
 {
     [Required]
+    [JsonRequired]
     public Guid DefinitionId { get; set; }
 
     /// <summary>
@@ -1004,6 +1008,7 @@ public class CorrectTrackerInstanceRequest
 public class CompleteTrackerInstanceRequest
 {
     [Required]
+    [JsonRequired]
     public CompletionReason Reason { get; set; }
     public string? CompletionNotes { get; set; }
     public string? CompleteTreatmentId { get; set; }
@@ -1025,6 +1030,7 @@ public class CreateTrackerPresetRequest
     public string Name { get; set; } = string.Empty;
 
     [Required]
+    [JsonRequired]
     public Guid DefinitionId { get; set; }
     public string? DefaultStartNotes { get; set; }
 }

@@ -26,6 +26,7 @@ import {
   renotifyStepsSentence,
 } from "./renotifyText.svelte";
 import {
+  channelAddressNotSentMessage,
   deviceKindMissingMessage,
   wholeNumberBetweenMessage,
   wholeNumberOfMinutesMessage,
@@ -357,14 +358,6 @@ export function marginPayload(node: ConditionNode): MarginedPayload | undefined 
 export function toAlertConditionType(kind: ConditionKind): AlertConditionType | undefined {
   return enumValue(AlertConditionType, kind);
 }
-
-/**
- * Staleness is conceptually directional ("more than N minutes since…"), so the loop-staleness kinds
- * only accept `>` and `>=`. The wider {@link StalenessCondition} (BG staleness) was shipped
- * accepting all four operators and predates this narrowing; widening would break stored rules using
- * `<` for auto-resolve.
- */
-export type StalenessOperator = ">" | ">=";
 
 export type TrendBucket = "falling_fast" | "falling" | "flat" | "rising" | "rising_fast";
 
@@ -892,29 +885,8 @@ export function nodeFromApi(kind: string | undefined, params: unknown): Conditio
   if (!kind) return null;
   if (params === null || params === undefined) return null;
   const node = adoptWireNode({ type: kind, _uid: newUid(), [kind]: withoutSchemaVersion(params) });
-  // Defensive: a malformed loop-staleness rule with a `<`/`<=` operator would
-  // render an unselectable value in the editor (the dropdown only offers `>`
-  // and `>=`). Coerce on inbound and warn so we notice if it ever happens.
-  coerceStalenessOperator(node);
   adoptTree(node);
   return node;
-}
-
-function coerceStalenessOperator(node: ConditionNode): void {
-  const payload =
-    node.type === "loop_stale"
-      ? node.loop_stale
-      : node.type === "loop_enaction_stale"
-        ? node.loop_enaction_stale
-        : null;
-  if (!payload) return;
-  const op = payload.operator;
-  if (op === "<" || op === "<=") {
-    console.warn(
-      `[alerts] coercing ${node.type} operator '${op}' → '>' (staleness only supports '>' / '>=')`
-    );
-    payload.operator = ">";
-  }
 }
 
 /**
@@ -934,7 +906,7 @@ function adoptTree(node: ConditionNode): void {
  * The nodes directly under `node`. A stored group can lack its list or child, and a list can hold
  * `null` slots; those contribute nothing.
  */
-function childrenOf(node: ConditionNode): ConditionNode[] {
+export function childrenOf(node: ConditionNode): ConditionNode[] {
   const children: unknown[] =
     node.type === "composite"
       ? (node.composite?.conditions ?? [])
@@ -1036,6 +1008,11 @@ export function conditionBody(condition: ConditionNode) {
   };
 }
 
+/** Whether Do Not Disturb leaves the rule alone. */
+export function passesDnd(rule: Pick<RuleEditorState, "severity" | "allowThroughDnd">): boolean {
+  return rule.severity === AlertRuleSeverity.Critical || rule.allowThroughDnd;
+}
+
 /**
  * Serialise the editor's {@link RuleEditorState} into the wire-format body shared by
  * {@link CreateAlertRuleRequest} and {@link UpdateAlertRuleRequest}.
@@ -1075,8 +1052,7 @@ export function buildBody(state: RuleEditorState) {
     clearRenotify: (state.renotify === null && state.hasStoredRenotify) || undefined,
     channels: state.channels.map((c) => ({
       ...toChannelRequest(c),
-      // A channel waiting for a level the steps no longer reach goes back to every send.
-      fromLevel: (c.fromLevel ?? 0) <= highestLevel(state.renotify) ? (c.fromLevel ?? 0) : 0,
+      fromLevel: savedLevel(c, state.renotify),
     })),
     supersedes: state.supersedes,
   };
@@ -1093,6 +1069,18 @@ export function buildCreateBody(state: RuleEditorState) {
  */
 export function highestLevel(renotify: AlertRenotify | null): number {
   return Math.max(0, ...(renotify?.steps ?? []).map((s) => s.level ?? 0));
+}
+
+/**
+ * The level a save gives a channel. One that waits for a level the steps no longer reach goes back
+ * to every send.
+ */
+export function savedLevel(
+  channel: Pick<ChannelDef, "fromLevel">,
+  renotify: AlertRenotify | null
+): number {
+  const level = channel.fromLevel ?? 0;
+  return level <= highestLevel(renotify) ? level : 0;
 }
 
 /** Whether `n` is a whole number within the bounds that are known. */
@@ -1153,18 +1141,20 @@ export function renotifyIssue(
     afterFloor = step.after! + 1;
     levelFloor = step.level! + 1;
   }
-  const highest = highestLevel(renotify);
-  if (
-    state.channels.length > 0 &&
-    !state.channels.some((c) => (c.fromLevel ?? 0) === 0 || (c.fromLevel ?? 0) > highest)
-  )
+  if (state.channels.length > 0 && !state.channels.some((c) => savedLevel(c, renotify) === 0))
     return renotifyNoFirstChannelSentence();
   return null;
 }
 
-/** Brings the repeat fields in line with what a save stored. */
-export function markRenotifySaved(state: RuleEditorState): void {
-  state.hasStoredRenotify = state.renotify !== null;
+/**
+ * Brings the fields that say what is stored in line with a save of `sent`: the state as it was when
+ * the save started, which `state` can have moved on from.
+ */
+export function markSaved(state: RuleEditorState, sent: RuleEditorState): void {
+  state.hasStoredRenotify = sent.renotify !== null;
+  state.hasStoredFreshnessBound = sent.glucoseFreshnessMinutes !== undefined;
+  state.clearGlucoseFreshness =
+    state.hasStoredFreshnessBound && state.glucoseFreshnessMinutes === undefined;
 }
 
 /**
@@ -1192,12 +1182,6 @@ export function toReplayRule(
       ? defaultGlucoseFreshnessMinutes
       : body.glucoseFreshnessMinutes,
   };
-}
-
-/** Brings the freshness fields in line with what a save stored. */
-export function markFreshnessSaved(state: RuleEditorState): void {
-  state.hasStoredFreshnessBound = state.glucoseFreshnessMinutes !== undefined;
-  state.clearGlucoseFreshness = false;
 }
 
 /** Why the rule's glucose freshness bound cannot be saved, or `null` when it can. */
@@ -1252,14 +1236,24 @@ export function toChannelDef(c: AlertRuleChannelResponse): ChannelDef {
     id: c.id,
     _uid: newUid(),
     channelType: c.channelType ?? ChannelType.InApp,
-    destination: c.destination ?? "",
-    storedDestination: c.destination ?? "",
+    destination: c.destination ?? undefined,
+    storedDestination: c.destination ?? undefined,
+    sameDestinationId: c.sameDestinationId,
+    goesToCaller: c.goesToCaller,
     destinationLabel: c.destinationLabel ?? "",
     metadata: parseChannelMetadata(c.metadata),
     hasSecret: c.hasSecret ?? false,
     recipient: c.recipient ?? null,
     fromLevel: c.fromLevel ?? 0,
   };
+}
+
+/**
+ * Whether the API kept the channel's destination from this reader; see
+ * {@link ChannelDef.destination}.
+ */
+export function isDestinationWithheld(channel: Pick<ChannelDef, "destination">): boolean {
+  return channel.destination === undefined;
 }
 
 /**
@@ -1295,6 +1289,9 @@ export function applyChannelDestination(channel: ChannelDef, destination: string
  */
 export function validateChannels(channels: ChannelDef[]): string | null {
   for (const c of channels) {
+    // Sent without its destination, an in-app channel would go to whoever saves the rule. A person
+    // allowed to change rules while the page was open still has the channels a reader was sent.
+    if (isDestinationWithheld(c)) return channelAddressNotSentMessage();
     if (c.channelType === ChannelType.DeviceAction && !c.destination) {
       return deviceKindMissingMessage();
     }
@@ -1305,17 +1302,6 @@ export function validateChannels(channels: ChannelDef[]): string | null {
 // ---------------------------------------------------------------------------
 // Existing client-config / schedule shapes (unchanged)
 // ---------------------------------------------------------------------------
-
-export interface AudioConfig {
-  enabled: boolean;
-  sound: string;
-  customSoundId: string | null;
-  ascending: boolean;
-  startVolume: number;
-  maxVolume: number;
-  ascendDurationSeconds: number;
-  repeatCount: number;
-}
 
 export interface VisualConfig {
   flashEnabled: boolean;
@@ -1338,7 +1324,6 @@ export interface SnoozeConfig {
 }
 
 export interface ClientConfiguration {
-  audio: AudioConfig;
   visual: VisualConfig;
   snooze: SnoozeConfig;
 }
@@ -1367,9 +1352,18 @@ export interface ChannelDef extends ChannelState {
   id?: string;
   _uid?: string;
   channelType: ChannelType;
-  destination: string;
+  /**
+   * Where the channel goes. Empty when none is given yet, which for an in-app channel is whoever
+   * saves the rule; undefined when the API did not send it, as to a reader who cannot change
+   * rules.
+   */
+  destination: string | undefined;
   /** The destination the API judged; see {@link isStoredChannel}. Unset for a new channel. */
   storedDestination?: string;
+  /** Equal on two channels of one type and destination. Set when `destination` was not sent. */
+  sameDestinationId?: string;
+  /** Whether an in-app channel goes to the reader. Set when `destination` was not sent. */
+  goesToCaller?: boolean;
   destinationLabel?: string | null;
   /**
    * Channel-specific config persisted as JSONB on the wire. For <c>device_action</c> channels this
@@ -1434,16 +1428,6 @@ export interface RuleEditorState {
 
 export function defaultClientConfig(): ClientConfiguration {
   return {
-    audio: {
-      enabled: true,
-      sound: "alarm-default",
-      customSoundId: null,
-      ascending: false,
-      startVolume: 50,
-      maxVolume: 80,
-      ascendDurationSeconds: 30,
-      repeatCount: 2,
-    },
     visual: {
       flashEnabled: false,
       flashColor: "#ff0000",
@@ -1560,16 +1544,6 @@ export function parseRule(r: AlertRuleResponse | null): RuleEditorState {
   const cc = r.clientConfiguration;
   const clientConfig: ClientConfiguration = cc
     ? {
-        audio: {
-          enabled: cc.audio?.enabled ?? true,
-          sound: cc.audio?.sound ?? "alarm-default",
-          customSoundId: cc.audio?.customSoundId ?? null,
-          ascending: cc.audio?.ascending ?? false,
-          startVolume: cc.audio?.startVolume ?? 50,
-          maxVolume: cc.audio?.maxVolume ?? 80,
-          ascendDurationSeconds: cc.audio?.ascendDurationSeconds ?? 30,
-          repeatCount: cc.audio?.repeatCount ?? 2,
-        },
         visual: {
           flashEnabled: cc.visual?.flashEnabled ?? false,
           flashColor: cc.visual?.flashColor ?? "#ff0000",

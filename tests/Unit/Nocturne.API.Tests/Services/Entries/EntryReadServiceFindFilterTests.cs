@@ -34,7 +34,7 @@ public class EntryReadServiceFindFilterTests
             _sgRepo.Object,
             _mgRepo.Object,
             _calRepo.Object,
-            new DemoReadScope(_demoMode.Object, new SettableTenantAccessor()), Mock.Of<IDecomposedEntryKeys>(),
+            new DemoReadScope(_demoMode.Object, new SettableTenantAccessor()),
             Mock.Of<ILogger<EntryReadService>>());
 
         _sgRepo.Setup(r => r.GetForEntriesAsync(
@@ -148,11 +148,13 @@ public class EntryReadServiceFindFilterTests
         _sgRepo.Setup(r => r.GetForEntriesIncludingDeletedAsync(
                 It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(),
                 It.IsAny<bool>(), It.IsAny<bool>(), It.IsAny<GlucoseStreams>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(readings);
+            .ReturnsAsync((DateTime? _, DateTime? to, string? _, int _, int _, bool _, bool _, GlucoseStreams _, CancellationToken _) =>
+                [.. readings.Where(row => !(row.Record.Timestamp > to))]);
         _mgRepo.Setup(r => r.GetIncludingDeletedAsync(
                 It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<bool>(),
                 It.IsAny<CancellationToken>()))
-            .ReturnsAsync(meters ?? []);
+            .ReturnsAsync((DateTime? _, DateTime? to, string? _, int _, bool _, CancellationToken _) =>
+                [.. (meters ?? []).Where(row => !(row.Record.Timestamp > to))]);
         _calRepo.Setup(r => r.GetIncludingDeletedAsync(
                 It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<bool>(),
                 It.IsAny<CancellationToken>()))

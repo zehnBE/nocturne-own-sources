@@ -13,9 +13,8 @@
   import MoreHorizontal from "@lucide/svelte/icons/ellipsis";
   import AlertTriangle from "@lucide/svelte/icons/triangle-alert";
   import Hourglass from "@lucide/svelte/icons/hourglass";
-  import { storedConditionIssuesMessage } from "./conditionIssues.svelte";
   import { holdFactLines, holdSinceText } from "./holdText.svelte";
-  import { reviewReasonMessage } from "./reviewReason.svelte";
+  import { ruleReviewMessage } from "./ruleReview";
   import { summarizeCondition, type SummarizeContext } from "./summarizeCondition.svelte";
   import { severity } from "./severity";
   import { severityLabel } from "./severityLabel.svelte";
@@ -87,14 +86,7 @@
     }
   }
 
-  let attention = $derived(
-    [
-      reviewReasonMessage(rule.reviewReason, canManage),
-      storedConditionIssuesMessage(rule.conditionIssues, canManage, options),
-    ]
-      .filter((m): m is string => m !== null)
-      .join(" ")
-  );
+  let attention = $derived(ruleReviewMessage(rule, canManage, options));
 </script>
 
 <div
@@ -111,7 +103,7 @@
   <!-- Identity + condition summary chip -->
   <div class="min-w-0 flex-1">
     <div class="flex items-center gap-2">
-      <Button variant="link" size="inline" class="min-w-0" onclick={onOpen}>
+      <Button variant="link" size="inline" class="min-w-0 shrink" onclick={onOpen}>
         <span class="truncate">{rule.name ?? unnamedLabel()}</span>
       </Button>
       {#if !rule.isEnabled}

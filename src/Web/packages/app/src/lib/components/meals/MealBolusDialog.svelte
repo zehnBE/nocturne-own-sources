@@ -1,10 +1,18 @@
 <script lang="ts">
+  import { randomUUID } from "#lib/utils/index.js";
   import { formatClock, formatInsulinDisplay, formatLocale } from "#lib/utils/formatting.js";
-  import type { MealEvent, Bolus, BolusType, PatientInsulin } from "#lib/api/index.js";
+  import { reportTimeZone } from "#lib/reports/report-day.js";
+  import { BolusType } from "#lib/api/index.js";
+  import type { MealEvent, Bolus, PatientInsulin } from "#lib/api/index.js";
   import * as Dialog from "#lib/components/ui/dialog/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import BolusFormFields from "#lib/components/treatments/edit-dialog/BolusFormFields.svelte";
+  import { missingBolusParts } from "#lib/components/entries/extended-bolus-parts.svelte.js";
+  import RequestFields from "#lib/components/entries/RequestFields.svelte";
+  import { toUpdateRequest } from "#lib/components/entries/entry-update-request.js";
+  import { missingAmountReason, holdReasons } from "#lib/components/entries/held-save.svelte.js";
+  import { numberFields, type NumberFields } from "#lib/components/entries/number-fields.js";
   import * as patientRemote from "#lib/api/generated/patientRecords.generated.remote.js";
   import {
     create as createBolusForm,
@@ -13,7 +21,7 @@
   } from "#lib/api/generated/bolus.generated.remote.js";
   import { toast } from "svelte-sonner";
   import { tryGetRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
-  import { useSubmission, useToastSubmission } from "#lib/forms/index.js";
+  import { FormError, useSubmission, useToastSubmission } from "#lib/forms/index.js";
   import Syringe from "@lucide/svelte/icons/syringe";
   import Plus from "@lucide/svelte/icons/plus";
   import Pencil from "@lucide/svelte/icons/pencil";
@@ -31,6 +39,9 @@
 
   let mode = $state<"list" | "edit">("list");
   let editingBolus = $state<Bolus | null>(null);
+  /** The id of the bolus being added, kept so that a save after a lost answer adds no second bolus. */
+  let newBolusId = $state(randomUUID());
+  let newBolusAttempted = $state(false);
   let isSaving = $state(false);
   let deletingBolusId = $state<string | null>(null);
   const deletion = useToastSubmission("Failed to delete bolus");
@@ -44,10 +55,10 @@
     programmed: number | undefined;
     delivered: number | undefined;
     duration: number | undefined;
+    immediateInsulin: number | undefined;
     automatic: boolean;
     insulinType: string;
     patientInsulinId: string | undefined;
-    isBasalInsulin: boolean;
   }
 
   let editForm = $state<BolusEditForm>({
@@ -56,10 +67,10 @@
     programmed: undefined,
     delivered: undefined,
     duration: undefined,
+    immediateInsulin: undefined,
     automatic: false,
     insulinType: "",
     patientInsulinId: undefined,
-    isBasalInsulin: false,
   });
 
   // Form element refs for programmatic submission
@@ -89,6 +100,7 @@
       ? new Date(meal.timestamp).toLocaleString(formatLocale(), {
           dateStyle: "medium",
           timeStyle: "short",
+          timeZone: reportTimeZone(),
         })
       : ""
   );
@@ -102,22 +114,24 @@
         programmed: bolus.programmed ?? undefined,
         delivered: bolus.delivered ?? undefined,
         duration: bolus.duration ?? undefined,
+        immediateInsulin: bolus.immediateInsulin ?? undefined,
         automatic: bolus.automatic ?? false,
         insulinType: bolus.insulinType ?? "",
         patientInsulinId: bolus.insulinContext?.patientInsulinId ?? undefined,
-        isBasalInsulin: false,
       };
     } else {
+      newBolusId = randomUUID();
+      newBolusAttempted = false;
       editForm = {
         insulin: null,
         bolusType: undefined,
         programmed: undefined,
         delivered: undefined,
         duration: undefined,
+        immediateInsulin: undefined,
         automatic: false,
         insulinType: "",
         patientInsulinId: undefined,
-        isBasalInsulin: false,
       };
     }
     mode = "edit";
@@ -129,8 +143,21 @@
     deletingBolusId = null;
   }
 
+  let fieldState = $state<NumberFields>();
+
+  /** Why the save is held. Empty when it is not. */
+  const heldReasons = $derived(
+    holdReasons(
+      fieldState,
+      missingAmountReason(
+        { kind: "bolus", data: { insulin: editForm.insulin ?? undefined } },
+        editingBolus !== null
+      ) ?? missingBolusParts(editForm, editingBolus ?? undefined)
+    )
+  );
+
   function handleSave() {
-    if (!meal || !formRef) return;
+    if (!meal || !formRef || heldReasons.length > 0) return;
     isSaving = true;
     formRef.requestSubmit();
   }
@@ -149,7 +176,7 @@
 
   function formatBolusTime(mills: number | undefined): string {
     if (!mills) return "";
-    return formatClock(mills);
+    return formatClock(mills, { timeZone: reportTimeZone() });
   }
 </script>
 
@@ -160,6 +187,7 @@
     class="hidden"
     {...activeForm.enhance(async ({ submit }) => {
       const submitted = await saving.run(submit);
+      newBolusAttempted = true;
       if (submitted && activeForm.result) {
         realtimeStore?.noteTreatmentWrite();
         toast.success(editingBolus ? "Bolus updated" : "Bolus added");
@@ -173,39 +201,32 @@
   >
     {#if editingBolus?.id}
       <input {...updateBolusForm.fields.id.as("hidden", editingBolus.id)} />
-      {#if editingBolus.timestamp}
-        <input {...updateBolusForm.fields.request.timestamp.as("hidden", editingBolus.timestamp)} />
-      {/if}
-      <input {...updateBolusForm.fields.request.insulin.as("hidden", editForm.insulin ?? 0)} />
-      <input {...updateBolusForm.fields.request.automatic.as("hidden", editForm.automatic)} />
-      {#if editForm.programmed != null}
-        <input {...updateBolusForm.fields.request.programmed.as("hidden", editForm.programmed)} />
-      {/if}
-      {#if editForm.delivered != null}
-        <input {...updateBolusForm.fields.request.delivered.as("hidden", editForm.delivered)} />
-      {/if}
-      {#if editForm.duration != null}
-        <input {...updateBolusForm.fields.request.duration.as("hidden", editForm.duration)} />
-      {/if}
-      {#if editForm.insulinType}
-        <input {...updateBolusForm.fields.request.insulinType.as("hidden", editForm.insulinType)} />
-      {/if}
-      {#if editForm.patientInsulinId}
-        <input
-          {...updateBolusForm.fields.request.patientInsulinId.as(
-            "hidden",
-            editForm.patientInsulinId
-          )}
-        />
-      {/if}
+      <RequestFields
+        fields={updateBolusForm.fields.request}
+        request={toUpdateRequest.bolus({
+          ...editingBolus,
+          insulin: editForm.insulin ?? undefined,
+          programmed: editForm.programmed,
+          delivered: editForm.delivered,
+          duration: editForm.duration,
+          immediateInsulin: editForm.immediateInsulin,
+          automatic: editForm.automatic,
+          insulinType: editForm.insulinType,
+          insulinContext: { patientInsulinId: editForm.patientInsulinId },
+        })}
+      />
     {:else}
+      <input {...createBolusForm.fields.recordId.as("hidden", newBolusId)} />
+      <input {...createBolusForm.fields.isRepeat.as("hidden", newBolusAttempted)} />
       <input
         {...createBolusForm.fields.timestamp.as(
           "hidden",
           new Date(meal.carbIntakes?.[0]?.mills ?? Date.now()).toISOString()
         )}
       />
-      <input {...createBolusForm.fields.insulin.as("hidden", editForm.insulin ?? 0)} />
+      {#if editForm.insulin != null}
+        <input {...createBolusForm.fields.insulin.as("hidden", editForm.insulin)} />
+      {/if}
       <input {...createBolusForm.fields.kind.as("hidden", "Manual")} />
       <input {...createBolusForm.fields.automatic.as("hidden", editForm.automatic)} />
       {#if editForm.bolusType}
@@ -219,6 +240,11 @@
       {/if}
       {#if editForm.duration != null}
         <input {...createBolusForm.fields.duration.as("hidden", editForm.duration)} />
+      {/if}
+      {#if editForm.bolusType === BolusType.Dual && editForm.immediateInsulin != null}
+        <input
+          {...createBolusForm.fields.immediateInsulin.as("hidden", editForm.immediateInsulin)}
+        />
       {/if}
       {#if editForm.insulinType}
         <input {...createBolusForm.fields.insulinType.as("hidden", editForm.insulinType)} />
@@ -345,13 +371,20 @@
         </p>
       {/if}
     {:else}
-      <div class="space-y-4">
-        <BolusFormFields bind:form={editForm} {patientInsulins} />
+      <div class="space-y-4" {@attach numberFields((fields) => (fieldState = fields))}>
+        <BolusFormFields
+          bind:form={editForm}
+          {patientInsulins}
+          storedInsulinId={editingBolus?.insulinContext?.patientInsulinId}
+          typeLocked={editingBolus != null}
+        />
+        <!-- An alert is announced each time it appears, so it waits until the field is left. -->
+        <FormError issues={fieldState?.typing ? undefined : heldReasons} />
       </div>
 
       <div class="flex justify-end gap-2 pt-4">
         <Button variant="outline" onclick={returnToList} disabled={isSaving}>Cancel</Button>
-        <Button onclick={handleSave} disabled={isSaving}>
+        <Button onclick={handleSave} disabled={isSaving || heldReasons.length > 0}>
           {isSaving ? "Saving..." : "Save"}
         </Button>
       </div>
