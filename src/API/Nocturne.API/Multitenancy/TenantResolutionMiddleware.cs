@@ -404,6 +404,7 @@ public class TenantResolutionMiddleware
             context.SetTenantContext(shareTenant);
             context.SetShareAccess();
             context.RequestServices.GetRequiredService<ICategoryReadContext>().MarkShare();
+            using var shareLog = TenantLogScope.Begin(_logger, shareTenant);
             await _next(context);
             return;
         }
@@ -419,6 +420,7 @@ public class TenantResolutionMiddleware
             {
                 tenantAccessor.SetTenant(soleApexTenant);
                 context.SetTenantContext(soleApexTenant);
+                using var apexLog = TenantLogScope.Begin(_logger, soleApexTenant);
                 await _next(context);
                 return;
             }
@@ -462,6 +464,7 @@ public class TenantResolutionMiddleware
             // Single tenant: auto-resolve from the apex domain.
             tenantAccessor.SetTenant(soleTenant);
             context.SetTenantContext(soleTenant);
+            using var soleLog = TenantLogScope.Begin(_logger, soleTenant);
             await _next(context);
             return;
         }
@@ -500,6 +503,7 @@ public class TenantResolutionMiddleware
         tenantAccessor.SetTenant(tenantContext);
         context.SetTenantContext(tenantContext);
 
+        using var tenantLog = TenantLogScope.Begin(_logger, tenantContext);
         await _next(context);
     }
 

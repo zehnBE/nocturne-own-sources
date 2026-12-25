@@ -70,10 +70,9 @@ public class NocturneRemoteConnectorBackgroundService
                     _hubConnections, tenant.Id, tenant.Slug,
                     c => c.State != HubConnectionState.Disconnected, StopAndDisposeAsync);
 
-                await using var tenantScope = TenantJobScope.Open(
-                    _serviceProvider,
-                    new TenantContext(tenant.Id, tenant.Slug, tenant.DisplayName, true, IsDemo: false),
-                    AuditEndpoint);
+                var tenantContext = new TenantContext(tenant.Id, tenant.Slug, tenant.DisplayName, true, IsDemo: false);
+                using var tenantLog = TenantLogScope.Begin(Logger, tenantContext);
+                await using var tenantScope = TenantJobScope.Open(_serviceProvider, tenantContext, AuditEndpoint);
 
                 var loader = tenantScope.ServiceProvider
                     .GetRequiredService<IConnectorConfigurationLoader<NocturneRemoteConnectorConfiguration>>();
