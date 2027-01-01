@@ -32,7 +32,6 @@ Files changed from that upstream commit (A added, M modified, D deleted):
 - M `src/API/Nocturne.API/Services/Identity/TenantService.cs`
 - M `src/API/Nocturne.API/Services/Jobs/JobScheduler.cs`
 - M `src/API/Nocturne.API/Services/Telemetry/UsageReportReceiver.cs`
-- M `src/API/Nocturne.API/Services/Telemetry/UsageReportRegistration.cs`
 - M `src/API/Nocturne.API/Services/Treatments/IV4ToLegacyProjectionService.cs`
 - M `src/API/Nocturne.API/Services/Treatments/TreatmentReadService.cs`
 - M `src/API/Nocturne.API/Services/Treatments/V4ToLegacyProjectionService.cs`

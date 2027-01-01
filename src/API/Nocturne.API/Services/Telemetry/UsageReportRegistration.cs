@@ -12,8 +12,7 @@ public static class UsageReportRegistration
         services.AddSingleton(provider => UsageReportReceiver.For(
             provider.GetRequiredService<IHostEnvironment>(),
             provider.GetRequiredService<Platform.Releases.RunningRelease>(),
-            provider.GetRequiredService<Platform.IDemoModeService>(),
-            provider.GetRequiredService<IConfiguration>().GetValue(UsageReportReceiver.EnabledKey, false)));
+            provider.GetRequiredService<Platform.IDemoModeService>()));
         services.AddHttpClient(UsageReportJob.HttpClientName, client => client.Timeout = UsageReportJob.SendTimeout)
             .ForOneReceiverOnly();
         services.AddScheduledJob<UsageReportJob>();
