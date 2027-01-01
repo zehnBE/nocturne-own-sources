@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Nocturne.Core.Contracts.Events;
 using Nocturne.Core.Contracts.Repositories;
+using Nocturne.Core.Models;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Extensions;
 using Nocturne.Infrastructure.Data.Mappers;
@@ -10,10 +11,9 @@ namespace Nocturne.Infrastructure.Data.Repositories.Health;
 
 /// <summary>
 /// <see cref="IHealthSeriesRepository{T}"/> over one health series table. These rows are not V4
-/// records: they carry no legacy id, audit columns or duplicate links, so they upsert on the sync key
-/// here rather than through <see cref="V4.SyncUpsertRepositoryBase{TModel,TEntity}"/>, sharing its
-/// lookup, <see cref="SoftDeleteDedupExtensions.GoverningRowsBySyncKeyAsync{TEntity}"/>. Each call
-/// runs on its own context, or on the caller's <see cref="DbUnitOfWork"/> when constructed over one.
+/// records: they carry no legacy id, audit columns or duplicate links, so they upsert by
+/// <see cref="HealthSeriesUpsertPlan{TEntity}"/> rather than through
+/// <see cref="V4.SyncUpsertRepositoryBase{TModel,TEntity}"/>. Each call runs on its own context, or on the caller's <see cref="DbUnitOfWork"/> when constructed over one.
 /// </summary>
 /// <remarks>
 /// A committed write that stores, changes, deletes or retires a row is announced
@@ -24,8 +24,8 @@ namespace Nocturne.Infrastructure.Data.Repositories.Health;
 /// <typeparam name="TModel">The domain record type.</typeparam>
 /// <typeparam name="TEntity">The entity backing <typeparamref name="TModel"/>.</typeparam>
 public abstract class HealthSeriesRepository<TModel, TEntity> : IHealthSeriesRepository<TModel>
-    where TModel : class
-    where TEntity : class, IOriginalIdentified, ITenantScoped, ISoftDeletable, ISyncDedupable
+    where TModel : class, IProcessableDocument
+    where TEntity : class, IOriginalIdentified, ITenantScoped, ISoftDeletable, ISyncDedupable, IPersonEditedEntity
 {
     private readonly INocturneDbContextFactory? _contexts;
     private readonly DbUnitOfWork? _unit;
@@ -55,6 +55,10 @@ public abstract class HealthSeriesRepository<TModel, TEntity> : IHealthSeriesRep
         return result;
     }
 
+    /// <summary><see cref="PersonEdits.AgainAsync{TRow, TResult}"/>, unless the write is part of a caller's unit, whose transaction the first try ended.</summary>
+    private Task<T> AgainAfterAnEditAsync<T>(Func<Task<T>> write) =>
+        _unit is null ? PersonEdits.AgainAsync<TEntity, T>(write) : write();
+
     protected abstract DbSet<TEntity> Set(NocturneDbContext db);
 
     protected abstract TModel ToDomain(TEntity entity);
@@ -68,6 +72,9 @@ public abstract class HealthSeriesRepository<TModel, TEntity> : IHealthSeriesRep
     /// fills it in here, so an update that never names it does not clear it.
     /// </summary>
     protected virtual TModel ForUpdate(TEntity stored, TModel record) => record;
+
+    /// <summary>The value of the column the history clamp reads for <paramref name="entity"/>, in Unix milliseconds.</summary>
+    protected abstract long RecencyMillsOf(TEntity entity);
 
     protected abstract IOrderedQueryable<TEntity> NewestFirst(IQueryable<TEntity> query);
 
@@ -120,104 +127,17 @@ public abstract class HealthSeriesRepository<TModel, TEntity> : IHealthSeriesRep
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<TModel>> UpsertAsync(IReadOnlyCollection<TModel> records, CancellationToken ct = default)
+    public Task<IReadOnlyList<TModel>> UpsertAsync(IReadOnlyCollection<TModel> records, CancellationToken ct = default) =>
+        AgainAfterAnEditAsync(() => UpsertOnceAsync(records, ct));
+
+    private async Task<IReadOnlyList<TModel>> UpsertOnceAsync(IReadOnlyCollection<TModel> records, CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
         var db = lease.Context;
 
-        // Two rows of one batch on the same sync key would collide on the partial unique index.
-        var entities = records
-            .Select(ToEntity)
-            .Select((entity, index) => (entity, index))
-            .GroupBy(item => item.entity.SyncKey() is { } key ? $"sync|{key}" : $"idx|{item.index}")
-            .Select(group => group.Last().entity)
-            .ToList();
-
-        var hidden = new HashSet<TEntity>(ReferenceEqualityComparer.Instance);
-        var bySyncKey = await Set(db).IncludingDeleted().GoverningRowsBySyncKeyAsync(entities, ct);
-        if (db.HistoryClamped)
-        {
-            var missed = entities.Where(e => e.SyncKey() is { } key && !bySyncKey.ContainsKey(key)).ToList();
-            if (missed.Count > 0)
-            {
-                var held = await db.WriteWithHistoryClampLiftedAsync(
-                    token => Set(db).IncludingDeleted().GoverningRowsBySyncKeyAsync(missed, token), ct);
-                foreach (var (key, row) in held)
-                {
-                    if (bySyncKey.ContainsKey(key))
-                        continue;
-                    bySyncKey[key] = row;
-                    hidden.Add(row);
-                }
-            }
-        }
-
-        var blocked = await db.GetStoredSyncKeyBlocksAsync(entities, ct);
-        var stored = new List<(TEntity Row, TEntity Sent)>(entities.Count);
-        var unmatched = new List<TEntity>();
-        foreach (var entity in entities)
-        {
-            if (entity.SyncKey() is { } key && bySyncKey.TryGetValue(key, out var existing))
-            {
-                if (existing.DeletedAt == null)
-                {
-                    existing.UpsertKeepingSyncKey(() => Apply(existing, ToDomain(entity)));
-                    stored.Add((existing, entity));
-                }
-
-                continue;
-            }
-
-            if (entity.SyncKey() is { } heldKey && blocked.Contains(heldKey))
-                continue;
-
-            unmatched.Add(entity);
-        }
-
-        // A writer that derives the primary key from its own record id (Glooko, a hashed legacy id)
-        // sends the same Id again, and a soft-deleted row keeps holding that key. A user tombstone
-        // blocks the write; any other row is revived in place, since an insert would collide with it.
-        var unmatchedIds = unmatched.Select(e => e.Id).ToList();
-        var byId = unmatchedIds.Count == 0
-            ? new Dictionary<Guid, TEntity>()
-            : await Set(db).IncludingDeleted()
-                .Where(e => unmatchedIds.Contains(e.Id))
-                .ToDictionaryAsync(e => e.Id, ct);
-        var missedIds = unmatchedIds.Where(id => !byId.ContainsKey(id)).ToList();
-        if (db.HistoryClamped && missedIds.Count > 0)
-        {
-            var held = await db.WriteWithHistoryClampLiftedAsync(
-                token => Set(db).IncludingDeleted().Where(e => missedIds.Contains(e.Id)).ToListAsync(token), ct);
-            foreach (var row in held)
-            {
-                byId[row.Id] = row;
-                hidden.Add(row);
-            }
-        }
-
-        var blockedIds = await db.HeldKeysAsync<TEntity>(
-            RecreationBlockKind.Id, unmatched.Where(e => !byId.ContainsKey(e.Id)).Select(e => e.Id.ToString()), ct);
-        var toInsert = new List<TEntity>();
-        foreach (var entity in unmatched)
-        {
-            if (blockedIds.Contains(entity.Id.ToString()))
-                continue;
-
-            if (!byId.TryGetValue(entity.Id, out var existing))
-            {
-                toInsert.Add(entity);
-                stored.Add((entity, entity));
-                continue;
-            }
-
-            if (existing.DeletedAt != null && db.BlocksRecreation(existing))
-                continue;
-
-            existing.UpsertKeepingSyncKey(() => Apply(existing, ToDomain(entity)));
-            existing.DeletedAt = null;
-            stored.Add((existing, entity));
-        }
-
+        var plan = await HealthSeriesUpsertPlan.CreateAsync(db, records, ToEntity, Apply, RecencyMillsOf, ct);
+        plan.ThrowIfOnlyRefused();
+        var toInsert = plan.Inserted.ToList();
         var written = 0;
         if (toInsert.Count > 0 && ArrayInsertScope.IsOpen)
         {
@@ -239,22 +159,14 @@ public abstract class HealthSeriesRepository<TModel, TEntity> : IHealthSeriesRep
             written = await db.WriteWithHistoryClampLiftedAsync(token => db.SaveChangesAsync(token), ct);
         }
 
-        return await AnnouncedAsync(
-            lease,
-            stored.Select(s => hidden.Contains(s.Row) ? AnswerHiddenRow(ToDomain(s.Row), ToDomain(s.Sent)) : ToDomain(s.Row)).ToList(),
-            written > 0);
+        return await AnnouncedAsync(lease, plan.Writes.Select(w => ToDomain(w.Answer)).ToList(), written > 0);
     }
 
-    /// <summary>
-    /// What an upsert answers for a row a history-clamped writer cannot see, which the writer's record overwrote:
-    /// <paramref name="stored"/> with every field the record left to the stored row taken from <paramref name="sent"/>.
-    /// The row is found by the sync key or the id the unique indexes hold over the whole tenant, so an insert
-    /// beside it would fail with 23505. A series whose record overwrites everything its answer carries needs no override.
-    /// </summary>
-    protected virtual TModel AnswerHiddenRow(TModel stored, TModel sent) => stored;
-
     /// <inheritdoc />
-    public async Task<TModel?> UpdateAsync(string id, TModel record, CancellationToken ct = default)
+    public Task<TModel?> UpdateAsync(string id, TModel record, CancellationToken ct = default) =>
+        AgainAfterAnEditAsync(() => UpdateOnceAsync(id, record, ct));
+
+    private async Task<TModel?> UpdateOnceAsync(string id, TModel record, CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
         var db = lease.Context;
@@ -263,14 +175,17 @@ public abstract class HealthSeriesRepository<TModel, TEntity> : IHealthSeriesRep
             return null;
 
         var update = ForUpdate(entity, record);
-        entity.EditKeepingSyncKey(() => Apply(entity, update));
+        PersonEdits.Write(entity, db.AuditContext, () => entity.EditKeepingSyncKey(() => Apply(entity, update)));
         // The new time may be before the caller's history clamp, which PostgreSQL checks the updated row against.
         var written = await db.WriteWithHistoryClampLiftedAsync(token => db.SaveChangesAsync(token), ct);
         return await AnnouncedAsync(lease, ToDomain(entity), written > 0);
     }
 
     /// <inheritdoc />
-    public async Task<bool> DeleteAsync(string id, CancellationToken ct = default)
+    public Task<bool> DeleteAsync(string id, CancellationToken ct = default) =>
+        AgainAfterAnEditAsync(() => DeleteOnceAsync(id, ct));
+
+    private async Task<bool> DeleteOnceAsync(string id, CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
         var db = lease.Context;
@@ -305,13 +220,14 @@ public abstract class HealthSeriesRepository<TModel, TEntity> : IHealthSeriesRep
 
     /// <inheritdoc />
     public async Task<int> RetireAsync(
-        string source, IReadOnlyCollection<Guid> ids, DateTime deletedAt, CancellationToken ct = default)
+        string source, IReadOnlyCollection<Guid> ids, DateTime? deletedAt, CancellationToken ct = default)
     {
+        var at = deletedAt ?? _time.GetUtcNow().UtcDateTime;
         await using var lease = await OpenAsync(ct);
         var retired = await Set(lease.Context)
-            .Where(e => e.DataSource == source && ids.Contains(e.Id))
+            .Where(e => e.DataSource == source && ids.Contains(e.Id) && e.EditedFields == null)
             .ExecuteUpdateAsync(setters => setters
-                .SetProperty(e => e.DeletedAt, deletedAt)
+                .SetProperty(e => e.DeletedAt, at)
                 .SetProperty(e => EF.Property<bool>(e, NocturneDbContext.DeletedByUserProperty), false), ct);
         return await AnnouncedAsync(lease, retired, retired > 0);
     }

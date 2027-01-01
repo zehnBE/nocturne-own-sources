@@ -11,10 +11,8 @@ using Xunit;
 namespace Nocturne.API.Tests.Integration;
 
 /// <summary>Meals v1 serves as one, whose bolus and carbs do not go to Nightscout as one document.</summary>
-public abstract partial class WriteBackPulledRecordsNightscoutIntegrationTests<TNightscout>
+public abstract partial class WriteBackTreatmentsNightscoutIntegrationTests<TNightscout>
 {
-    private const string Pump = "pump-connector";
-
     private async Task<JsonObject> OneServedAsync()
     {
         var body = await AuthenticatedClient.GetStringAsync($"/api/v1/treatments.json?{AnyCreatedAt}&count=100");
@@ -41,8 +39,6 @@ public abstract partial class WriteBackPulledRecordsNightscoutIntegrationTests<T
         served[field] = value;
         await SendAsync(AuthenticatedClient, HttpMethod.Put, "/api/v1/treatments", served);
     }
-
-    private static (double Insulin, double Carbs) DoseOf(JsonObject document) => (Number(document, "insulin") ?? 0, Number(document, "carbs") ?? 0);
 
     [Theory]
     [InlineData("v1")]
@@ -220,6 +216,23 @@ public abstract partial class WriteBackPulledRecordsNightscoutIntegrationTests<T
         (await TreatmentsUpstreamAsync()).Sum(d => DoseOf(d).Insulin).Should().Be(0);
     }
 
+    /// <summary>The carbs have the pump's id, and the pump's own bolus is not sent with their delete either.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CarbsUnderThePumpsId_LeaveNightscoutAlone_WhenTheyAreDeletedByTheirOwnId(bool withMore)
+    {
+        var group = await StoreFromPumpAsync(bolus: true);
+        await EditServedAsync("v1", "carbs", 20);
+        var carbs = (string)(await OneV4Async(Carbs))["id"]!;
+        if (withMore)
+            await CreateV4Async(Carbs, And(CarbsOf(40, group), d => d["timestamp"] = Iso(_at.AddMinutes(1))));
+
+        await DeleteAsync($"/api/v1/treatments/{carbs}");
+
+        (await HeldAsync()).Should().Equal(withMore ? [(0d, 40d)] : new (double, double)[] { });
+    }
+
     /// <summary>An app sends its carbs of a pump's meal again with insulin, less than the pump gave or more.</summary>
     [Theory]
     [InlineData(3)]
@@ -245,7 +258,7 @@ public abstract partial class WriteBackPulledRecordsNightscoutIntegrationTests<T
         (sent.Sum(d => d.Insulin), sent.Sum(d => d.Carbs)).Should().Be((insulin, 20));
     }
 
-    /// <summary>Up to 15.0.6 Nightscout refuses an edit of another app's document that changes its event type.</summary>
+    /// <summary>Up to 15.0.6 Nightscout takes another event type for a document only once the document is removed.</summary>
     [Fact]
     public async Task AnotherAppsCarbs_EditedIntoABolus_LeaveOneDocument()
     {
@@ -265,7 +278,7 @@ public abstract partial class WriteBackPulledRecordsNightscoutIntegrationTests<T
             d["insulin"] = 2;
         }));
 
-        DoseOf(await TreatmentUpstreamAsync()).Should().Be(IsOldest ? (0, 20) : (2, 0));
+        DoseOf(await TreatmentUpstreamAsync()).Should().Be((2, 0));
     }
 
     [Fact]
@@ -338,12 +351,6 @@ public abstract partial class WriteBackPulledRecordsNightscoutIntegrationTests<T
         await HeldAsync(0, 22);
         await SyncAsync();
         DoseOf(await OneServedAsync()).Should().Be(pumpGaveTheBolus ? (0, 22) : (22, 0));
-    }
-
-    private async Task AssertHeldAsync(double insulin, double carbs)
-    {
-        var held = (await TreatmentsUpstreamAsync()).Select(DoseOf).ToList();
-        (held.Sum(d => d.Insulin), held.Sum(d => d.Carbs)).Should().Be((insulin, carbs));
     }
 
     [Theory]
@@ -421,6 +428,12 @@ public abstract partial class WriteBackPulledRecordsNightscoutIntegrationTests<T
         await SyncAsync();
         (await TreatmentsUpstreamAsync()).Select(DoseOf).Should().Equal(sentTheBolus ? [] : new[] { (0d, 40d) });
         DoseOf(await OneServedAsync()).Should().Be((0, 40));
+
+        await PublishAsync(async treatments =>
+            await treatments.DeleteUnchangedCarbIntakesAsync(
+                await treatments.GetStoredCarbIntakesAsync(Pump, _at.UtcDateTime, _at.UtcDateTime), Pump) == 1);
+        await SyncAsync();
+        (await TreatmentsUpstreamAsync()).Should().BeEmpty();
 
         async Task AssertHeldAsync()
         {

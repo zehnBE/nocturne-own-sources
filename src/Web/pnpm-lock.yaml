@@ -14,6 +14,7 @@ patchedDependencies:
   bits-ui@2.18.2: d6bc798c146d2e020903360fbfc7ce25e55a9428ee02b73815c4ab0a4c86ad07
   layerchart@2.15.0: 45526adf94d1cfec241b1cba3f894bc40ef88d5f485b082951cb805d7f1351aa
   pofile@1.1.4: 222710c73c75ce00a37c0cae5b18ff5e304396f11b62c7bea8165efe657d7ea5
+  runed@0.38.0: af5f5ee785bfc2398e70b1ef806d07f0c5993307e884610d46abfa481e75f182
 
 importers:
 
@@ -266,7 +267,7 @@ importers:
         version: 1.0.2(svelte@5.61.1(@typescript-eslint/types@8.59.3))
       runed:
         specifier: ^0.38.0
-        version: 0.38.0(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7)
+        version: 0.38.0(patch_hash=af5f5ee785bfc2398e70b1ef806d07f0c5993307e884610d46abfa481e75f182)(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7)
       socket.io-client:
         specifier: ^4.8.3
         version: 4.8.3
@@ -516,6 +517,9 @@ importers:
 
   packages/charts:
     dependencies:
+      '@internationalized/date':
+        specifier: ^3.12.1
+        version: 3.12.1
       '@nocturne/ui':
         specifier: workspace:*
         version: link:../ui
@@ -881,6 +885,12 @@ importers:
       marked:
         specifier: ^18.0.2
         version: 18.0.2
+      osaid-compatibility-matrix:
+        specifier: github:nightscout/osaid-compatibility-matrix#3d771c1e079f4ef9952c4745df5b506d004de682
+        version: https://codeload.github.com/nightscout/osaid-compatibility-matrix/tar.gz/3d771c1e079f4ef9952c4745df5b506d004de682
+      qrcode:
+        specifier: ^1.5.4
+        version: 1.5.4
       water-ui:
         specifier: workspace:*
         version: link:../../vendor/water-ui/packages/water-ui
@@ -918,6 +928,9 @@ importers:
       '@types/eslint':
         specifier: ^9.6.1
         version: 9.6.1
+      '@types/qrcode':
+        specifier: ^1.5.6
+        version: 1.5.6
       '@typescript/native-preview':
         specifier: 7.0.0-dev.20260504.1
         version: 7.0.0-dev.20260504.1
@@ -933,6 +946,12 @@ importers:
       eslint:
         specifier: ^10.3.0
         version: 10.3.0(jiti@2.7.0)
+      happy-dom:
+        specifier: ^20.9.0
+        version: 20.9.0
+      hyperframes:
+        specifier: 0.8.185
+        version: 0.8.185(@types/node@25.6.0)
       mdsvex:
         specifier: ^0.12.3
         version: 0.12.7(svelte@5.61.1(@typescript-eslint/types@8.59.3))
@@ -942,6 +961,9 @@ importers:
       rehype-slug:
         specifier: ^6.0.0
         version: 6.0.0
+      sharp:
+        specifier: ^0.34.3
+        version: 0.34.5
       svelte:
         specifier: 5.61.1
         version: 5.61.1(@typescript-eslint/types@8.59.3)
@@ -999,6 +1021,9 @@ importers:
 
   packages/screenshots:
     devDependencies:
+      '@nocturne/app':
+        specifier: workspace:*
+        version: link:../app
       '@nocturne/eslint-config':
         specifier: workspace:*
         version: link:../eslint-config
@@ -1055,7 +1080,7 @@ importers:
         version: 1.0.2(svelte@5.61.1(@typescript-eslint/types@8.59.3))
       runed:
         specifier: ^0.38.0
-        version: 0.38.0(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7)
+        version: 0.38.0(patch_hash=af5f5ee785bfc2398e70b1ef806d07f0c5993307e884610d46abfa481e75f182)(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7)
       svelte:
         specifier: 5.61.1
         version: 5.61.1(@typescript-eslint/types@8.59.3)
@@ -1306,9 +1331,6 @@ packages:
   '@discordjs/ws@1.2.3':
     resolution: {integrity: sha512-wPlQDxEmlDg5IxhJPuxXr3Vy9AjYq5xCvFWGJyD7w7Np8ZGu+Mc+97LCoEc/+AYCo2IDpKioiH0/c/mj5ZR9Uw==}
     engines: {node: '>=16.11.0'}
-
-  '@emnapi/runtime@1.10.0':
-    resolution: {integrity: sha512-ewvYlk86xUoGI0zQRNq/mC+16R1QeDlKQy21Ki3oSYXNgLb45GV1P6A0M+/s6nyCuNDqe5VpaY84BzXGwVbwFA==}
 
   '@emnapi/runtime@1.11.3':
     resolution: {integrity: sha512-Xz4Tpyki7XyrpbUK1jR1AhdAdaXyhhY4lZ3neLodmhpuWfy2PAQN5B46sAiU4liOXGLkHypn/qU+jvfWSCYYLA==}
@@ -6693,6 +6715,10 @@ packages:
   orderedmap@2.1.1:
     resolution: {integrity: sha512-TvAWxi0nDe1j/rtMcWcIj94+Ffe6n7zhow33h40SKxmsmozs6dz/e+EajymfoFcHd7sxNn8yHM8839uixMOV6g==}
 
+  osaid-compatibility-matrix@https://codeload.github.com/nightscout/osaid-compatibility-matrix/tar.gz/3d771c1e079f4ef9952c4745df5b506d004de682:
+    resolution: {gitHosted: true, integrity: sha512-zHYWJrPMxKle5ItQW4Q4Kuqn6E6Wen530Ge6mpImvZZaUESpIjlLCyvtsVkVp9YDe5UwOoWByL/I8nky6Q+XiA==, tarball: https://codeload.github.com/nightscout/osaid-compatibility-matrix/tar.gz/3d771c1e079f4ef9952c4745df5b506d004de682}
+    version: 0.1.0
+
   oxc-parser@0.148.0:
     resolution: {integrity: sha512-syxUKHeUll89RIABQADcI7sikYrwyssvA6gj4phSSIPezKVM8yMaLAiLLSc7fmzVvrwybfFGFbW5zme9sX87rg==}
     engines: {node: ^20.19.0 || >=22.12.0}
@@ -7331,11 +7357,6 @@ packages:
 
   selderee@0.11.0:
     resolution: {integrity: sha512-5TF+l7p4+OsnP8BCCvSyZiSPc4x4//p5uPwK8TCnVPJYRmU2aYKMpOXvw8zM5a5JvuuCGN1jmsMwuU2W02ukfA==}
-
-  semver@7.8.0:
-    resolution: {integrity: sha512-AcM7dV/5ul4EekoQ29Agm5vri8JNqRyj39o0qpX6vDF2GZrtutZl5RwgD1XnZjiTAfncsJhMI48QQH3sN87YNA==}
-    engines: {node: '>=10'}
-    hasBin: true
 
   semver@7.8.5:
     resolution: {integrity: sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==}
@@ -8638,11 +8659,6 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  '@emnapi/runtime@1.10.0':
-    dependencies:
-      tslib: 2.8.1
-    optional: true
-
   '@emnapi/runtime@1.11.3':
     dependencies:
       tslib: 2.8.1
@@ -9113,7 +9129,7 @@ snapshots:
 
   '@img/sharp-wasm32@0.34.5':
     dependencies:
-      '@emnapi/runtime': 1.10.0
+      '@emnapi/runtime': 1.11.3
     optional: true
 
   '@img/sharp-wasm32@0.35.5':
@@ -12036,7 +12052,7 @@ snapshots:
   css-tree@3.2.1:
     dependencies:
       mdn-data: 2.27.1
-      source-map-js: 1.2.1
+      source-map-js: 1.3.0
 
   css-what@6.2.2: {}
 
@@ -13048,7 +13064,7 @@ snapshots:
       hono: 4.13.13
       ignore: 5.3.2
       open: 10.2.0
-      postcss: 8.5.14
+      postcss: 8.5.35
       puppeteer-core: 25.16.0(yauzl@3.4.0)
       yauzl: 3.4.0
     optionalDependencies:
@@ -14024,6 +14040,8 @@ snapshots:
 
   orderedmap@2.1.1: {}
 
+  osaid-compatibility-matrix@https://codeload.github.com/nightscout/osaid-compatibility-matrix/tar.gz/3d771c1e079f4ef9952c4745df5b506d004de682: {}
+
   oxc-parser@0.148.0:
     dependencies:
       '@oxc-project/types': 0.148.0
@@ -14763,7 +14781,7 @@ snapshots:
     optionalDependencies:
       '@sveltejs/kit': 3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0))
 
-  runed@0.38.0(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7):
+  runed@0.38.0(patch_hash=af5f5ee785bfc2398e70b1ef806d07f0c5993307e884610d46abfa481e75f182)(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7):
     dependencies:
       dequal: 2.0.3
       esm-env: 1.2.2
@@ -14773,7 +14791,7 @@ snapshots:
       '@sveltejs/kit': 3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@24.10.1)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0))
       zod: 4.6.7
 
-  runed@0.38.0(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7):
+  runed@0.38.0(patch_hash=af5f5ee785bfc2398e70b1ef806d07f0c5993307e884610d46abfa481e75f182)(@sveltejs/kit@3.5.3(@opentelemetry/api@1.10.0)(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.61.1(@typescript-eslint/types@8.59.3))(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(typescript@6.0.3)(vite@8.4.5(@types/node@25.6.0)(esbuild@0.28.0)(jiti@2.7.0)(tsx@4.20.6)(yaml@2.9.0)))(svelte@5.61.1(@typescript-eslint/types@8.59.3))(zod@4.6.7):
     dependencies:
       dequal: 2.0.3
       esm-env: 1.2.2
@@ -14809,8 +14827,6 @@ snapshots:
     dependencies:
       parseley: 0.12.1
 
-  semver@7.8.0: {}
-
   semver@7.8.5: {}
 
   semver@7.8.6: {}
@@ -14825,7 +14841,7 @@ snapshots:
     dependencies:
       '@img/colour': 1.1.0
       detect-libc: 2.1.2
-      semver: 7.8.0
+      semver: 7.8.6
     optionalDependencies:
       '@img/sharp-darwin-arm64': 0.34.5
       '@img/sharp-darwin-x64': 0.34.5

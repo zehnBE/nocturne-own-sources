@@ -481,6 +481,7 @@ fn held_rule(condition_type: ConditionKind, condition_params: Value) -> Rule {
         supersedes: Vec::new(),
         severity: None,
         renotify: None,
+        temp_basal_unknown: None,
     }
 }
 
@@ -1276,6 +1277,7 @@ fn tracker_restore_without_hysteresis_start_adopts_updated_at() {
             awaiting_rearm: false,
             held_since: None,
             lifecycle: Default::default(),
+            through_doubt: None,
         },
     );
     assert_eq!(
@@ -1302,6 +1304,7 @@ fn tracker_close_elapsed_hysteresis_closes_once_the_window_has_elapsed() {
             awaiting_rearm: false,
             held_since: None,
             lifecycle: Default::default(),
+            through_doubt: None,
         },
     );
 
@@ -1462,6 +1465,7 @@ fn relapsing_low_rule() -> Rule {
         supersedes: Vec::new(),
         severity: None,
         renotify: None,
+        temp_basal_unknown: None,
     }
 }
 
@@ -1946,6 +1950,7 @@ fn a_restored_last_ordinal_below_the_active_one_is_raised_to_it() {
             awaiting_rearm: false,
             held_since: None,
             lifecycle: Default::default(),
+            through_doubt: None,
         },
     );
     let _ = tracker.force_close(rule_id(), CloseReason::Manual, at(1));
@@ -1967,6 +1972,7 @@ fn tracker_excursion_ordinal_saturates() {
             awaiting_rearm: false,
             held_since: None,
             lifecycle: Default::default(),
+            through_doubt: None,
         },
     );
     let t = tracker.process_evaluation(rule_id(), true, false, at(1));
@@ -2040,6 +2046,7 @@ fn a_hysteresis_close_leaves_the_rule_armed() {
         awaiting_rearm: true,
         held_since: None,
         lifecycle: Default::default(),
+        through_doubt: None,
     };
     let mut by_evaluation = ExcursionTracker::new();
     by_evaluation.restore_state(rule_id(), restored());
@@ -3299,4 +3306,238 @@ fn an_exact_reservoir_compares_and_a_lower_bound_outranks_an_upper_bound() {
     assert_eq!(truth("25", Some("15"), false, false), False);
     assert_eq!(truth("19", Some("5"), false, false), True);
     assert_eq!(truth("19", Some("15"), false, false), True);
+}
+
+const LOW_ALERT: Uuid = Uuid::from_u128(0xa1);
+const OTHER_ALERT: Uuid = Uuid::from_u128(0xa2);
+const THIRD_ALERT: Uuid = Uuid::from_u128(0xa3);
+const FOURTH_ALERT: Uuid = Uuid::from_u128(0xa4);
+
+fn unless(alert: Uuid, state: &str) -> Value {
+    json!({ "type": "not", "not": { "child":
+        { "type": "alert_state", "alert_state": { "alert_id": alert, "state": state } } } })
+}
+
+/// The alerts that hold back a rule with `body` at 60 mg/dL, while `firing` fire.
+fn held_back(body: Value, firing: &[Uuid]) -> Vec<Uuid> {
+    let mut rule = relapsing_low_rule();
+    rule.auto_resolve_enabled = false;
+    rule.condition_type = ConditionKind::Composite;
+    rule.condition_params = json!({ "schema_version": 2, "operator": "and", "conditions": [body] });
+    let mut ctx = reading_ctx(0, 60);
+    for &alert in firing {
+        let snapshot = json!({ "active_alerts": [
+            { "alert_id": alert, "state": "firing", "triggered_at": at(-10) }] });
+        ctx.active_alerts.extend(
+            serde_json::from_value::<SensorContext>(snapshot)
+                .unwrap()
+                .active_alerts,
+        );
+    }
+    let mut state = EngineState::new();
+    let e = evaluate_rule(&rule, &ctx, at(0), &mut state, false)
+        .evaluation
+        .unwrap();
+    assert!(
+        e.held_back_by.is_empty() || e.root.is_false(),
+        "a rule that holds is not held back"
+    );
+    e.held_back_by
+}
+
+#[test]
+fn a_rule_names_the_alerts_without_which_it_would_be_true() {
+    let below = |limit: i64| json!({ "type": "threshold", "threshold": { "operator": "<", "value": limit } });
+    let group = |operator: &str, conditions: Vec<Value>| json!({ "type": "composite", "composite": { "operator": operator, "conditions": conditions } });
+    let low = || unless(LOW_ALERT, "firing");
+    let other = || unless(OTHER_ALERT, "firing");
+    let both = [LOW_ALERT, OTHER_ALERT];
+    let sustained = |child: Value| json!({ "type": "sustained", "sustained": { "minutes": 10, "child": child } });
+
+    let cases: Vec<(&str, Value, &[Uuid], &[Uuid])> = vec![
+        (
+            "held",
+            group("and", vec![below(70), low()]),
+            &[LOW_ALERT],
+            &[LOW_ALERT],
+        ),
+        (
+            "nothing fires",
+            group("and", vec![below(70), low()]),
+            &[],
+            &[],
+        ),
+        (
+            "glucose is fine",
+            group("and", vec![below(55), low()]),
+            &[LOW_ALERT],
+            &[],
+        ),
+        (
+            "both hold it",
+            group("and", vec![below(70), low(), other()]),
+            &both,
+            &both,
+        ),
+        (
+            "one of two fires",
+            group("and", vec![below(70), low(), other()]),
+            &both[1..],
+            &both[1..],
+        ),
+        (
+            "either would do",
+            group("and", vec![below(70), group("or", vec![low(), other()])]),
+            &both,
+            &both,
+        ),
+        (
+            "one is needed, and either of two would complete it",
+            group(
+                "and",
+                vec![
+                    below(70),
+                    low(),
+                    group("or", vec![other(), unless(THIRD_ALERT, "firing")]),
+                ],
+            ),
+            &[LOW_ALERT, OTHER_ALERT, THIRD_ALERT],
+            &[LOW_ALERT, OTHER_ALERT, THIRD_ALERT],
+        ),
+        (
+            "an alert that only another branch waits for does not count",
+            group(
+                "or",
+                vec![
+                    group(
+                        "and",
+                        vec![
+                            below(70),
+                            low(),
+                            group("or", vec![other(), unless(THIRD_ALERT, "firing")]),
+                        ],
+                    ),
+                    group("and", vec![below(55), unless(FOURTH_ALERT, "firing")]),
+                ],
+            ),
+            &[LOW_ALERT, OTHER_ALERT, THIRD_ALERT, FOURTH_ALERT],
+            &[LOW_ALERT, OTHER_ALERT, THIRD_ALERT],
+        ),
+        (
+            "a rule that waits for data is not said to be held back",
+            group(
+                "or",
+                vec![
+                    json!({ "type": "iob", "iob": { "operator": ">", "value": 1 } }),
+                    low(),
+                ],
+            ),
+            &[LOW_ALERT],
+            &[],
+        ),
+        (
+            "a rule that is true is not held back",
+            group("or", vec![below(70), low()]),
+            &[LOW_ALERT],
+            &[],
+        ),
+        (
+            "the other branch waits for the glucose",
+            group(
+                "or",
+                vec![
+                    group("and", vec![below(70), low()]),
+                    group("and", vec![below(55), other()]),
+                ],
+            ),
+            &both,
+            &[LOW_ALERT],
+        ),
+        (
+            "a rule that waits for the alert to fire is not held back by it",
+            json!({ "type": "alert_state", "alert_state":
+                { "alert_id": LOW_ALERT, "state": "firing", "for_minutes": 30 } }),
+            &[LOW_ALERT],
+            &[],
+        ),
+        (
+            "read both ways, only the wait is released",
+            group(
+                "and",
+                vec![
+                    json!({ "type": "alert_state", "alert_state": { "alert_id": LOW_ALERT, "state": "firing" } }),
+                    unless(LOW_ALERT, "unacknowledged"),
+                ],
+            ),
+            &[LOW_ALERT],
+            &[LOW_ALERT],
+        ),
+        (
+            "a run around the wait has not started",
+            sustained(group("and", vec![below(70), low()])),
+            &[LOW_ALERT],
+            &[],
+        ),
+    ];
+    for (case, body, firing, expected) in cases {
+        assert_eq!(held_back(body, firing), expected, "{case}");
+    }
+}
+
+/// What the rule would have been is worked out beside the evaluation, which it leaves as it was.
+#[test]
+fn asking_what_holds_a_rule_back_moves_no_timer() {
+    let mut rule = relapsing_low_rule();
+    rule.auto_resolve_enabled = false;
+    rule.condition_type = ConditionKind::Sustained;
+    rule.condition_params = json!({ "schema_version": 2, "minutes": 10, "child": {
+        "type": "composite", "composite": { "operator": "and", "conditions": [
+            { "type": "threshold", "threshold": { "operator": "<", "value": 70 } },
+            unless(LOW_ALERT, "firing"),
+        ] } } });
+    let mut ctx = reading_ctx(0, 60);
+    ctx.active_alerts = serde_json::from_value::<SensorContext>(json!({ "active_alerts": [
+        { "alert_id": LOW_ALERT, "state": "firing", "triggered_at": at(-10) }] }))
+    .unwrap()
+    .active_alerts;
+    let mut state = EngineState::new();
+    let e = evaluate_rule(&rule, &ctx, at(0), &mut state, false)
+        .evaluation
+        .unwrap();
+    assert_eq!(e.timer_ops.len(), 1, "{:?}", e.timer_ops);
+    assert_eq!(
+        state
+            .timers
+            .snapshot_for_rule(rule.id)
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>(),
+        [TimerState::NotTrue(at(0))]
+    );
+}
+
+#[test]
+fn a_run_beside_the_wait_counts_from_its_own_start() {
+    let mut rule = relapsing_low_rule();
+    rule.auto_resolve_enabled = false;
+    rule.condition_type = ConditionKind::Composite;
+    rule.condition_params = json!({ "schema_version": 2, "operator": "and", "conditions": [
+        { "type": "sustained", "sustained": { "minutes": 10, "child":
+            { "type": "threshold", "threshold": { "operator": "<", "value": 70 } } } },
+        unless(LOW_ALERT, "firing"),
+    ] });
+    let mut state = EngineState::new();
+    let mut held = |minutes: i64| {
+        let mut ctx = reading_ctx(minutes, 60);
+        ctx.active_alerts = serde_json::from_value::<SensorContext>(json!({ "active_alerts": [
+            { "alert_id": LOW_ALERT, "state": "firing", "triggered_at": at(-10) }] }))
+        .unwrap()
+        .active_alerts;
+        evaluate_rule(&rule, &ctx, at(minutes), &mut state, false)
+            .evaluation
+            .unwrap()
+            .held_back_by
+    };
+    assert!(held(0).is_empty());
+    assert!(held(5).is_empty());
+    assert_eq!(held(10), [LOW_ALERT]);
 }

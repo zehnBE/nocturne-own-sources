@@ -1,6 +1,7 @@
 using Nocturne.API.Middleware.Handlers;
 using Nocturne.API.Services.Alerts;
 using Nocturne.API.Services.Auth;
+using Nocturne.API.Services.Auth.RefusedKeys;
 using Nocturne.API.Services.Connectors;
 using Nocturne.API.Services.Glucose;
 using Nocturne.API.Services.Identity;
@@ -202,6 +203,17 @@ public static class BuiltInNotificationTemplates
 
         registry.Register(new NotificationTemplate
         {
+            Type = InAppNotificationType.SystemDatabaseDiskLow,
+            Category = NotificationCategory.ActionRequired,
+            NamesSubject = false,
+            DefaultUrgency = NotificationUrgency.Warn,
+            Icon = "database",
+            Source = LowDiskNoticeJob.Source,
+            AlwaysInBell = AlwaysInBellReason.Safety
+        });
+
+        registry.Register(new NotificationTemplate
+        {
             Type = InAppNotificationType.SystemRelayEnding,
             Category = NotificationCategory.ActionRequired,
             NamesSubject = false,
@@ -224,6 +236,17 @@ public static class BuiltInNotificationTemplates
 
         registry.Register(new NotificationTemplate
         {
+            Type = InAppNotificationType.SystemFallbackFailed,
+            Category = NotificationCategory.ActionRequired,
+            NamesSubject = false,
+            DefaultUrgency = NotificationUrgency.Warn,
+            Icon = "radio-tower",
+            Source = RelayNoticeOutbox.Source,
+            AlwaysInBell = AlwaysInBellReason.Safety
+        });
+
+        registry.Register(new NotificationTemplate
+        {
             Type = InAppNotificationType.SystemRelayDiscordNotLinked,
             Category = NotificationCategory.ActionRequired,
             NamesSubject = false,
@@ -239,6 +262,34 @@ public static class BuiltInNotificationTemplates
             Category = NotificationCategory.ActionRequired,
             NamesSubject = false,
             Icon = "key"
+        });
+
+        registry.Register(new NotificationTemplate
+        {
+            Type = InAppNotificationType.ApiKeyStoredInRecords,
+            Category = NotificationCategory.ActionRequired,
+            NamesSubject = false,
+            DefaultUrgency = NotificationUrgency.Warn,
+            Icon = "key",
+            Source = RemoveStoredCredentialsJob.NoticeSource
+        });
+
+        registry.Register(new NotificationTemplate
+        {
+            Type = InAppNotificationType.ApiKeyRefused,
+            Category = NotificationCategory.ActionRequired,
+            NamesSubject = false,
+            DefaultUrgency = NotificationUrgency.Warn,
+            Icon = "key",
+            Source = RefusedKeyNotifier.Source,
+            DefaultActions =
+            [
+                new NotificationActionDto
+                {
+                    ActionId = NotificationActionId.ManageKeys.ToWireString(),
+                    Label = NotificationLabel.ManageKeys.ToWireString(),
+                }
+            ]
         });
 
         registry.Register(new NotificationTemplate
@@ -301,12 +352,62 @@ public static class BuiltInNotificationTemplates
 
         registry.Register(new NotificationTemplate
         {
+            Type = InAppNotificationType.ConnectorSignInNeeded,
+            Category = NotificationCategory.ActionRequired,
+            DefaultUrgency = NotificationUrgency.Warn,
+            NamesSubject = false,
+            Icon = "plug",
+            Source = ConnectorSignInNotices.Source,
+            DefaultActions =
+            [
+                new NotificationActionDto
+                {
+                    ActionId = NotificationActionId.OpenConnectors.ToWireString(),
+                    Label = NotificationLabel.OpenConnectors.ToWireString(),
+                    Icon = "plug",
+                    Variant = "default"
+                }
+            ]
+        });
+
+        registry.Register(new NotificationTemplate
+        {
             Type = InAppNotificationType.ConnectorSourceEnding,
             Category = NotificationCategory.ActionRequired,
             NamesSubject = false,
             DefaultUrgency = NotificationUrgency.Warn,
             Icon = "cloud-off",
             Source = MyLifeEndingNoticeJob.Source
+        });
+
+        registry.Register(new NotificationTemplate
+        {
+            Type = InAppNotificationType.ConnectorFingerSticksOnly,
+            Category = NotificationCategory.ActionRequired,
+            NamesSubject = false,
+            DefaultUrgency = NotificationUrgency.Warn,
+            Icon = "droplet",
+            Source = FingerSticksOnlyNoticeJob.Source
+        });
+
+        registry.Register(new NotificationTemplate
+        {
+            Type = InAppNotificationType.ConnectorInsulinUnread,
+            Category = NotificationCategory.ActionRequired,
+            DefaultUrgency = NotificationUrgency.Warn,
+            NamesSubject = false,
+            Icon = "alert-triangle",
+            Source = "connector-unread",
+            DefaultActions =
+            [
+                new NotificationActionDto
+                {
+                    ActionId = NotificationActionId.OpenConnectors.ToWireString(),
+                    Label = NotificationLabel.OpenConnectors.ToWireString(),
+                    Icon = "plug",
+                    Variant = "default"
+                }
+            ]
         });
 
         registry.Register(new NotificationTemplate

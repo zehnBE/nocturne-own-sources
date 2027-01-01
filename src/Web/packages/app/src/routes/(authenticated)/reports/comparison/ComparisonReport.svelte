@@ -12,6 +12,8 @@
   import GlucoseRangeCalendarPicker from "#lib/components/alerts/GlucoseRangeCalendarPicker.svelte";
   import TemplateChart from "#lib/components/reports/TemplateChart.svelte";
   import ExcludedTimeNotice from "#lib/components/reports/ExcludedTimeNotice.svelte";
+  import BasalScheduleNote from "#lib/components/reports/BasalScheduleNote.svelte";
+  import AidSetupComparison from "#lib/components/aid-setup/AidSetupComparison.svelte";
   import TimeZoneNote from "#lib/components/reports/TimeZoneNote.svelte";
   import { openAsCustomQuery } from "#lib/components/reports/custom/workspace/open-as-custom.js";
   import { useReportMenuLinks } from "#lib/hooks/report-slots.svelte.js";
@@ -21,6 +23,7 @@
   import { TimeZoneUnavailableReason } from "#lib/api/index.js";
   import { canOpenReport, reportViewer } from "#lib/navigation/report-navigation.svelte.js";
   import { formatShortDate } from "#lib/utils/formatting.js";
+  import type { ReportResult } from "@nocturne/charts/core";
   import { page } from "$app/state";
   import { resolve } from "$app/paths";
   import { parseDate } from "@internationalized/date";
@@ -137,6 +140,13 @@
 
   const committed = $derived.by(readCommitted);
 
+  /** The instants of a period, with the name the member gave it or else its days. */
+  const instantsOf = (period: Periods[Side]) => ({
+    ...reportInstants(period),
+    label: period.label.trim() || rangeDisplay(period.from, period.to),
+  });
+  const named = $derived({ a: instantsOf(committed.a), b: instantsOf(committed.b) });
+
   setReportPrintMeta(() => ({
     period: {
       label: `${committed.a.label} (${rangeDisplay(committed.a.from, committed.a.to)}) vs ${committed.b.label} (${rangeDisplay(committed.b.from, committed.b.to)})`,
@@ -204,6 +214,13 @@
     return enumValue(TimeZoneUnavailableReason, reason) ?? null;
   }
 
+  /** The hours a period's basal leaves out, which every row of a figure with basal carries. */
+  function basalHoursLeftOut(report: ReportResult, side: Side): number {
+    const key = side === "a" ? "basalScheduleMissingHoursA" : "basalScheduleMissingHoursB";
+    const hours = report.panels.flatMap((panel) => panel.rows).map((row) => row[key]);
+    return hours.find((value) => typeof value === "number") ?? 0;
+  }
+
   // Only the compared windows need reloading; labels are excluded.
   const isDirty = $derived(
     draft.a.from !== committed.a.from ||
@@ -223,12 +240,7 @@
 </script>
 
 <div class="@container space-y-6">
-  <ExcludedTimeNotice
-    periods={[committed.a, committed.b].map((period) => ({
-      ...reportInstants(period),
-      label: period.label.trim() || rangeDisplay(period.from, period.to),
-    }))}
-  />
+  <ExcludedTimeNotice periods={[named.a, named.b]} />
 
   <!-- Period controls — pickers/toggles are print chaff; compared period
        labels + ranges remain visible in the diff strip and TIR cards below. -->
@@ -353,6 +365,18 @@
               </TimeZoneNote>
             </p>
           {/if}
+          {#each sideConfigs as { side } (side)}
+            {@const hours = basalHoursLeftOut(report, side)}
+            {#if hours > 0}
+              <div class="mt-2 text-xs" data-testid="comparison-basal-note-{side}">
+                <span class="font-medium">{committed[side].label}</span>
+                <BasalScheduleNote
+                  hours={page.data.isShareHost ? 0 : hours}
+                  withheldHours={page.data.isShareHost ? hours : 0}
+                />
+              </div>
+            {/if}
+          {/each}
         {/snippet}
       </TemplateChart>
 
@@ -369,4 +393,6 @@
       </div>
     </Card.Content>
   </Card.Root>
+
+  <AidSetupComparison a={named.a} b={named.b} />
 </div>

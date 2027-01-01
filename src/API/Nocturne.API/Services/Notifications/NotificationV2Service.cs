@@ -116,6 +116,7 @@ public class NotificationV2Service : INotificationV2Service
             }
 
             // Set default values
+            notification.RaiseId = null;
             notification.Title = notification.Title ?? "Notification";
             notification.Message = notification.Message ?? "";
             notification.Group = string.IsNullOrEmpty(notification.Group) ? "default" : notification.Group;
@@ -199,7 +200,7 @@ public class NotificationV2Service : INotificationV2Service
         CancellationToken cancellationToken = default
     )
     {
-        await Task.CompletedTask; // Placeholder for async operation
+        var loopIntegration = await _loopService.IsConfigurationValidAsync(cancellationToken);
 
         return new
         {
@@ -208,8 +209,8 @@ public class NotificationV2Service : INotificationV2Service
             supported_types = new[] { "loop", "announcement", "alarm", "info" },
             capabilities = new
             {
-                loop_integration = _loopService.IsConfigurationValid(),
-                push_notifications = _loopService.IsConfigurationValid(),
+                loop_integration = loopIntegration,
+                push_notifications = loopIntegration,
                 email_notifications = false, // Would be true if email service is configured
                 websocket_notifications = true,
             },

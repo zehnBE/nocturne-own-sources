@@ -1,3 +1,5 @@
+using Nocturne.API.Services.Connectors;
+using Nocturne.API.Tests.Services.Connectors;
 using Nocturne.Tests.Shared.Connectors;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
@@ -135,9 +137,9 @@ public class ConnectorDataStallHealthWriteTests
         configurations
             .Setup(c => c.UpdateHealthStateAsync(
                 connectorName, It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(),
-                It.IsAny<ConnectorSyncReason?>(), It.IsAny<DateTime?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
+                It.IsAny<ConnectorSyncReason?>(), It.IsAny<ConnectorFailedRead?>(), It.IsAny<DateTime?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
             .Callback((string _, DateTime? _, DateTime? success, string? message, ConnectorSyncReason? reason,
-                DateTime? errorAt, bool? healthy, CancellationToken _) =>
+                ConnectorFailedRead? _, DateTime? errorAt, bool? healthy, CancellationToken _) =>
             {
                 if (healthy is not null)
                     recorded = new Recorded(success, message, reason, errorAt, healthy);
@@ -151,8 +153,10 @@ public class ConnectorDataStallHealthWriteTests
 
         await using var services = new ServiceCollection()
             .AddSingleton<IConnectorTokenCache>(new ConnectorTokenCache(TimeProvider.System))
+            .AddSingleton(new SourcePace(TimeProvider.System))
             .AddSingleton(configurations.Object)
             .AddSingleton(new StoredSignInHolds().Open())
+            .AddSingleton<IConnectorSignInNotices>(new RecordingSignInNotices())
             .AddSingleton(publisher.Object)
             .AddSingleton<IConnectorConfigurationLoader<TConfig>>(new EnabledLoader<TConfig>(intervalMinutes))
             .BuildServiceProvider();

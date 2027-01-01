@@ -43,6 +43,37 @@ public class ShippedBundleTests
         Text(environment["DOTNET_GCConserveMemory"]).Should().Be("5");
     }
 
+    private static readonly string[] PostgresSettings = ["max_connections=130", $"random_page_cost={SharedPostgres.RandomPageCost}"];
+
+    [Theory]
+    [MemberData(nameof(Bundles))]
+    public void PostgresRunsWithTheShippedSettings(string bundle)
+    {
+        var command = (YamlSequenceNode)ShippedService(bundle, "nocturne-postgres-server")["command"];
+
+        command.Select(Text).Should().Equal(PostgresSettings.SelectMany(setting => new[] { "-c", setting }));
+    }
+
+    [Fact]
+    public void TheHomeAssistantAppRunsPostgresWithTheShippedSettings()
+    {
+        var args = File.ReadAllLines(Path.Combine(
+            RepoTree.Root, "deploy", "home-assistant", "nocturne", "rootfs", "usr", "share", "nocturne", "postgres.args"));
+
+        args.Should().Equal(PostgresSettings.SelectMany(setting => new[] { "-c", setting }));
+    }
+
+    [Fact]
+    public void TheHelmChartsBundledDatabaseRunsWithTheShippedSettings()
+    {
+        var values = Root(File.ReadAllText(Path.Combine(RepoTree.Root, "deploy", "helm", "nocturne", "values.yaml")));
+        var configuration = Text(values["postgresql"]["primary"]["extendedConfiguration"])!;
+
+        configuration.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Replace(" = ", "="))
+            .Should().Equal(PostgresSettings);
+    }
+
     [Theory]
     [MemberData(nameof(Bundles))]
     public void TheApiTakesTheDataProtectionKeyFromTheEnvFile(string bundle)
@@ -85,6 +116,45 @@ public class ShippedBundleTests
         Text(((YamlMappingNode)watchtower["environment"])["WATCHTOWER_DISABLE_MEMORY_SWAPPINESS"]).Should().Be("true");
     }
 
+    /// <summary>The reason is on <c>PushHost</c> in <c>src/Services/Nocturne.Services.Push</c>.</summary>
+    [Fact]
+    public void NothingSelfHostedNamesThePushService()
+    {
+        string[] selfHosted =
+        [
+            "deploy", "e2e", Path.Combine("src", "Aspire"), Path.Combine("docs", "postgres"),
+            // The portal shows a self-hoster these files and commands.
+            Path.Combine("src", "Web", "packages", "portal", "src"),
+        ];
+        string[] names = ["nocturne-push", "Nocturne.Services.Push", "Push__", "Push:Apple"];
+
+        var files = selfHosted.SelectMany(directory => RepoTree.EnumerateFiles(Path.Combine(RepoTree.Root, directory)))
+            .Append(Path.Combine(RepoTree.Root, "scripts", "publish-release.cs"))
+            .ToList();
+
+        files.Select(file => Path.GetRelativePath(RepoTree.Root, file)).Should().Contain(BundlePaths)
+            .And.Contain(Path.Combine("deploy", "helm", "nocturne", "values.yaml"));
+        files.Where(file => names.Any(name => File.ReadAllText(file).Contains(name, StringComparison.OrdinalIgnoreCase)))
+            .Select(file => Path.GetRelativePath(RepoTree.Root, file))
+            .Should().BeEmpty();
+    }
+
+    /// <summary>An image that misses one of these places is pushed under its build tag and never promoted, or promoted unchecked.</summary>
+    [Fact]
+    public void ThePushServiceImageIsPublishedAsTheGatewayIs()
+    {
+        var workflow = File.ReadAllLines(Path.Combine(RepoTree.Root, ".github", "workflows", "docker-publish.yml"));
+
+        var gateway = Uses("nocturne-gateway");
+
+        gateway.Should().HaveCountGreaterThan(3);
+        Uses("nocturne-push").Should().BeEquivalentTo(gateway);
+
+        IEnumerable<string> Uses(string image) => workflow
+            .Where(line => !line.TrimStart().StartsWith('#') && line.Contains(image, StringComparison.Ordinal))
+            .Select(line => line.Replace("nocturne-gateway", "*").Replace("nocturne-push", "*"));
+    }
+
     /// <summary>The reason is on <c>GatewayHost</c> in <c>src/Gateway</c>.</summary>
     [Fact]
     public void NoBundleGivesTheGatewayATraceExporter()
@@ -105,6 +175,38 @@ public class ShippedBundleTests
                     "{0} must not make the gateway export spans", file);
             }
         }
+    }
+
+    public static TheoryData<string> EdgeConfigurations => new(
+        Path.Combine("deploy", "docker-compose", "docker-compose.yaml"),
+        Path.Combine("deploy", "portainer", "docker-compose.yaml"),
+        Path.Combine("deploy", "home-assistant", "nocturne", "rootfs", "usr", "share", "nocturne", "routes.caddy"));
+
+    /// <summary>Caddy sends a placeholder it does not know as it is written.</summary>
+    [Theory]
+    [MemberData(nameof(EdgeConfigurations))]
+    public void TheEdgeNamesTheClientWithAPlaceholderCaddyKnows(string configuration)
+    {
+        var names = File.ReadLines(Path.Combine(RepoTree.Root, configuration))
+            .Select(line => line.Trim())
+            .Where(line => line.StartsWith("header_up X-Forwarded-For", StringComparison.Ordinal))
+            .ToList();
+
+        names.Should().NotBeEmpty().And.OnlyContain(line => line == "header_up X-Forwarded-For {client_ip}");
+    }
+
+    /// <summary>A header a proxy passes on as it came says what its sender wrote.</summary>
+    [Theory]
+    [InlineData("deploy", "docker-compose", "docker-compose.yaml")]
+    [InlineData("deploy", "portainer", "docker-compose.yaml")]
+    [InlineData("deploy", "home-assistant", "nocturne", "rootfs", "etc", "nocturne", "Caddyfile")]
+    public void TheEdgeReadsTheClientOnlyFromTheHeaderEveryProxyAppendsTo(params string[] configuration)
+    {
+        var lines = File.ReadLines(Path.Combine([RepoTree.Root, .. configuration])).Select(line => line.Trim()).ToList();
+
+        lines.Where(line => line.StartsWith("client_ip_headers", StringComparison.Ordinal))
+            .Should().ContainSingle().Which.Should().Be("client_ip_headers X-Forwarded-For");
+        lines.Should().Contain("trusted_proxies_strict");
     }
 
     public static TheoryData<string, string> BundlesWithTheirEnvExample => new()
@@ -130,6 +232,41 @@ public class ShippedBundleTests
 
         unset.Should().BeEmpty(
             "Compose prints a warning for each variable it reads that is neither set nor given a default, on every command");
+    }
+
+    /// <summary>
+    /// The API reads the free space of the database's disk from an empty volume of its own. A mount of the database
+    /// files would give it every tenant's rows past row level security.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Bundles))]
+    public void TheApiMountsTheEmptyDiskProbeAndNothingElse(string bundle)
+    {
+        var api = ShippedService(bundle, "nocturne-api");
+
+        var volume = ((YamlSequenceNode)api["volumes"]).Should().ContainSingle().Which;
+        Text(volume["source"]).Should().Be("nocturne-disk-probe");
+        Text(volume["type"]).Should().Be("volume");
+        Text(volume["read_only"]).Should().Be("true");
+        Text(((YamlMappingNode)api["environment"])["DbSize__DataPath"]).Should().Be(Text(volume["target"]));
+        var declared = (YamlMappingNode)Root(File.ReadAllText(Path.Combine(RepoTree.Root, bundle)))["volumes"];
+        declared.Children.Keys.Select(Text).Should().Contain("nocturne-disk-probe");
+    }
+
+    /// <summary>
+    /// With the data in a directory of the operator's, Docker's own disk is the wrong one to report: the API reads the
+    /// directory the operator names beside it, or none.
+    /// </summary>
+    [Fact]
+    public void TheBindDataOverrideReadsTheOperatorsDiskOrNone()
+    {
+        var bundle = Path.Combine("deploy", "docker-compose", "docker-compose.bind-data.yaml");
+        var api = ShippedService(bundle, "nocturne-api");
+        var target = Text(((YamlMappingNode)ShippedService(BundlePaths[0], "nocturne-api")["environment"])["DbSize__DataPath"]);
+
+        Text(((YamlMappingNode)api["environment"])["DbSize__DataPath"]).Should().Be($"${{POSTGRES_DISK_PROBE_PATH:+{target}}}");
+        ((YamlSequenceNode)api["volumes"]).Select(Text).Should().Equal(
+            $"${{POSTGRES_DISK_PROBE_PATH:-nocturne-disk-probe}}:{target}:ro");
     }
 
     private static YamlMappingNode ShippedService(string bundle, string name)

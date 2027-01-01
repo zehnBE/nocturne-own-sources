@@ -10,15 +10,18 @@ using Nocturne.API.Hubs;
 using Nocturne.API.Services.Alerts;
 using Nocturne.API.Services.Alerts.Providers;
 using Nocturne.API.Services.Realtime;
+using Nocturne.API.Tests.Services.Alerts.Providers;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Alerts;
 using Nocturne.Core.Models.ClientDevices;
+using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Logging;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Tests.Shared.Infrastructure;
+using Npgsql;
 using Xunit;
 using Nocturne.Infrastructure.Data.Repositories;
 
@@ -48,7 +51,7 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
 
     private AlertDeliveryService CreateService(
         ILogger<AlertDeliveryService>? logger = null, IEngineAlarmRelay? alarmRelay = null,
-        HomeAssistantProvider? homeAssistant = null)
+        HomeAssistantProvider? homeAssistant = null, DeviceActionProvider? devices = null)
     {
         var services = new ServiceCollection();
         if (homeAssistant is not null)
@@ -57,9 +60,7 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
         services.AddSingleton(_inApp.Object);
         services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
         services.AddSingleton<InAppProvider>();
-        services.AddSingleton(new DeviceActionProvider(
-            _broadcast.Object, new MemoryCache(new MemoryCacheOptions()),
-            NullLogger<DeviceActionProvider>.Instance, TimeProvider.System));
+        services.AddSingleton(devices ?? DeviceActionProviders.WithCompanion(_factory, Tenant, _broadcast.Object));
 
         var provider = services.BuildServiceProvider();
         _providers.Add(provider);
@@ -113,7 +114,8 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
     };
 
     private static AlertRuleChannelSnapshot Channel(ChannelType type, string destination) =>
-        new(Guid.NewGuid(), Guid.NewGuid(), type, destination, null, 0);
+        new(Guid.NewGuid(), Guid.NewGuid(), type, destination, null, 0,
+            type == ChannelType.DeviceAction ? """{"capabilities":["notify"]}""" : null);
 
     private async Task<AlertDeliveryEntity> SingleDeliveryAsync()
     {
@@ -167,7 +169,10 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
             db.Subjects.Add(new SubjectEntity { Id = subjectId, Name = "Member" });
         db.TenantMembers.Add(new TenantMemberEntity
         {
-            Id = Guid.NewGuid(), TenantId = tenantId, SubjectId = subjectId, DirectPermissions = permissions ?? ["*"],
+            Id = Guid.NewGuid(),
+            TenantId = tenantId,
+            SubjectId = subjectId,
+            DirectPermissions = permissions ?? ["*"],
         });
         await db.SaveChangesAsync();
     }
@@ -407,12 +412,42 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
     }
 
     [Fact]
+    public async Task A_device_action_with_no_device_connected_is_recorded_failed_and_still_pushed()
+    {
+        var service = CreateService(devices: DeviceActionProviders.Build(_factory.AsNocturneFactory(), _broadcast.Object));
+        var instanceId = await SeedInstanceAsync();
+
+        await service.DispatchAsync(
+            instanceId, [Channel(ChannelType.DeviceAction, DeviceKinds.Companion)], Payload(instanceId), CancellationToken.None);
+
+        var row = await SingleDeliveryAsync();
+        (row.Status, row.LastError, row.DeliveredAt).Should().Be(("failed", DeviceActionProvider.NotConnected, null));
+        _broadcast.Verify(b => b.BroadcastDeviceActionAsync(It.IsAny<DeviceActionIntent>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task A_device_action_pushed_while_the_devices_cannot_be_read_stays_pending()
+    {
+        var unreadable = new Mock<INocturneDbContextFactory>();
+        unreadable.Setup(c => c.CreateAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new NpgsqlException("The connection pool has been exhausted"));
+        var service = CreateService(devices: DeviceActionProviders.Build(unreadable.Object, _broadcast.Object));
+        var instanceId = await SeedInstanceAsync();
+
+        await service.DispatchAsync(
+            instanceId, [Channel(ChannelType.DeviceAction, DeviceKinds.Companion)], Payload(instanceId), CancellationToken.None);
+
+        (await SingleDeliveryAsync()).Status.Should().Be("pending");
+        _broadcast.Verify(b => b.BroadcastDeviceActionAsync(It.IsAny<DeviceActionIntent>()), Times.Once);
+    }
+
+    [Fact]
     public async Task A_device_action_channel_naming_no_known_device_kind_is_recorded_failed()
     {
         var delivery = await DispatchOneAsync(Channel(ChannelType.DeviceAction, "no-such-kind"));
 
         delivery.Status.Should().Be("failed");
-        delivery.LastError.Should().Be("Unknown device_action target kind 'no-such-kind'");
+        delivery.LastError.Should().Be("The device_action channel names no known device kind");
     }
 
     [Theory]
@@ -615,7 +650,7 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
     {
         var deliveryId = await SeedWhatsAppDeliveryAsync("delivered", "wamid.1");
 
-        await CreateService().MarkSentMessageFailedAsync(deliveryId, "wamid.1", "the window is closed", CancellationToken.None);
+        await CreateService().MarkSentMessageFailedAsync(deliveryId, "wamid.1", "the window is closed", ChatSendFailure.Refused, CancellationToken.None);
 
         await using var read = await _factory.CreateDbContextAsync();
         var row = await read.AlertDeliveries.SingleAsync(d => d.Id == deliveryId);
@@ -631,7 +666,7 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
         var deliveryId = await SeedWhatsAppDeliveryAsync("delivered", "wamid.1");
         var error = new string('e', ColumnLengths.AlertDelivery.LastError + 1);
 
-        await CreateService().MarkSentMessageFailedAsync(deliveryId, "wamid.1", error, CancellationToken.None);
+        await CreateService().MarkSentMessageFailedAsync(deliveryId, "wamid.1", error, ChatSendFailure.Refused, CancellationToken.None);
 
         await using var read = await _factory.CreateDbContextAsync();
         (await read.AlertDeliveries.SingleAsync(d => d.Id == deliveryId)).LastError
@@ -645,7 +680,7 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
         var cap = ColumnLengths.AlertDelivery.LastError;
         var error = new string('e', cap - 1) + char.ConvertFromUtf32(0x1F600) + "tail";
 
-        await CreateService().MarkSentMessageFailedAsync(deliveryId, "wamid.1", error, CancellationToken.None);
+        await CreateService().MarkSentMessageFailedAsync(deliveryId, "wamid.1", error, ChatSendFailure.Refused, CancellationToken.None);
 
         await using var read = await _factory.CreateDbContextAsync();
         (await read.AlertDeliveries.SingleAsync(d => d.Id == deliveryId)).LastError
@@ -659,7 +694,7 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
         var failed = await SeedWhatsAppDeliveryAsync("pending", null);
         var service = CreateService();
 
-        await service.MarkSentMessageFailedAsync(failed, "wamid.1", "the window is closed", CancellationToken.None);
+        await service.MarkSentMessageFailedAsync(failed, "wamid.1", "the window is closed", ChatSendFailure.Refused, CancellationToken.None);
         await service.MarkDeliveredAsync(failed, "wamid.1", null, CancellationToken.None);
 
         await using var read = await _factory.CreateDbContextAsync();
@@ -693,7 +728,7 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
     {
         var deliveryId = await SeedWhatsAppDeliveryAsync(before, null);
 
-        await CreateService().MarkFailedAsync(deliveryId, "the web app stopped", CancellationToken.None);
+        await CreateService().MarkFailedAsync(deliveryId, "the web app stopped", ChatSendFailure.Refused, CancellationToken.None);
 
         await using var read = await _factory.CreateDbContextAsync();
         var row = await read.AlertDeliveries.SingleAsync(d => d.Id == deliveryId);
@@ -709,9 +744,14 @@ public class AlertDeliveryServiceOutcomeTests : IDisposable
         await using var db = await _factory.CreateDbContextAsync();
         db.AlertDeliveries.Add(new AlertDeliveryEntity
         {
-            Id = deliveryId, TenantId = Tenant, AlertInstanceId = instanceId,
-            ChannelType = ChannelType.WhatsAppDm, Destination = "61400000000", Payload = "{}",
-            Status = status, LastError = status == "failed" ? "a failure" : null,
+            Id = deliveryId,
+            TenantId = Tenant,
+            AlertInstanceId = instanceId,
+            ChannelType = ChannelType.WhatsAppDm,
+            Destination = "61400000000",
+            Payload = "{}",
+            Status = status,
+            LastError = status == "failed" ? "a failure" : null,
             PlatformMessageId = platformMessageId,
             CreatedAt = DateTime.UtcNow,
         });

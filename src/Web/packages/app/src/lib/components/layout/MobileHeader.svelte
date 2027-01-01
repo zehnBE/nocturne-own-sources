@@ -1,15 +1,15 @@
 <script lang="ts">
   import { tryGetRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
   import { getDirectionInfo } from "#lib/utils/direction-info.svelte.js";
-  import { deltaColorClass, shownDirection } from "@nocturne/ui/glucose";
+  import { deltaColorClass } from "@nocturne/ui/glucose";
   import { formatGlucoseDelta, relativeAge } from "#lib/utils/formatting.js";
-  import { shownGlucose } from "#lib/utils/shown-glucose.svelte.js";
+  import { shownGlucose, shownTrend } from "#lib/utils/shown-glucose.svelte.js";
   import { glucoseUnits } from "#lib/stores/appearance-store.svelte.js";
   import { GlucoseUnavailable, GlucoseValueIndicator } from "#lib/components/shared/index.js";
   import * as Sidebar from "#lib/components/ui/sidebar/index.js";
   import {
     displayedGlucose,
-    isCurrentReadingStale,
+    isShownReadingStale,
   } from "#lib/stores/current-glucose-status.svelte.js";
   import { serverTime } from "#lib/stores/server-clock.svelte.js";
   import { getGlucoseTileVariant } from "#lib/utils/glucose-status.js";
@@ -24,22 +24,22 @@
   let isVisible = $state(true);
   let scrollThreshold = 10; // Minimum scroll amount to trigger hide/show
 
-  // Get direction info for arrow display
   const glucose = displayedGlucose(realtimeStore);
-  const direction = $derived(shownDirection(glucose.direction, glucose.outsideSensorRange));
 
-  // This header is the glucose surface on a phone unless the Current Glucose widget is showing —
-  // CurrentBGDisplay hides itself below @md — so it carries the same stale/disconnected states.
+  // This header is the glucose surface of a phone, so it carries the same stale and disconnected
+  // states. The dashboard has its field in place of it.
   const value = $derived(glucose.value);
-  const lastUpdated = $derived(realtimeStore?.lastUpdated ?? null);
   const tileVariant = $derived(getGlucoseTileVariant(glucose.status));
   const now = $derived(serverTime(realtimeStore?.now ?? Date.now()));
   const displayCurrentBG = $derived(
     value === null ? "\u2014" : shownGlucose(value, glucose.outsideSensorRange, units)
   );
-  const isStale = $derived(isCurrentReadingStale(realtimeStore));
+  const isStale = $derived(isShownReadingStale(realtimeStore, glucose));
+  const trend = $derived(shownTrend(glucose, isStale));
   const isDisconnected = $derived(realtimeStore?.connectionUnavailable ?? false);
-  const isLoading = $derived(value === null && !(realtimeStore?.currentReadingLoaded ?? true));
+  const isLoading = $derived(
+    value === null && (realtimeStore?.awaitsFirstRead("glucose") ?? false)
+  );
   const readingText = $derived(
     glucoseReadingText(
       glucose,
@@ -48,10 +48,10 @@
     )
   );
   const statusText = $derived(
-    isDisconnected ? "Connection error" : relativeAge(lastUpdated, { now, fallback: "Unknown" })
+    isDisconnected ? "Connection error" : relativeAge(glucose.mills, { now, fallback: "Unknown" })
   );
   const statusTooltip = $derived(
-    `Last reading: ${relativeAge(lastUpdated, { now, fallback: "Unknown" })}`
+    `Last reading: ${relativeAge(glucose.mills, { now, fallback: "Unknown" })}`
   );
 
   // Handle scroll events
@@ -115,18 +115,16 @@
         size="xs"
       />
 
-      <!-- Direction arrow and delta. Hidden while stale: the trend describes a
-           reading that is no longer current. -->
-      {#if value !== null && !isStale}
+      {#if trend}
         <div class="flex flex-col items-center text-xs">
-          <span class={deltaColorClass(direction)}>
-            {#if direction !== null}
-              {@const Icon = getDirectionInfo(direction).icon}
+          <span class={deltaColorClass(trend.direction)}>
+            {#if trend.direction !== null}
+              {@const Icon = getDirectionInfo(trend.direction).icon}
               <Icon class="w-4 h-4" />
             {/if}
           </span>
           <span class="text-muted-foreground">
-            {formatGlucoseDelta(glucose.bgDelta, units)}
+            {formatGlucoseDelta(trend.change, units)}
           </span>
         </div>
       {/if}

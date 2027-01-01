@@ -1,8 +1,10 @@
 import { redirect } from "@sveltejs/kit";
 import type { LayoutServerLoad } from "./$types";
+import { satisfiesScope } from "#lib/authorization/scopes.js";
 import { checkOnboarding } from "#lib/server/onboarding-check.js";
 import { startPageOpening } from "#lib/server/page-opening.js";
 import { readReportTimeZone } from "#lib/server/patient-timezone.js";
+import { requestPage } from "#lib/server/request-sign-in.js";
 import { getRequestStatus } from "#lib/server/request-status.js";
 import { SHELL_DATA_KEY } from "#lib/constants/shell-data.js";
 import { SHARE_UNAVAILABLE_PATH } from "#lib/share-host.js";
@@ -13,22 +15,6 @@ import { autoLoginEndpoint, autoLoginRedirect } from "#lib/server/auto-login.js"
 import { refuseExpiredGuestLink } from "#lib/navigation/guest-link-expired.js";
 import { PILL_ROWS_COOKIE, parsePillRows } from "#lib/components/status-pills/pill-rows.js";
 import { SIDEBAR_COOKIE_NAME } from "#lib/components/ui/sidebar/constants.js";
-
-/** Permissions that grant read access to glucose data (mirrors API's CanRead + OAuth scopes). */
-const GLUCOSE_READ_PERMISSIONS = [
-  "*",
-  "api:*",
-  "api:*:read",
-  "readable",
-  "glucose.read",
-  "glucose.readwrite",
-  "health.read",
-  "health.readwrite",
-];
-
-function hasGlucoseReadPermission(permissions: string[]): boolean {
-  return permissions.some((p) => GLUCOSE_READ_PERMISSIONS.includes(p));
-}
 
 /** A failed read hides the banner: it is a nudge, and must not take the shell down with it. */
 async function readShowBackupSignInPrompt(apiClient: App.Locals["apiClient"]): Promise<boolean> {
@@ -97,6 +83,7 @@ export const load: LayoutServerLoad = async ({
   route,
   params,
   isDataRequest,
+  request,
 }) => {
   depends(SHELL_DATA_KEY);
 
@@ -205,7 +192,8 @@ export const load: LayoutServerLoad = async ({
   if (!locals.isAuthenticated || !locals.user) {
     if (!publicViewAllowed) {
       if (locals.guestLinkExpired) refuseExpiredGuestLink();
-      const returnUrl = pathname + search;
+      const page = { url: { pathname, search }, request, isDataRequest, isRemoteRequest: false };
+      const returnUrl = requestPage(page) ?? pathname + search;
       const endpoint = autoLoginEndpoint(status, locals.isShareHost);
       throw redirect(
         303,
@@ -226,7 +214,7 @@ export const load: LayoutServerLoad = async ({
   const canViewRealtimeData = tenantless
     ? false
     : locals.isAuthenticated
-      ? hasGlucoseReadPermission(locals.effectivePermissions ?? [])
+      ? satisfiesScope(locals.effectivePermissions ?? [], "glucose.read")
       : publicViewAllowed;
 
   const isDemo = status?.isDemo ?? false;

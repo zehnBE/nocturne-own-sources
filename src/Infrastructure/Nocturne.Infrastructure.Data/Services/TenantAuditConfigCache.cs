@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Nocturne.Core.Contracts.Audit;
+using Nocturne.Infrastructure.Shared.Caching;
 
 namespace Nocturne.Infrastructure.Data.Services;
 
@@ -11,10 +12,10 @@ namespace Nocturne.Infrastructure.Data.Services;
 public sealed class TenantAuditConfigCache : ITenantAuditConfigCache
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
-    private static readonly TenantAuditConfig DefaultConfig = new(ReadAuditEnabled: false, ReadAuditRetentionDays: null, MutationAuditRetentionDays: null);
 
     private readonly IDbContextFactory<NocturneDbContext> _contextFactory;
     private readonly ConcurrentDictionary<Guid, (TenantAuditConfig Config, DateTime CachedAt)> _cache = new();
+    private readonly CacheLoads<Guid> _loads = new();
 
     /// <inheritdoc />
     public TenantAuditConfigCache(IDbContextFactory<NocturneDbContext> contextFactory)
@@ -30,22 +31,26 @@ public sealed class TenantAuditConfigCache : ITenantAuditConfigCache
             return entry.Config;
         }
 
-        await using var context = await _contextFactory.CreateDbContextAsync(ct);
-        var entity = await context.TenantAuditConfig
-            .AsNoTracking()
-            .FirstOrDefaultAsync(c => c.TenantId == tenantId, ct);
+        return await _loads.RunAsync(tenantId, async load =>
+        {
+            await using var context = await _contextFactory.CreateDbContextAsync(ct);
+            var entity = await context.TenantAuditConfig
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.TenantId == tenantId, ct);
 
-        var config = entity is not null
-            ? new TenantAuditConfig(entity.ReadAuditEnabled, entity.ReadAuditRetentionDays, entity.MutationAuditRetentionDays)
-            : DefaultConfig;
+            var config = entity is not null
+                ? new TenantAuditConfig(entity.ReadAuditEnabled, entity.ReadAuditRetentionDays, entity.MutationAuditRetentionDays)
+                : TenantAuditConfig.Unset;
 
-        _cache[tenantId] = (config, DateTime.UtcNow);
-        return config;
+            load.StoreUnlessCleared(() => _cache[tenantId] = (config, DateTime.UtcNow));
+            return config;
+        });
     }
 
     /// <inheritdoc />
     public void Invalidate(Guid tenantId)
     {
+        _loads.Clear(tenantId);
         _cache.TryRemove(tenantId, out _);
     }
 }

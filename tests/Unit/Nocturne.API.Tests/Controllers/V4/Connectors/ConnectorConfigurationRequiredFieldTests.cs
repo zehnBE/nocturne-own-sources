@@ -13,6 +13,7 @@ using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Connectors.Dexcom.Configurations;
 using Nocturne.Connectors.Nightscout.Configurations;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
@@ -116,7 +117,10 @@ public class ConnectorConfigurationRequiredFieldTests : IDisposable
         new MarkingSecrets(),
         Mock.Of<ISignalRBroadcastService>(),
         new TestAuditActor(),
+        Mock.Of<ITenantAccessor>(),
         new ConfigurationBuilder().AddInMemoryCollection(settings).Build(),
+        FixedOnlySite.Yes,
+        NoPrivateOrigins.Instance,
         Mock.Of<IHostEnvironment>(),
         [],
         TimeProvider.System,
@@ -139,6 +143,6 @@ public class ConnectorConfigurationRequiredFieldTests : IDisposable
         {
             ControllerContext = new ControllerContext { HttpContext = httpContext },
             ProblemDetailsFactory = new EchoingProblemDetailsFactory(),
-        }.SaveConfiguration(connector, JsonDocument.Parse(configuration), default);
+        }.SaveConfiguration(connector, JsonDocument.Parse(configuration), approvedOrigins: null, default);
     }
 }

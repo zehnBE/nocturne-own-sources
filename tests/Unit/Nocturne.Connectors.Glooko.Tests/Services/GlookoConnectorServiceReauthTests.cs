@@ -74,6 +74,7 @@ public class GlookoConnectorServiceReauthTests
     [Theory]
     [InlineData(ConnectorSyncReason.SignInAccountLocked)]
     [InlineData(ConnectorSyncReason.GlookoOtherPatient)]
+    [InlineData(ConnectorSyncReason.GlookoTwoFactorRequired)]
     public async Task SyncDataAsync_WhenTheReauthenticationIsRefused_FailsWithTheSignInReason(ConnectorSyncReason refusal)
     {
         var tokenProvider = new SwitchingGlookoTokenProvider([OldCode], reauthRefusal: refusal);
@@ -190,6 +191,8 @@ public class GlookoConnectorServiceReauthTests
     /// </summary>
     [Theory]
     [InlineData(true, ExpiredSessionAnswer.SignInPage)]
+    [InlineData(true, ExpiredSessionAnswer.SignInPageWithMark)]
+    [InlineData(true, ExpiredSessionAnswer.SignInPageWithoutType)]
     [InlineData(true, ExpiredSessionAnswer.Unauthorized)]
     [InlineData(false, ExpiredSessionAnswer.SignInPage)]
     [InlineData(false, ExpiredSessionAnswer.Unauthorized)]

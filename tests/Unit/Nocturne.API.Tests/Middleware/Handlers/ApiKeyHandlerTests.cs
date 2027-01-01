@@ -14,6 +14,7 @@ using Nocturne.API.Middleware.Handlers;
 using Nocturne.API.Services.Auth;
 using Nocturne.API.Services.NotificationTemplates;
 using Nocturne.API.Services.Notifications;
+using Nocturne.API.Tests.Services.Notifications;
 using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Contracts.Multitenancy;
@@ -604,7 +605,11 @@ public class ApiKeyHandlerTests : IDisposable
                 {
                     created = new InAppNotificationDto
                     {
-                        Type = type.ToWireString(), Title = title, Subtitle = subtitle, Category = category!.Value, Urgency = urgency!.Value,
+                        Type = type.ToWireString(),
+                        Title = title,
+                        Subtitle = subtitle,
+                        Category = category!.Value,
+                        Urgency = urgency!.Value,
                     };
                     nudged.TrySetResult();
                 })
@@ -622,12 +627,12 @@ public class ApiKeyHandlerTests : IDisposable
         mockNotificationService.Verify(s => s.CreateNotificationAsync(
             _subjectId.ToString(),
             InAppNotificationType.ApiKeyRotation,
-            "Rotate your API key",
+            NotificationLabel.RotateApiKey.ToWireString(),
             NotificationCategory.ActionRequired,
             NotificationUrgency.Info,
             "key",
             "api-key-handler",
-            "Your API key has full access. Create per-device keys with least privilege.",
+            NotificationLabel.RotateApiKeySubtitle.ToWireString(),
             grantId.ToString(),
             It.Is<List<NotificationActionDto>>(a => a.Count == 1 && a[0].ActionId == "manage-keys" && a[0].Label == NotificationLabel.ManageKeys.ToWireString()),
             It.IsAny<ResolutionConditions?>(),
@@ -637,7 +642,8 @@ public class ApiKeyHandlerTests : IDisposable
 
         var template = new NotificationTemplateRegistry().AddBuiltInTemplates().GetStoredTemplate(created!.Type);
         Assert.True(template!.MirroredToDevices);
-        Assert.True(DeviceNotificationMirror.Qualifies(created, template.MirroredToDevices));
+        var onDevice = await DeviceText.New().WordAsync(created, CancellationToken.None);
+        Assert.True(DeviceNotificationMirror.Qualifies(onDevice, template.MirroredToDevices));
     }
 
     [Fact]

@@ -21,7 +21,9 @@
   import SystemEventMarkers from "./markers/SystemEventMarkers.svelte";
   import TrackerMarkers from "./markers/TrackerMarkers.svelte";
   import BasalInjectionMarkers from "./markers/BasalInjectionMarkers.svelte";
+  import type { MarkerClick } from "./marker-click.js";
   import BgCheckMarkers from "./markers/BgCheckMarkers.svelte";
+  import NoteMarkers from "./markers/NoteMarkers.svelte";
   import FluidMarkers from "./markers/FluidMarkers.svelte";
   import { createLegendState } from "./legend-state.svelte.js";
   import { BasalDeliveryOrigin, LineColorMode, PredictionDisplayMode } from "./enums.js";
@@ -67,8 +69,10 @@
     onDrawn?: () => void;
     plotWidth?: number;
     plotHeight?: number;
+    /** The box `onGlucosePlot` measures from. */
+    plotElement?: HTMLElement;
     inspection?: ChartInspector;
-    onMarkerClick?: (treatmentId: string) => void;
+    onMarkerClick?: MarkerClick;
     timeHref?: (time: Date | undefined) => string;
     /** Shown in the plot's box until it is drawn. */
     placeholder?: Snippet;
@@ -105,6 +109,7 @@
     onDrawn,
     plotWidth = $bindable(0),
     plotHeight = $bindable(0),
+    plotElement = $bindable(),
     inspection,
     onMarkerClick,
     timeHref,
@@ -168,6 +173,7 @@
 <div
   class={["relative", heightClass]}
   data-testid="glucose-plot"
+  bind:this={plotElement}
   bind:clientWidth={plotWidth}
   bind:clientHeight={plotHeight}
 >
@@ -207,7 +213,8 @@
             <PredictionTrack markStyle="dots" dotRadius={forecastDotRadius(plotWidth, focusMs)} />
             <IobCobTrack variant="nightscout" {onMarkerClick} />
             <DeviceEventMarkers {onMarkerClick} />
-            <BgCheckMarkers />
+            <BgCheckMarkers {onMarkerClick} />
+            <NoteMarkers {onMarkerClick} />
             <ChartHighlight />
           {:else}
             <!-- The tracks keep their order whatever the step: a later one draws over an earlier. -->
@@ -233,9 +240,10 @@
               <DeviceEventMarkers {onMarkerClick} />
               <SystemEventMarkers />
               <TrackerMarkers />
-              <BasalInjectionMarkers />
-              <BgCheckMarkers />
+              <BasalInjectionMarkers {onMarkerClick} />
+              <BgCheckMarkers {onMarkerClick} />
               <FluidMarkers />
+              <NoteMarkers {onMarkerClick} />
               <ChartHighlight />
             {/if}
           {/if}

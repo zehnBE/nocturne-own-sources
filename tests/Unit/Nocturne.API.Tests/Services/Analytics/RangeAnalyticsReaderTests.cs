@@ -53,7 +53,7 @@ public class RangeAnalyticsReaderTests
             _injections.Object,
             _stateSpans.Object,
             _pumpSnapshots.Object,
-            _schedule.Object,
+            _schedule.Object, ExtendedBolusSchedules.Of(_schedule.Object),
             statistics,
             new CategoryReadContext(),
             TimeProvider.System);
@@ -363,6 +363,11 @@ public class RangeAnalyticsReaderTests
     public async Task ReadAsync_ForAPumpThatRecordsNoTemps_CountsTheScheduleOverTheWindowOnly()
     {
         SetupFlatSchedule(0.5);
+        _carbs
+            .Setup(r => r.GetAsync(
+                It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(),
+                It.IsAny<bool>(), It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new CarbIntake { Timestamp = Start.AddHours(12), Carbs = 20 }]);
 
         var statistics = (await _insulinDelivery.ReadAsync(Start, End, CancellationToken.None)).Statistics;
 

@@ -15,18 +15,17 @@ internal static partial class DecomposedRows
     /// <summary>The columns that name a row or stamp its write.</summary>
     private static readonly HashSet<string> Unnormalised = ["id", "tenant_id", "created_at", "updated_at", "modified_at"];
 
+    /// <summary>The times of a write that also say something of the row, so only whether they are set is compared.</summary>
+    private static readonly HashSet<string> Marks = ["deleted_at", "unexplained_since"];
+
     /// <summary>
     /// What a row a user deleted is read by: the identity it holds against a re-upload.
     /// </summary>
     private static readonly HashSet<string> DeletedRowKeys =
         ["legacy_id", "original_id", "data_source", "sync_identifier", "deleted_at", "deleted_by_user"];
 
-    public static async Task TruncateAsync(NpgsqlConnection conn, IEnumerable<string> tables)
-    {
-        await using var truncate = conn.CreateCommand();
-        truncate.CommandText = $"TRUNCATE TABLE {string.Join(", ", tables)}, linked_records CASCADE";
-        await truncate.ExecuteNonQueryAsync();
-    }
+    public static Task TruncateAsync(NpgsqlConnection conn, IEnumerable<string> tables) =>
+        TableCleanup.EmptyAsync(conn, [.. tables, "linked_records"]);
 
     /// <summary>
     /// The tenant's rows of each table: the live ones and the ones a user deleted. A row the system
@@ -59,8 +58,7 @@ internal static partial class DecomposedRows
     /// <summary>
     /// Names every row by <paramref name="nameOf"/>, and each correlation id by the least name among
     /// the rows carrying it, then replaces every id in every value with its name. Unnormalised and
-    /// <c>sys_</c> columns are dropped, a deletion stamp reads only as deleted, and a deleted row reads
-    /// only by the identity it holds.
+    /// <c>sys_</c> columns are dropped, and a deleted row reads only by the identity it holds.
     /// </summary>
     /// <param name="nameOf">The name of a row of a table, from what it describes; rows named after
     /// others' names come later in <paramref name="order"/> and may read them through the renamer.</param>
@@ -97,9 +95,7 @@ internal static partial class DecomposedRows
                     .Where(p => !Unnormalised.Contains(p.Key) && !p.Key.StartsWith("sys_", StringComparison.Ordinal)
                         && (row["deleted_at"] is null || DeletedRowKeys.Contains(p.Key)))
                     .OrderBy(p => p.Key, StringComparer.Ordinal)
-                    .Select(p => KeyValuePair.Create(p.Key, p.Key == "deleted_at"
-                        ? (p.Value is null ? null : JsonValue.Create("deleted"))
-                        : Renamed(p.Value)))).ToJsonString())
+                    .Select(p => KeyValuePair.Create(p.Key, Compared(p.Key, p.Value, Renamed)))).ToJsonString())
                 .Order(StringComparer.Ordinal)
                 .ToList());
 
@@ -114,6 +110,10 @@ internal static partial class DecomposedRows
             _ => node?.DeepClone(),
         };
     }
+
+    /// <summary>What two runs compare of a column: whether it is set for one of <see cref="Marks"/>, else its value.</summary>
+    public static JsonNode? Compared(string column, JsonNode? value, Func<JsonNode?, JsonNode?> renamed) =>
+        !Marks.Contains(column) ? renamed(value) : value is null ? null : JsonValue.Create("set");
 
     /// <summary>Each table whose rows differ, with the rows missing from <paramref name="got"/> and the extra ones; empty when none differ.</summary>
     public static string Differences(

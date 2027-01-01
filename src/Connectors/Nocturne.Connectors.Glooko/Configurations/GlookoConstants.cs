@@ -1,4 +1,6 @@
+using System.Net;
 using Nocturne.Connectors.Core.Constants;
+using Nocturne.Connectors.Core.Models;
 
 namespace Nocturne.Connectors.Glooko.Configurations;
 
@@ -48,6 +50,12 @@ public static class GlookoConstants
     ///     breaker that guards the regional sign-ins.
     /// </summary>
     public static readonly TimeSpan RegionLookupTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    ///     What Glooko answers a request made with a session when it limits the rate. The sign-in itself gets it for
+    ///     right credentials too, so there it names no limit.
+    /// </summary>
+    public const HttpStatusCode RateLimitStatus = HttpStatusCode.UnprocessableEntity;
 
     /// <summary>
     ///     The region of each host prefix the lookup answers with. The lookup names
@@ -262,10 +270,22 @@ public static class GlookoConstants
     public const string Ssv2InitialLastUpdatedAt = "1970-01-01T00:00:00.000Z";
 
     /// <summary>
-    ///     The cursor up to which the carbs of the SSV2 extended boluses are stored. Their insulin has the cursor under
-    ///     <see cref="Ssv2ExtendedBolusesPath"/>.
+    ///     The SSV2 feeds whose records are stored as more than one type, or that share a read with one. The cursor that
+    ///     an earlier version kept under the path of such a feed also moved while a type was switched off, so it is not
+    ///     used.
     /// </summary>
-    public const string Ssv2ExtendedCarbsCursorKey = "extended-bolus-carbs";
+    private static readonly HashSet<string> Ssv2SharedFeeds = new(StringComparer.Ordinal)
+    {
+        NormalBolusesPath, ScheduledBasalsPath, TemporaryBasalsPath, SuspendBasalsPath, MeterReadingsPath, FoodsPath,
+        Ssv2InjectionBolusesPath, Ssv2InjectionBasalsPath, Ssv2InsulinEventsPath, Ssv2ExtendedBolusesPath,
+    };
+
+    /// <summary>
+    ///     Where the cursor is kept up to which the records of an SSV2 feed are stored as <paramref name="type"/>. Each
+    ///     type of a shared feed has its own, so one that is switched on gets what the feed was read for without it.
+    /// </summary>
+    public static string Ssv2CursorKey(string feed, SyncDataType type) =>
+        Ssv2SharedFeeds.Contains(feed) ? $"{feed}#{type}" : feed;
 
     /// <summary>
     ///     Records requested per SSV2 page. The app uses a few hundred; this bounds memory per call.

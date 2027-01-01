@@ -102,6 +102,15 @@ class MessageTranslator {
       this.socketIOServer.broadcastOverviewUpdate(this.tenantId);
   }
 
+  /**
+   * Called each time the API's alarms start to reach the bridge. Resolves once the missed ones are
+   * sent, which must be before {@link handleRelayState} closes the transports of v3 clients: an
+   * `/alarm` client can share one.
+   */
+  handleAlarmRelay(): Promise<void> {
+    return this.socketIOServer.catchUpAlarms(this.tenantSlug);
+  }
+
   handleStorageCreate(data: unknown): void {
     try {
       const translatedData = this.translateStorageEvent(data);
@@ -132,39 +141,42 @@ class MessageTranslator {
     }
   }
 
-  handleNotificationCreated(data: unknown, subjectId?: string): void {
+  handleNotificationCreated(data: unknown, subjectId?: string, kind?: string): void {
     try {
       this.socketIOServer.broadcastInAppNotification(
         "notificationCreated",
         data,
         this.tenantSlug,
-        subjectId
+        subjectId,
+        kind
       );
     } catch (error) {
       logger.error("Error handling notification created:", error);
     }
   }
 
-  handleNotificationArchived(data: unknown, subjectId?: string): void {
+  handleNotificationArchived(data: unknown, subjectId?: string, kind?: string): void {
     try {
       this.socketIOServer.broadcastInAppNotification(
         "notificationArchived",
         data,
         this.tenantSlug,
-        subjectId
+        subjectId,
+        kind
       );
     } catch (error) {
       logger.error("Error handling notification archived:", error);
     }
   }
 
-  handleNotificationUpdated(data: unknown, subjectId?: string): void {
+  handleNotificationUpdated(data: unknown, subjectId?: string, kind?: string): void {
     try {
       this.socketIOServer.broadcastInAppNotification(
         "notificationUpdated",
         data,
         this.tenantSlug,
-        subjectId
+        subjectId,
+        kind
       );
     } catch (error) {
       logger.error("Error handling notification updated:", error);

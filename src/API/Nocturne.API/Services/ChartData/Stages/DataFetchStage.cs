@@ -52,6 +52,7 @@ internal sealed class DataFetchStage(
     IApsSnapshotRepository apsSnapshotRepository,
     IPumpSnapshotRepository pumpSnapshotRepository,
     IStateSpanRepository stateSpanRepository,
+    IExtendedBolusSchedule extendedBolusSchedule,
     IProfileActivationResolver profileActivationResolver,
     ISystemEventRepository systemEventRepository,
     ITrackerRepository trackerRepository,
@@ -90,13 +91,12 @@ internal sealed class DataFetchStage(
             ct: cancellationToken,
             streams: GlucoseStreams.Canonical);
 
-        var glucoseBeforeTask = sensorGlucoseRepository.GetTrustedAsync(
+        var glucoseBeforeTask = sensorGlucoseRepository.GetLatestUsableAsync(
             from: startTime.ToUtcDateTime().AddMinutes(-GlucoseGaps.LookBackMinutes),
             to: startTime.ToUtcDateTime(),
-            limit: 1,
-            offset: 0,
-            descending: true,
-            ct: cancellationToken);
+            source: null,
+            GlucoseStreams.Canonical,
+            cancellationToken);
 
         var bolusTask = bolusRepository.ReadActingAsync(
             window.InsulinReadStart.ToUtcDateTime(), window.ReadEnd.ToUtcDateTime(), window.TreatmentLimit, descending: true, cancellationToken);
@@ -208,10 +208,11 @@ internal sealed class DataFetchStage(
                 stateSpanRepository, window.TherapyStart, window.OverrideEnd, cancellationToken);
 
             var suspensions = await StatisticsService.ReadPumpSuspensionsAsync(
-                stateSpanRepository, tempBasalRepository, bolusRepository,
+                stateSpanRepository, tempBasalRepository, bolusRepository, pumpSnapshotRepository,
                 window.InsulinReadStart.ToUtcDateTime(), window.ReadEnd.ToUtcDateTime(), cancellationToken);
 
-            var profileSegments = await profileActivationResolver.GetRangeAsync(startTime, endTime, cancellationToken);
+            var profileSegments = await profileActivationResolver.GetRangeAsync(startTime, endTime, cancellationToken)
+                .ToListAsync(cancellationToken);
 
             var systemEventsResult = await systemEventRepository.GetSystemEventsAsync(
                 eventType: null,
@@ -276,15 +277,17 @@ internal sealed class DataFetchStage(
             sensorGlucoseTask, glucoseBeforeTask, bolusTask, carbIntakeTask, bgCheckTask, deviceEventTask,
             basalInjectionTask, tempBasalTask, apsSnapshotTask, pumpIobTask, latestPumpSnapshotTask, sleepSessionTask, scopedTask);
 
-        var canonicalGlucose = (await sensorGlucoseTask).ToLookup(r => r.IsTrusted());
-        var sensorGlucoseList = canonicalGlucose[true].ToList();
-        var glucoseBefore = (await glucoseBeforeTask).FirstOrDefault();
-        var bolusList = (await bolusTask).ToList();
+        var canonicalGlucose = (await sensorGlucoseTask).ToList();
+        var sensorGlucoseList = canonicalGlucose.Where(r => r.HasUsableValue()).ToList();
+        var glucoseBefore = await glucoseBeforeTask;
         var carbIntakeList = (await carbIntakeTask).ToList();
         var bgCheckList = (await bgCheckTask).ToList();
         var deviceEventList = (await deviceEventTask).ToList();
         var basalInjectionList = (await basalInjectionTask).ToList();
-        var tempBasalList = (await tempBasalTask).ToList();
+        var copies = await ExtendedBolusCopies.ReadAsync(
+            await tempBasalTask, bolusRepository, extendedBolusSchedule, null, window.ReadEnd.ToUtcDateTime(), cancellationToken);
+        var tempBasalList = copies.TempBasals;
+        var bolusList = copies.Split(await bolusTask);
         var apsSnapshotList = await apsSnapshotTask;
         var sleepSessionList = (await sleepSessionTask).ToList();
         var scopedReads = await scopedTask;
@@ -318,7 +321,7 @@ internal sealed class DataFetchStage(
         return scopedReads with
         {
             SensorGlucoseList = sensorGlucoseList,
-            InvalidSensorGlucoseList = [.. canonicalGlucose[false]],
+            InvalidSensorGlucoseList = [.. canonicalGlucose.Where(r => !r.IsTrusted() && GlucoseStatistics.IsReading(r.Mgdl))],
             SensorGlucoseBefore = glucoseBefore,
             BolusList = bolusList,
             DisplayBoluses = displayBoluses,

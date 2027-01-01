@@ -4,7 +4,8 @@
 // redirect and login is CAPTCHA-gated, so a plain web flow cannot receive the auth code.
 // This app opens the CareLink login in its own webview, lets the user solve the captcha,
 // intercepts the custom-scheme redirect via on_navigation, and relays the captured code
-// to the Nocturne server, which owns the PKCE exchange and stores the connector secrets.
+// to the Nocturne server, which owns the PKCE exchange and stores the connector secrets once the
+// user confirms the account.
 //
 // The app authenticates to Nocturne with a short-lived link code minted by the web UI
 // (nocturne-connect://link?server=…&token=…), either pasted in or opened from the browser through
@@ -16,6 +17,7 @@
 mod alert_actuation;
 mod app_dir;
 mod auth;
+mod carelink_flow;
 mod client_devices;
 mod device_capabilities;
 mod glucose_file;
@@ -51,7 +53,7 @@ type SessionState = Mutex<Session>;
 
 /// Error shape returned to the frontend; `status` carries the upstream HTTP status when the
 /// failure came from the Nocturne API (401 ⇒ the link code expired).
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CommandError {
     status: Option<u16>,
@@ -87,14 +89,6 @@ struct LinkInfo {
 struct StartResponse {
     authorize_url: Option<String>,
     state: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CompleteResponse {
-    success: bool,
-    username: Option<String>,
-    country: Option<String>,
 }
 
 fn http_client() -> CommandResult<reqwest::Client> {
@@ -200,15 +194,16 @@ async fn start_connect(region: String, app: tauri::AppHandle) -> CommandResult<(
         }
     };
 
-    let response = http_client()?
-        .post(format!(
-            "{server_url}/api/v4/connectors/carelink/connect/start"
-        ))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({ "server": region }))
-        .send()
-        .await
-        .map_err(|e| CommandError::new(format!("Could not reach {server_url}: {e}")))?;
+    let response = crate::http::send(
+        http_client()?
+            .post(format!(
+                "{server_url}/api/v4/connectors/carelink/connect/start"
+            ))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "server": region })),
+    )
+    .await
+    .map_err(|e| CommandError::new(format!("Could not reach {server_url}: {e}")))?;
 
     let status = response.status().as_u16();
     if !response.status().is_success() {
@@ -276,48 +271,23 @@ async fn start_connect(region: String, app: tauri::AppHandle) -> CommandResult<(
     Ok(())
 }
 
-/// Relays the captured code to the server, which exchanges it (PKCE) and stores the
-/// connector secrets for the linked tenant.
+/// Relays the captured code to the server (`carelink_flow::complete`).
 #[tauri::command]
-async fn complete_connect(code: String, app: tauri::AppHandle) -> CommandResult<CompleteResponse> {
-    let (server_url, token, flow_state) = {
-        let session = app.state::<SessionState>();
-        let session = session.lock().unwrap();
-        match (&session.server_url, &session.token, &session.flow_state) {
-            (Some(s), Some(t), Some(f)) => (s.clone(), t.clone(), f.clone()),
-            _ => return Err(CommandError::new("No sign-in in progress.")),
-        }
-    };
+async fn complete_connect(
+    code: String,
+    app: tauri::AppHandle,
+) -> CommandResult<carelink_flow::CompleteResponse> {
+    carelink_flow::complete(&app.state::<SessionState>(), code).await
+}
 
-    let response = http_client()?
-        .post(format!(
-            "{server_url}/api/v4/connectors/carelink/connect/complete"
-        ))
-        .bearer_auth(&token)
-        .json(&serde_json::json!({ "code": code, "state": flow_state }))
-        .send()
-        .await
-        .map_err(|e| CommandError::new(format!("Could not reach {server_url}: {e}")))?;
-
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
-        return Err(CommandError::http(
-            status,
-            format!("The server rejected the sign-in (HTTP {status})."),
-        ));
-    }
-
-    let body: CompleteResponse = response
-        .json()
-        .await
-        .map_err(|e| CommandError::new(format!("Unexpected response from the server: {e}")))?;
-
-    {
-        let session = app.state::<SessionState>();
-        session.lock().unwrap().flow_state = None;
-    }
-
-    Ok(body)
+/// Relays whether the linked site uses the account that signed in (`carelink_flow::confirm`).
+#[tauri::command]
+async fn confirm_connect(
+    use_account: bool,
+    username: Option<String>,
+    app: tauri::AppHandle,
+) -> CommandResult<carelink_flow::ConfirmResponse> {
+    carelink_flow::confirm(&app.state::<SessionState>(), use_account, username).await
 }
 
 /// Closes the login webview if it is open (user cancelled).
@@ -356,10 +326,12 @@ async fn companion_link_start(
         };
         match auth::await_authorization(&client, pending).await {
             Ok(()) => {
+                remove_glucose_file();
                 // Fresh credentials were just stored (this is the only path that writes them, so
                 // it also covers a relink without a prior unlink): reset the actuation loop's
                 // registration and wake it out of any backoff.
                 alert_actuation::on_link(&app);
+                announce_link_change(&app);
                 let _ = app.emit("companion-linked", ());
                 // Populate the taskbar/widget now rather than waiting for the next poll tick.
                 poll_glucose(&client, &app).await;
@@ -397,18 +369,45 @@ fn companion_link_status() -> LinkStatus {
 
 #[tauri::command]
 fn companion_unlink(app: tauri::AppHandle) -> CommandResult<()> {
-    auth::clear().map_err(CommandError::new)?;
-    // Unlink definitively withdraws every device actuation: flashes stop and the tray repaints now;
+    let ended = auth::clear().map_err(CommandError::new)?;
+    remove_glucose_file();
+    // Unlink definitively withdraws every device actuation: flashes stop and the tray clears now;
     // the actuation loop drops its state and registration on its next pass.
     alert_actuation::on_unlink(&app);
+    announce_link_change(&app);
+    // This runs on the main thread, so the request goes elsewhere.
+    if let Some(ended) = ended {
+        tauri::async_runtime::spawn(async move {
+            match http_client() {
+                Ok(client) => ended.revoke(&client).await,
+                Err(e) => eprintln!("unlink: could not revoke the refresh token: {}", e.message),
+            }
+        });
+    }
     Ok(())
 }
 
-/// The latest reading from the last-written glucose file, for the readout to show on load. Live
-/// updates arrive via the `glucose-updated` event; this is the initial value.
+/// Removes the last summary of a link that ended or was replaced, once its credential is gone. The
+/// taskbar reads that file too.
+fn remove_glucose_file() {
+    if let Err(e) = glucose_file::remove(&glucose_file::glucose_file_path()) {
+        eprintln!("could not remove the last glucose summary: {e}");
+    }
+}
+
+/// Tells the windows that the reading and the server address they hold are of a link that ended or was
+/// replaced.
+fn announce_link_change(app: &tauri::AppHandle) {
+    let _ = app.emit("companion-link-changed", ());
+}
+
+/// The latest reading from the last-written glucose file, for the readout to show on load, or none
+/// while unlinked: the Windows widget can write the same file. Live updates arrive via the
+/// `glucose-updated` event; this is the initial value.
 #[tauri::command]
 fn get_current_glucose() -> Option<glucose_poll::CurrentBg> {
-    glucose_poll::read_current_from_file()
+    let current = glucose_poll::read_current_from_file();
+    current.filter(|_| auth::is_linked())
 }
 
 // ── Floating clock ────────────────────────────────────────────────────────────────
@@ -489,12 +488,13 @@ async fn list_clock_faces() -> CommandResult<Vec<ClockFaceSummary>> {
     let (server, token) = auth::get_valid_token(&client)
         .await
         .map_err(|e| CommandError::new(e.to_string()))?;
-    let resp = client
-        .get(format!("{server}/api/v4/clockfaces"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| CommandError::new(format!("Could not reach {server}: {e}")))?;
+    let resp = crate::http::send(
+        client
+            .get(format!("{server}/api/v4/clockfaces"))
+            .bearer_auth(&token),
+    )
+    .await
+    .map_err(|e| CommandError::new(format!("Could not reach {server}: {e}")))?;
 
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
@@ -553,21 +553,48 @@ fn set_device_capabilities(
 }
 
 /// One poll cycle: refresh the token, write glucose.json, emit `glucose-updated`. Best-effort —
-/// a token-refresh or fetch failure is logged and skipped, never fatal.
+/// a token-refresh or fetch failure is logged and skipped, never fatal, and the reading on the tray
+/// goes on getting older.
 async fn poll_glucose(client: &reqwest::Client, app: &tauri::AppHandle) {
+    // Read before the token: a new link in between makes this poll a stray one, never the reverse.
+    let link = auth::link_id();
+    let still_linked = || link.is_some() && auth::link_id() == link;
+    let refresh_tooltip = || {
+        tray::show_while_linked(
+            still_linked,
+            || tray::refresh_tooltip(app),
+            || tray::update_tray(app, None),
+        )
+    };
     let (server, token) = match auth::get_valid_token(client).await {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("glucose poller: {e}");
+            if matches!(e, auth::TokenError::NotLinked(_)) {
+                tray::update_tray(app, None);
+            } else {
+                refresh_tooltip();
+            }
             return;
         }
     };
-    match glucose_poll::poll_once(client, &server, &token).await {
-        Ok(current) => {
-            tray::update_tray(app, current.as_ref());
-            let _ = app.emit("glucose-updated", &current);
+    let file = glucose_file::glucose_file_path();
+    match glucose_poll::poll_once(client, &server, &token, &file, still_linked).await {
+        Ok(current) => tray::show_while_linked(
+            still_linked,
+            || {
+                tray::update_tray(app, current.as_ref());
+                let _ = app.emit("glucose-updated", &current);
+            },
+            || {
+                tray::update_tray(app, None);
+                announce_link_change(app);
+            },
+        ),
+        Err(e) => {
+            eprintln!("glucose poller: {e}");
+            refresh_tooltip();
         }
-        Err(e) => eprintln!("glucose poller: {e}"),
     }
 }
 
@@ -717,6 +744,7 @@ fn main() {
             discard_pending_link,
             start_connect,
             complete_connect,
+            confirm_connect,
             cancel_login,
             companion_link_start,
             companion_is_linked,

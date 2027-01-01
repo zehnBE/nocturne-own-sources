@@ -231,7 +231,7 @@ function propertyLabels(): Record<ConnectorPropertyKeyName, PropertyLabels> {
     UseSsv2Sync: {
       label: "Use Granular Sync (Experimental)",
       description:
-        "Sync each kind of data from its own Glooko feed, resuming where the last sync stopped instead of re-reading a date window. Imports pen injections, app-logged doses, extended boluses and more. It also imports daily steps and resting heart rate. If another source sends steps too, the same steps count two times. To stop the steps and heart rate from Glooko, turn off Sync activity. This also stops exercise and weight. Replaces the V3 API setting when on.",
+        "Sync each kind of data from its own Glooko feed, resuming where the last sync stopped instead of re-reading a date window. Imports pen injections, app-logged doses, extended boluses and more. It also imports daily steps and resting heart rate. Replaces the V3 API setting when on.",
     },
     V3IncludeCgmBackfill: {
       label: "Include CGM backfill",
@@ -337,7 +337,7 @@ function connectorPropertyLabels(
         PatientUsername: {
           label: "Patient username (optional)",
           description:
-            "Keep this empty if the account follows only one person. If the account follows more than one person, enter the email address of the person whose data you want.",
+            "Keep this empty if the account follows only one person. If the account follows more than one person, select Show people and choose one, or enter the email address of the person.",
         },
         Server: {
           description:
@@ -353,7 +353,15 @@ function connectorPropertyLabels(
         PatientId: {
           label: "Patient ID (optional)",
           description:
-            "Keep this empty if the account follows only one person. If the account follows more than one person, enter the LibreLinkUp ID of the person whose data you want.",
+            "Keep this empty if the account can see the data of only one person. If it can see the data of more than one person, select Show people and choose the person whose data you want. You can also enter the full name of the person, as LibreLinkUp shows it.",
+        },
+      };
+    case "carelink":
+      return {
+        PatientId: {
+          label: "Patient ID (optional)",
+          description:
+            "Keep this empty if the account can see the data of only one person. If it can see the data of more than one person, enter the CareLink username of the person whose data you want. That person can give you the username.",
         },
       };
     case "mylife":
@@ -362,6 +370,21 @@ function connectorPropertyLabels(
           label: "Patient ID (optional)",
           description:
             "Keep this empty if the account shows only one person. If the account shows more than one person, enter the email address or the mylife patient ID of the person whose data you want.",
+        },
+      };
+    case "nightscout":
+      return {
+        ApiSecret: {
+          description:
+            "The API_SECRET of the site. Nightscout gives the configuration of AAPS 4 only to an access token. To see it, keep the API secret here and add ?token= and the access token to the URL.",
+        },
+      };
+    case "twiist":
+      return {
+        PatientId: {
+          label: "Patient ID (optional)",
+          description:
+            "Keep this empty if the account follows only one person. If the account follows more than one person, enter the Twiist patient ID of the person whose data you want.",
         },
       };
     default:

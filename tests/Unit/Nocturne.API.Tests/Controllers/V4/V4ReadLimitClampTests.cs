@@ -1,3 +1,4 @@
+using Nocturne.API.Services.V4;
 using Nocturne.API.Tests.Infrastructure;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -24,6 +25,7 @@ using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Contracts.Sleep;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
+using Nocturne.Infrastructure.Data.Abstractions;
 using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -252,7 +254,10 @@ public class V4ReadLimitClampTests
             TempBasalTestDeps.NoReresolution(),
             Mock.Of<Nocturne.API.Services.V4.ILoopClosedLoopStamper>(),
             Mock.Of<IRawMmolProfileDetector>(),
-            Mock.Of<IProfileMoveStamper>(), HandEnteredProfileTestDeps.NoOrigins(), Mock.Of<Nocturne.API.Services.Profiles.IHandEnteredProfiles>(), HandEnteredProfileTestDeps.App());
+            Mock.Of<IProfileMoveStamper>(), HandEnteredProfileTestDeps.NoOrigins(), Mock.Of<Nocturne.API.Services.Profiles.IHandEnteredProfiles>(), HandEnteredProfileTestDeps.App())
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
+        };
 
     private static void VerifyTherapySettingsFetched(Mock<ITherapySettingsRepository> repo, int limit, int offset) =>
         repo.Verify(r => r.GetAsync(null, null, null, null, limit, offset, true, It.IsAny<CancellationToken>()), Times.Once);
@@ -525,6 +530,7 @@ public class V4ReadLimitClampTests
         return new(
             new TrackerService(
                 repo.Object,
+                Mock.Of<ITrackerConsumableLock>(),
                 Mock.Of<ISignalRBroadcastService>(),
                 Mock.Of<ITrackerAlertRuleSyncService>(),
                 Mock.Of<IAlertRepository>(),

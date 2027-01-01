@@ -28,7 +28,7 @@ public interface IScheduledJob
     /// The job's row key in <c>job_ledger</c>. Only rows of registered names are claimed, so a row no
     /// deployed version registers stays due and is scanned past on every claim: the change that
     /// removes or renames a job deletes its rows (<c>DELETE FROM job_ledger WHERE job = '...'</c> in a
-    /// migration).
+    /// migration), or gives them the new name when a tenant the job is done for must not run it again.
     /// </summary>
     string Name { get; }
 
@@ -69,6 +69,12 @@ public interface IScheduledJob
     /// tenant's run starts on the next claim, without any reactivation path having to reach the ledger.
     /// </summary>
     bool SkipsInactiveTenants => false;
+
+    /// <summary>
+    /// Whether the job's waiting rows come due when a process starts, for a job that repairs what a version without it
+    /// may have written since its last run.
+    /// </summary>
+    bool IsDueAtStart => false;
 
     /// <summary>Runs the job once for its row.</summary>
     Task<JobOutcome> RunAsync(JobRun run, CancellationToken ct);

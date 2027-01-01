@@ -1,4 +1,5 @@
 using Nocturne.Core.Clinical.LoopAnalysis;
+using Nocturne.Core.Models;
 using Nocturne.Core.Models.LoopAnalysis;
 using Nocturne.Core.Models.V4;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -171,8 +172,8 @@ public class LoopHealthCalculatorTests
 
     [Theory]
     [InlineData(2.43, true)]
-    [InlineData(2.4498, false)]
-    [InlineData(2.45, false)]
+    [InlineData(2.45, true)]
+    [InlineData(2.46, false)]
     public void AnEnactedRateIsTheDeliveredOne_OnlyWithinTheTolerance_TheOriginCorroboratorUses(double enacted, bool setter)
     {
         var from = Day0;
@@ -181,7 +182,7 @@ public class LoopHealthCalculatorTests
             [Cycle(from, rate: enacted, limitReason: Capped)],
             [new(from, to, 2.40, BasalDeliveryOrigin.Algorithm)]);
 
-        TempBasalOriginProvenance.SameRate(enacted, 2.40).Should().Be(setter);
+        PumpStep.Same(enacted, 2.40).Should().Be(setter);
         result.MaxBasal!.CapKnown.Percent.Should().Be(setter ? 100 : 0);
     }
 
@@ -232,6 +233,19 @@ public class LoopHealthCalculatorTests
 
         result.MaxBasal!.CapKnown.Percent.Should().Be(100);
         result.MaxBasal.AtCap.Percent.Should().Be(SlotSummary.Round(150.0 / 56));
+    }
+
+    /// <summary>The cycle at the delivered rate was at its cap; the nearer one, a pump step lower, was not.</summary>
+    [Fact]
+    public void ATempRecordedAfterACycleAStepAway_IsJudgedByTheCycleAtItsRate()
+    {
+        var from = Day0;
+        var to = Day0 + Hour;
+        var result = Calculate(from, to,
+            [Cycle(from, rate: 2.45, limitReason: Capped), Cycle(from + 5 * Minute, rate: 2.40, limitReason: "COB: 0")],
+            [new(from + 4 * Minute, to, 2.45, BasalDeliveryOrigin.Algorithm)]);
+
+        result.MaxBasal!.AtCap.Percent.Should().Be(100);
     }
 
     [Fact]
@@ -814,6 +828,23 @@ public class LoopHealthCalculatorTests
         result.Activity.Pump.Hours[2].Daily!.N.Should().Be(1);
         result.AutomaticBoluses!.PerDay.Hours[2].Value!.Mean.Should().Be(0.5, "one bolus over the two hours 02:00 ran for");
         result.AutomaticBoluses.PerDay.Overall!.Mean.Should().Be(1);
+    }
+
+    /// <summary>The source sends every five minutes, and every minute from local noon of the eleventh day.</summary>
+    [Fact]
+    public void Activity_WhenTheIntervalOfTheSourceChanges_CountsTheCgmActiveInEveryHourWithoutAGap()
+    {
+        var change = Day0 + 10 * 24 * Hour + 12 * Hour;
+        var end = Day0 + 14 * 24 * Hour;
+        IEnumerable<SensorGlucose> Every(int minutes, long from, long to) =>
+            Enumerable.Range(0, (int)((to - from) / (minutes * Minute))).Select(i => from + i * minutes * Minute)
+                .Select(at => new SensorGlucose { Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(at).UtcDateTime, Mgdl = 120 });
+        var readings = Every(5, Day0, change).Concat(Every(1, change, end)).ToList();
+
+        Calculate(Day0, end, glucose: readings).Activity.Cgm!.Hours.Should().OnlyContain(h => h.Percent == 100);
+
+        var hourLost = readings.Where(g => g.Mills <= Day0 + 3 * Hour || g.Mills >= Day0 + 4 * Hour);
+        Calculate(Day0, end, glucose: hourLost).Activity.Cgm!.Hours[3].Percent.Should().BeApproximately(100 - 100.0 * 55 / (14 * 60), 0.1);
     }
 
     [Fact]

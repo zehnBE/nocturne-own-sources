@@ -109,10 +109,6 @@ public class OidcProviderRepository : IOidcProviderRepository
         };
         if (provider.Scopes is not null)
             entity.Scopes = [.. provider.Scopes];
-        if (provider.ClaimMappingsJson is not null)
-            entity.ClaimMappingsJson = provider.ClaimMappingsJson;
-        if (provider.DefaultRoles is not null)
-            entity.DefaultRoles = [.. provider.DefaultRoles];
 
         lease.Context.OidcProviders.Add(entity);
         await SaveAsync(lease.Context, ct);
@@ -131,7 +127,7 @@ public class OidcProviderRepository : IOidcProviderRepository
         entity.ProviderType = edit.ProviderType;
         entity.OAuth2SettingsJson = edit.OAuth2SettingsJson;
         entity.AppleSettingsJson = edit.AppleSettingsJson;
-        entity.IssuerUrl = edit.IssuerUrl;
+        SetIssuer(lease.Context, entity, edit.IssuerUrl);
         entity.ClientId = edit.ClientId;
         if (edit.ClientSecretEncrypted is not null || edit.RemovesClientSecret)
         {
@@ -141,8 +137,6 @@ public class OidcProviderRepository : IOidcProviderRepository
             lease.Context.Entry(entity).Property(p => p.ClientSecretUnreadable).IsModified = true;
         }
         entity.Scopes = [.. edit.Scopes];
-        entity.ClaimMappingsJson = edit.ClaimMappingsJson;
-        entity.DefaultRoles = [.. edit.DefaultRoles];
         entity.IsEnabled = edit.IsEnabled;
         entity.DisplayOrder = edit.DisplayOrder;
         entity.Icon = edit.Icon;
@@ -192,17 +186,16 @@ public class OidcProviderRepository : IOidcProviderRepository
     }
 
     /// <inheritdoc/>
-    public virtual async Task<bool> CacheDiscoveryDocumentAsync(Guid providerId, string documentJson, DateTime cachedAt, CancellationToken ct)
+    public virtual async Task<bool> CacheDiscoveryDocumentAsync(
+        Guid providerId, string issuerUrl, string documentJson, DateTime cachedAt, CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
-        var entity = await lease.Context.OidcProviders.FirstOrDefaultAsync(p => p.Id == providerId, ct);
-        if (entity is null)
-            return false;
-
-        entity.DiscoveryDocumentJson = documentJson;
-        entity.DiscoveryCachedAt = cachedAt;
-        await SaveAsync(lease.Context, ct);
-        return true;
+        return await lease.Context.OidcProviders
+            .Where(p => p.Id == providerId && p.IssuerUrl == issuerUrl)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(p => p.DiscoveryDocumentJson, documentJson)
+                .SetProperty(p => p.DiscoveryCachedAt, cachedAt)
+                .SetProperty(p => p.UpdatedAt, cachedAt), ct) > 0;
     }
 
     /// <inheritdoc/>
@@ -278,14 +271,12 @@ public class OidcProviderRepository : IOidcProviderRepository
                     target.Name = NocturneRelayName;
                     target.ProviderType = OidcProvider.NocturneRelayType;
                     target.OAuth2SettingsJson = null;
-                    target.IssuerUrl = stored;
+                    SetIssuer(db, target, stored);
                     if (clientId is not null)
                         target.ClientId = clientId;
                     target.ClientSecretEncrypted = null;
                     target.ClientSecretUnreadable = false;
                     target.Scopes = ["openid", "email", "profile"];
-                    target.ClaimMappingsJson = "{}";
-                    target.DefaultRoles = [];
                     target.IsEnabled = enabled;
                     target.DisplayOrder = int.MaxValue;
                     target.UpdatedAt = now;
@@ -356,12 +347,11 @@ public class OidcProviderRepository : IOidcProviderRepository
             entity.ProviderType = config.ProviderType;
             entity.OAuth2SettingsJson = config.OAuth2SettingsJson;
             entity.AppleSettingsJson = config.AppleSettingsJson;
-            entity.IssuerUrl = finalIssuer;
+            SetIssuer(db, entity, finalIssuer);
             entity.ClientId = config.ClientId;
             entity.IsEnabled = config.IsEnabled;
             entity.DisplayOrder = config.DisplayOrder;
             entity.Scopes = [.. config.Scopes ?? []];
-            entity.DefaultRoles = [.. config.DefaultRoles ?? []];
             entity.Icon = config.Icon;
             entity.ButtonColor = config.ButtonColor;
             entity.TrustEmailForAccountMatching = config.TrustEmailForAccountMatching;
@@ -380,6 +370,23 @@ public class OidcProviderRepository : IOidcProviderRepository
         }
 
         return ids;
+    }
+
+    /// <summary>The kept discovery document names the endpoints of the issuer it was read from, so it goes with that issuer.</summary>
+    private static void SetIssuer(NocturneDbContext db, OidcProviderEntity entity, string issuerUrl)
+    {
+        if (entity.IssuerUrl == issuerUrl)
+            return;
+        entity.IssuerUrl = issuerUrl;
+        entity.DiscoveryDocumentJson = null;
+        entity.DiscoveryCachedAt = null;
+
+        var entry = db.Entry(entity);
+        if (entry.State is EntityState.Added or EntityState.Detached)
+            return;
+        // Written even when they were null as read: a document may have been kept since.
+        entry.Property(p => p.DiscoveryDocumentJson).IsModified = true;
+        entry.Property(p => p.DiscoveryCachedAt).IsModified = true;
     }
 
     /// <summary>
@@ -480,8 +487,6 @@ public class OidcProviderRepository : IOidcProviderRepository
         p.DiscoveryDocumentJson,
         p.DiscoveryCachedAt,
         [.. p.Scopes],
-        p.ClaimMappingsJson,
-        [.. p.DefaultRoles],
         p.IsEnabled,
         p.DisplayOrder,
         p.Icon,

@@ -31,11 +31,15 @@ public static class DuplicateCopyFill
     [
         (typeof(TempBasal), nameof(TempBasal.EndTimestamp)),
         (typeof(TempBasal), nameof(TempBasal.OriginEvidence)),
+        (typeof(TempBasal), nameof(TempBasal.ExtendedBolusRate)),
         (typeof(SensorGlucose), nameof(SensorGlucose.Quality)),
         (typeof(SensorGlucose), nameof(SensorGlucose.SensorStatus)),
         (typeof(SensorGlucose), nameof(SensorGlucose.OutsideSensorRange)),
         (typeof(DeviceEvent), nameof(DeviceEvent.LatestPossibleMills)),
     ];
+
+    /// <summary>Whether <paramref name="property"/> of <paramref name="type"/> says what state the record is in, so that none is a value too.</summary>
+    public static bool IsState(Type type, string property) => State.Contains((type, property));
 
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> Fillable = new();
 

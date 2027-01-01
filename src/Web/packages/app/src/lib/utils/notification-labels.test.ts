@@ -148,6 +148,154 @@ describe("resolveNotificationLabel", () => {
       );
     });
 
+    it("words a key found in old records for the person who can replace it", () => {
+      const own = NotificationLabel.ApiKeyInRecordsSubtitle;
+      const member = NotificationLabel.ApiKeyInRecordsMemberSubtitle;
+      expect(text(own, { keyName: "xDrip" })).toBe(
+        "The API key xDrip was in the text of old records. Nocturne removed it there. Make a new key and delete this one."
+      );
+      expect(text(own, {})).toBe(
+        "An API key was in the text of old records. Nocturne removed it there. Make a new key and delete the old one."
+      );
+      expect(text(member, { keyName: "xDrip" })).toBe(
+        "The API key xDrip of a member was in the text of old records. Nocturne removed it there. Tell the member to make a new key and delete this one."
+      );
+      expect(text(member, {})).toBe(
+        "The API key of a member was in the text of old records. Nocturne removed it there. Tell the member to make a new key and delete the old one."
+      );
+    });
+
+    it("tells the reader to check the API tokens of a key with full access only, also when the key is of a member", () => {
+      const check =
+        "An API token made or read with the old key still works after that, so check the API tokens in Connections too.";
+      for (const [limited, fullAccess] of [
+        [
+          NotificationLabel.ApiKeyInRecordsSubtitle,
+          NotificationLabel.ApiKeyInRecordsFullAccessSubtitle,
+        ],
+        [
+          NotificationLabel.ApiKeyInRecordsMemberSubtitle,
+          NotificationLabel.ApiKeyInRecordsMemberFullAccessSubtitle,
+        ],
+      ] as const) {
+        for (const metadata of [{ keyName: "xDrip" }, {}]) {
+          expect(text(limited, metadata)).not.toContain("API token");
+          expect(text(fullAccess, metadata)).toBe(`${text(limited, metadata)} ${check}`);
+        }
+        expect(resolveNotificationLabel(fullAccess)).toBe(text(fullAccess, {}));
+      }
+    });
+
+    it("words the total and a line for each sender of a refused key", () => {
+      const refusedKeys = [
+        {
+          count: 1200,
+          address: "203.0.113.7",
+          app: "xDrip+ #2",
+          key: "revoked_key",
+          label: "Kitchen tablet",
+        },
+        { count: 1, address: "203.0.113.8", app: null, key: "unknown_key", label: null },
+        { count: 2, address: null, app: "Trio", key: "expired_app_connection", label: null },
+        { count: 2, address: "203.0.113.9", key: "a_kind_of_a_newer_server" },
+      ];
+      expect(
+        text(NotificationLabel.KeyRefusedSubtitle, { refusedCount: 1205, refusedKeys })?.split("\n")
+      ).toEqual([
+        "Nocturne refused 1,205 requests, because the key was wrong, revoked or expired. Set a correct key in the app.",
+        "Refused 1,200 times: 203.0.113.7, xDrip+ #2, revoked key Kitchen tablet",
+        "Refused 1 time: 203.0.113.8, unknown key",
+        "Refused 2 times: Trio, expired app connection",
+      ]);
+      expect(text(NotificationLabel.KeyRefusedSubtitle, { refusedCount: 3 })).toBe(
+        resolveNotificationLabel(NotificationLabel.KeyRefusedSubtitle)
+      );
+    });
+
+    it("says that a member is paused, and tells nobody to set another key for them", () => {
+      const paused = [
+        {
+          count: 2,
+          address: "203.0.113.7",
+          app: "xDrip+",
+          key: "paused_member_key",
+          label: "Kitchen tablet",
+        },
+        { count: 1, address: "203.0.113.7", app: null, key: "paused_member_key", label: null },
+        {
+          count: 1,
+          address: null,
+          app: "Trio",
+          key: "paused_member_app_connection",
+          label: "Trio",
+        },
+        { count: 1, address: null, app: "Loop", key: "paused_member_app_connection", label: null },
+      ];
+      const lines = [
+        "Refused 2 times: 203.0.113.7, xDrip+, key Kitchen tablet of a paused member",
+        "Refused 1 time: 203.0.113.7, key of a paused member",
+        "Refused 1 time: Trio, app connection Trio of a paused member",
+        "Refused 1 time: Loop, app connection of a paused member",
+      ];
+      const words = (metadata: Record<string, unknown>) =>
+        text(NotificationLabel.KeyRefusedSubtitle, metadata)?.split("\n");
+
+      expect(
+        words({
+          refusedCount: 5,
+          refusedKeys: paused,
+          refusedPausedMember: true,
+          refusedOnlyPausedMembers: true,
+        })
+      ).toEqual([
+        "Nocturne refused 5 requests with the key of a paused member. A new key does not help.",
+        ...lines,
+      ]);
+      expect(
+        words({
+          refusedCount: 6,
+          refusedKeys: [...paused, { count: 1, app: "Trio", key: "unknown_key" }],
+          refusedPausedMember: true,
+          refusedOnlyPausedMembers: false,
+        })
+      ).toEqual([
+        "Nocturne refused 6 requests, because the key was wrong, revoked or expired, or the member is paused. Set a correct key in the app. A new key does not help a paused member.",
+        ...lines,
+        "Refused 1 time: Trio, unknown key",
+      ]);
+    });
+
+    it("names the connector that needs a person to sign in", () => {
+      expect(
+        text(NotificationLabel.ConnectorSignInNeeded, { connectorName: "MiniMed CareLink" })
+      ).toBe("MiniMed CareLink needs your action to sign in");
+      expect(text(NotificationLabel.ConnectorSignInNeeded, {})).toBe(
+        "A connector needs your action to sign in"
+      );
+    });
+
+    it("says how many doses of which connector, and what the basal rate is now", () => {
+      expect(text(NotificationLabel.DosesUnread, { connectorName: "Glooko", unreadCount: 2 })).toBe(
+        "Doses from Glooko that Nocturne could not read: 2"
+      );
+      const program = { connectorName: "mylife", basalProgramName: "Day" };
+      expect(
+        text(NotificationLabel.BasalProgramUnreadSubtitle, {
+          ...program,
+          keepsEarlierVersion: true,
+        })
+      ).toContain(
+        "It uses the last version that it could read, and the pump possibly runs other rates."
+      );
+      expect(
+        text(NotificationLabel.BasalProgramUnreadSubtitle, {
+          ...program,
+          keepsEarlierVersion: false,
+        })
+      ).toContain("There is no basal rate for this program.");
+      expect(text(NotificationLabel.DosesUnread, {})).toBe("Nocturne could not read a dose");
+    });
+
     it("words the label without a value that is missing or not of its kind", () => {
       expect(text(NotificationLabel.MembershipRequested, {})).toBe("You have a membership request");
       expect(
@@ -172,5 +320,40 @@ describe("resolveNotificationLabel", () => {
     expect(
       notificationTitle({ ...notice, type: InAppNotificationType.MembershipRequested }, format)
     ).toBe("Membership request from Ada");
+  });
+
+  describe("for a field that holds a person's words", () => {
+    const format = { locale: "en-GB", hour12: false };
+    const notice = (type: InAppNotificationType) => ({
+      type,
+      title: NotificationLabel.Review,
+      subtitle: NotificationLabel.Accept,
+      shownInBell: true,
+      raisedOnDevice: false,
+    });
+    const typesWhere = (asWritten: (type: InAppNotificationType) => boolean) =>
+      Object.values(InAppNotificationType).filter(asWritten).sort();
+
+    it("shows the title as written for the name of a rule and for a sender outside Nocturne", () => {
+      expect(typesWhere((type) => notificationTitle(notice(type), format) === "review")).toEqual([
+        "alert.firing",
+        "alert.held",
+        "alert.unevaluable",
+        "external.app",
+        "external.operator",
+      ]);
+    });
+
+    it("shows the subtitle as written for a message with a request to join and for a sender outside Nocturne", () => {
+      expect(typesWhere((type) => notificationSubtitle(notice(type), format) === "accept")).toEqual(
+        ["external.app", "external.operator", "membership.requested"]
+      );
+    });
+
+    it("names an alert with no title as a notification", () => {
+      expect(
+        notificationTitle({ ...notice(InAppNotificationType.AlertFiring), title: "" }, format)
+      ).toBe("Notification");
+    });
   });
 });

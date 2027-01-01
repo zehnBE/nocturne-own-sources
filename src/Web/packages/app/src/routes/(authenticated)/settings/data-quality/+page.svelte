@@ -27,6 +27,7 @@
   import AlertCircle from "@lucide/svelte/icons/circle-alert";
   import SettingsPageSkeleton from "#lib/components/settings/SettingsPageSkeleton.svelte";
   import DataMaintenanceCard from "#lib/components/settings/DataMaintenanceCard.svelte";
+  import HealthSourcesCard from "#lib/components/settings/HealthSourcesCard.svelte";
   import { toast } from "svelte-sonner";
 
   // Read via .current rather than an {#await} block: consuming a remote query
@@ -100,7 +101,7 @@
   {:else if settingsQuery.error}
     <Card variant="destructive">
       <CardContent class="flex items-center gap-3 py-6">
-        <AlertCircle class="h-5 w-5 text-destructive" />
+        <AlertCircle class="h-5 w-5 shrink-0 text-destructive" />
         <p class="font-medium">
           {remoteErrorMessage(settingsQuery.error, settingsLoadFailed())}
         </p>
@@ -237,7 +238,8 @@
     </Card>
   {/if}
 
-  <!-- Outside the branches above: these tools read no UI settings, so a
+  <!-- Outside the branches above: these read no UI settings, so a
 	     settings load failure must not take them away. -->
+  <HealthSourcesCard />
   <DataMaintenanceCard />
 </div>

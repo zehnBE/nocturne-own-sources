@@ -171,6 +171,7 @@ public class TenantMemberEntityDto
     public DateTime? LastUsedAt { get; set; }
     public string? LastUsedIp { get; set; }
     public string? LastUsedUserAgent { get; set; }
+    public DateTime? PausedAt { get; set; }
 }
 
 // ── TenantMemberRole ────────────────────────────────────────────────────
@@ -232,6 +233,8 @@ public class ConnectorConfigSnapshotDto
     public DateTime? LastSuccessfulSync { get; set; }
     public string? LastErrorMessage { get; set; }
     public ConnectorSyncReason? LastErrorReason { get; set; }
+    public ConnectorRead? LastErrorRead { get; set; }
+    public int? LastErrorReadStatus { get; set; }
     public DateTime? LastErrorAt { get; set; }
     public bool IsHealthy { get; set; }
 }

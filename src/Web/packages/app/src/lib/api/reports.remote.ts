@@ -97,33 +97,6 @@ export const getDailyBasalBolusReport = query(DateRangeSchema, async (input) => 
 });
 
 /**
- * How many sensor readings a date range holds. The pages show the count, not the readings: one row
- * and the total rather than every reading of the window.
- */
-export const getReadingCount = query(DateRangeSchema.optional(), async (input) => {
-  const { apiClient } = getRequestEvent().locals;
-  const { startDate, endDate } = await resolveReportRange(input);
-  const readings = await apiClient.sensorGlucose.getAll(
-    startDate,
-    endDate,
-    1,
-    0,
-    undefined,
-    undefined,
-    undefined,
-    true
-  );
-
-  return {
-    readingCount: readings.pagination?.total ?? 0,
-    dateRange: {
-      from: startDate,
-      to: endDate,
-    },
-  };
-});
-
-/**
  * Two of the patient's CGMs time-paired over a date range, with the agreement measures over that
  * pairing. Both devices come from the contributing devices the range analytics list for the same
  * range.
@@ -205,6 +178,16 @@ export const getErroneousReadingsReport = query(DateRangeSchema.optional(), asyn
   const { apiClient } = getRequestEvent().locals;
   const { startDate, endDate } = await resolveReportRange(input, 14);
   return apiClient.erroneousReadings.getErroneousReadings(startDate, endDate);
+});
+
+/**
+ * Glucose coverage at the time and now, and the gaps of a date range, open or filled by late
+ * readings.
+ */
+export const getGlucoseGapsReport = query(DateRangeSchema.optional(), async (input) => {
+  const { apiClient } = getRequestEvent().locals;
+  const { startDate, endDate } = await resolveReportRange(input, 14);
+  return apiClient.glucoseGaps.getGlucoseGaps(startDate, endDate);
 });
 
 /** Glucose patterns around pump site changes over the patient's days. */

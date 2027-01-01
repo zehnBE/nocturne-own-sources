@@ -29,6 +29,11 @@ vi.mock("#lib/api/generated/statistics.generated.remote.js", () => ({
   },
 }));
 
+const setupsAsked = vi.hoisted(() => vi.fn());
+vi.mock("#lib/api/generated/aidConfigurations.generated.remote.js", () => ({
+  compareAidConfigurations: setupsAsked,
+}));
+
 const urlParams = vi.hoisted(() => ({
   preset: "custom",
   aFrom: "2026-09-01",
@@ -55,6 +60,8 @@ type Row = {
   direction?: string;
   changePercent?: number | null;
   color?: string;
+  basalScheduleMissingHoursA?: number;
+  basalScheduleMissingHoursB?: number;
 };
 
 const USER = { subjectId: "0193b6a0-0000-7000-8000-0000000000c1", name: "Reader" };
@@ -194,6 +201,29 @@ describe("the comparison page", () => {
     ]);
   });
 
+  it("compares the AAPS setups of the same periods, over the patient's days", async () => {
+    const side = { from: 0, to: 1, recorded: true, configurations: [], unknown: [] };
+    setupsAsked.mockImplementation(() =>
+      remoteQuery(() => ({ a: side, b: side, differences: [] }))
+    );
+    pageState.data = {
+      user: USER,
+      effectivePermissions: [...READER, "therapy.read"],
+      reportTimeZone: "Pacific/Kiritimati",
+    };
+    await render(ComparisonReport, { today: "2026-09-28" });
+
+    await expect.element(page.getByText("AAPS setup")).toBeVisible();
+    await expect.element(page.getByRole("heading", { name: "Before" })).toBeVisible();
+    await expect.element(page.getByRole("heading", { name: "After" })).toBeVisible();
+    expect(setupsAsked).toHaveBeenLastCalledWith({
+      aFrom: "2026-08-31T10:00:00.000Z",
+      aTo: "2026-09-14T10:00:00.000Z",
+      bFrom: "2026-09-14T10:00:00.000Z",
+      bTo: "2026-09-28T10:00:00.000Z",
+    });
+  });
+
   it("runs the comparison template over the periods it shows, with their names, in the viewer's unit", async () => {
     glucoseUnits.current = "mmol";
     await render(ComparisonReport, { today: "2026-09-28" });
@@ -246,6 +276,33 @@ describe("the comparison page", () => {
     ])
       await expect.element(page.getByRole("heading", { name: heading })).toBeVisible();
   });
+
+  it.each([
+    [true, /basal schedule is not shared[\s\S]*30 h/],
+    [false, /Basal schedule missing for 30 h/],
+  ])(
+    "says how much basal a period's insulin leaves out (shared link: %s)",
+    async (isShareHost, note) => {
+      pageState.data = { user: USER, effectivePermissions: READER, isShareHost };
+      rows.push({
+        metric: "insulinPerDay",
+        group: "Insulin and carbs",
+        label: "Total insulin per day",
+        a: 20,
+        b: 30,
+        delta: 10,
+        unit: "U",
+        basalScheduleMissingHoursA: 30,
+        basalScheduleMissingHoursB: 0,
+      });
+      await render(ComparisonReport, { today: "2026-09-28" });
+
+      const left = page.getByTestId("comparison-basal-note-a");
+      await expect.element(left.getByText("Before")).toBeVisible();
+      await expect.element(left.getByText(note)).toBeVisible();
+      await expect.element(page.getByTestId("comparison-basal-note-b")).not.toBeInTheDocument();
+    }
+  );
 
   it("names ADRR in the time zone note when the run has no time zone", async () => {
     timeZoneUnavailableReason = "NotConfigured";

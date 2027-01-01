@@ -1,9 +1,11 @@
 import { version } from "$app/env";
 import type { ClientInit, HandleClientError } from "@sveltejs/kit/hooks";
 import { createRemoteSignInFetch } from "#lib/api/auth-interceptor.js";
+import { createShownAddressFetch } from "#lib/navigation/loaded-address.js";
 import { unexpectedError } from "#lib/api/remote-messages.svelte.js";
 import { clearIfSignedOut } from "#lib/stores/member-storage.js";
 import { holdsUnsavedSignIn } from "#lib/components/auth/unsaved-sign-in.js";
+import { watchPlanLinks } from "#lib/setup-plan/guide-plan.svelte.js";
 import { isWrappedHostDocument } from "#lib/wrapped-host-document.js";
 
 /** What the error report names a throw that carries no message, in every locale. */
@@ -22,9 +24,11 @@ function failedChunk(event: Event): string {
 }
 
 /**
- * Clears what the browser kept for a member who signed out, sends a person whose command is refused
- * with 401 to sign in ({@link createRemoteSignInFetch}), and reloads the tab after a chunk fails to
- * load.
+ * Clears what the browser kept for a member who signed out, takes the plan of a setup guide link
+ * out of the address ({@link watchPlanLinks}) before anything reads the address, sends a person
+ * whose command is refused with 401 to sign in ({@link createRemoteSignInFetch}), names the shown
+ * address in requests for page data ({@link createShownAddressFetch}), and reloads the tab after a
+ * chunk fails to load.
  *
  * A chunk that fails to load after a deploy usually belongs to the build this tab started on, so
  * one reload fetches the current one. The tab reloads at most once per failing chunk URL per build
@@ -34,7 +38,8 @@ function failedChunk(event: Event): string {
  */
 export const init: ClientInit = () => {
   clearIfSignedOut();
-  window.fetch = createRemoteSignInFetch(window.fetch.bind(window));
+  watchPlanLinks();
+  window.fetch = createShownAddressFetch(createRemoteSignInFetch(window.fetch.bind(window)));
   window.addEventListener("vite:preloadError", (event) => {
     if (holdsUnsavedSignIn()) return;
     try {

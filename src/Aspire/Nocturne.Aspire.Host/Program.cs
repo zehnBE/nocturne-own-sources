@@ -1,7 +1,9 @@
 #pragma warning disable ASPIREPIPELINES003 // Experimental container image APIs
 
+using Aspire.Hosting.Docker.Resources.ServiceNodes;
 using Aspire.Hosting.Publishing;
 using Aspire.Hosting.Yarp;
+using Yarp.ReverseProxy.Configuration;
 using Aspire.Hosting.Yarp.Transforms;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
@@ -57,6 +59,10 @@ class Program
         // ------------------------------------------------------------------
         compose.ConfigureComposeFile(file =>
         {
+            // Aspire declares the named volumes of its container resources only, and the API is a project.
+            foreach (var probe in file.Services.Values.SelectMany(s => s.Volumes).Where(v => v.Source == PublishedStack.DiskProbeVolume))
+                file.Volumes.TryAdd(PublishedStack.DiskProbeVolume, new Volume { Name = PublishedStack.DiskProbeVolume, Driver = "local" });
+
             foreach (var service in file.Services.Values)
             {
                 service.Restart ??= "unless-stopped";
@@ -91,30 +97,12 @@ class Program
         string? remoteAppConnectionString = null;
         string? remoteMigratorConnectionString = null;
         string? remoteWebUri = null;
-        var dbName =
-            builder.Configuration["Parameters:postgres-database"]
-            ?? ServiceNames.Defaults.PostgresDatabase;
+        var dbName = builder.DatabaseName();
 
         if (!useRemoteDb)
         {
-            // Read from config explicitly: the AddParameter overload taking a value uses it
-            // as-is and never consults "Parameters:postgres-username". POSTGRES_USER only
-            // applies when a data volume is first initialised, so a volume created under
-            // another bootstrap user would otherwise fail every health check once the
-            // persistent container is recreated with the default.
-            var postgresUsername = builder.AddParameter(
-                ServiceNames.Parameters.PostgresUsername,
-                builder.Configuration[$"Parameters:{ServiceNames.Parameters.PostgresUsername}"]
-                    ?? ServiceNames.Defaults.PostgresUsername,
-                secret: false
-            ).WithPublishMetadata(
-                "PostgreSQL bootstrap username",
-                defaultValue: ServiceNames.Defaults.PostgresUsername);
-            var postgresPasswordParameter = builder.AddParameter(
-                ServiceNames.Parameters.PostgresPassword,
-                new GenerateParameterDefault { MinLength = 32, Special = false },
-                secret: true
-            );
+            var postgresUsername = builder.AddBootstrapUsername();
+            var postgresPasswordParameter = builder.AddGeneratedSecret(ServiceNames.Parameters.PostgresPassword, 32);
             // Stryker disable once String,Boolean : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a changed description or required flag
             var postgresPassword = postgresPasswordParameter.WithPublishMetadata(
                 "PostgreSQL bootstrap password",
@@ -124,28 +112,19 @@ class Program
             // Non-bootstrap role passwords. The Postgres container's init script reads them via
             // env vars and creates nocturne_migrator, nocturne_app and nocturne_web at first
             // container start.
-            var postgresMigratorPasswordParameter = builder.AddParameter(
-                ServiceNames.Parameters.PostgresMigratorPassword,
-                secret: true
-            );
+            var postgresMigratorPasswordParameter = builder.AddRolePassword(ServiceNames.Parameters.PostgresMigratorPassword);
             // Stryker disable once String,Boolean : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a changed description or required flag
             postgresMigratorPassword = postgresMigratorPasswordParameter.WithPublishMetadata(
                 "Migrator role password",
                 "Password for nocturne_migrator: owns the schema, runs EF migrations",
                 required: true);
-            var postgresAppPasswordParameter = builder.AddParameter(
-                ServiceNames.Parameters.PostgresAppPassword,
-                secret: true
-            );
+            var postgresAppPasswordParameter = builder.AddRolePassword(ServiceNames.Parameters.PostgresAppPassword);
             // Stryker disable once String,Boolean : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a changed description or required flag
             postgresAppPassword = postgresAppPasswordParameter.WithPublishMetadata(
                 "App role password",
                 "Password for nocturne_app: runtime role, cannot bypass Row Level Security",
                 required: true);
-            var postgresWebPasswordParameter = builder.AddParameter(
-                ServiceNames.Parameters.PostgresWebPassword,
-                secret: true
-            );
+            var postgresWebPasswordParameter = builder.AddRolePassword(ServiceNames.Parameters.PostgresWebPassword);
             // Stryker disable once String,Boolean : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a changed description or required flag
             postgresWebPassword = postgresWebPasswordParameter.WithPublishMetadata(
                 "Web role password",
@@ -166,7 +145,11 @@ class Program
                 // max_connections: API pool 100 (PostgreSqlConfiguration.MaxPoolSize) + web pool 10 (@chat-adapter/state-pg's pg.Pool default)
                 // + migrator 5 + superuser_reserved_connections 3 + 12 for operators and sibling tools = 130.
                 // The stock 100 lets the API pool alone take every slot.
-                .WithArgs("-c", "max_connections=130")
+                // random_page_cost: the stock 4 prices a spinning disk. On an SSD, 1.1 took 11% off the median database time of
+                // the AID metrics over a year. configuration.svx in the portal docs says how to set 4 back.
+                .WithArgs(
+                    "-c", "max_connections=130",
+                    "-c", "random_page_cost=1.1")
                 .WithUserName(postgresUsername)
                 .WithPassword(postgresPassword)
                 .WithBindMount(pgInitPath, "/docker-entrypoint-initdb.d", isReadOnly: true)
@@ -253,17 +236,13 @@ class Program
         }
 
         // ------------------------------------------------------------------
-        // Secret parameters. AddParameter handles dashboard prompting and
-        // env var override (Parameters__name) for free.
+        // Parameters.
         // ------------------------------------------------------------------
         // Generated and kept in user secrets on first run; a value already set there wins. Publish
         // leaves it blank in the .env template.
         // Stryker disable once Boolean : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a flipped secret flag (INSTANCE_KEY leaves the installer's secret list), and Special only sets the character set of the value run mode generates
         var instanceKeyParameter = builder
-            .AddParameter(
-                ServiceNames.Parameters.InstanceKey,
-                new GenerateParameterDefault { MinLength = 64, Special = false },
-                secret: true);
+            .AddGeneratedSecret(ServiceNames.Parameters.InstanceKey, 64);
         // Stryker disable once String,Boolean : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a changed description or required flag
         var instanceKey = instanceKeyParameter.WithPublishMetadata(
             "Instance key",
@@ -271,10 +250,7 @@ class Program
             required: true);
 
         var dataProtectionKey = builder
-            .AddParameter(
-                ServiceNames.Parameters.DataProtectionKey,
-                new GenerateParameterDefault { MinLength = 64, Special = false },
-                secret: true)
+            .AddGeneratedSecret(ServiceNames.Parameters.DataProtectionKey, 64)
             .WithPublishMetadata(
                 "Data protection key",
                 "Encrypts the keys that protect authenticator app secrets, sign-in provider (OIDC) client secrets and the server signing key. Keep a copy apart from database backups: without it, Nocturne does not start",
@@ -284,21 +260,17 @@ class Program
         // features are enabled for a deployment. Empty-string defaults let
         // AppHost start without requiring users to invent values they won't
         // use.
-        var discordBotToken = builder.AddParameter("discord-bot-token", "", secret: true);
-        var discordPublicKey = builder.AddParameter("discord-public-key", "", secret: false);
-        var discordApplicationId = builder.AddParameter(
-            "discord-application-id",
-            "",
-            secret: false
-        );
-        var discordClientSecret = builder.AddParameter("discord-client-secret", "", secret: true);
+        var discordBotToken = builder.AddStackParameter("discord-bot-token", secret: true);
+        var discordPublicKey = builder.AddStackParameter("discord-public-key");
+        var discordApplicationId = builder.AddStackParameter("discord-application-id");
+        var discordClientSecret = builder.AddStackParameter("discord-client-secret", secret: true);
 
         // Platform base domain — the single hostname all services derive URLs from.
-        // Production should set this to e.g. "nocturne.run" via user-secrets. Reaches the API and
+        // A published setup sets it in its .env file. Reaches the API and
         // SvelteKit as BASE_DOMAIN in publish mode only; run mode overrides it further down with a
         // value derived from the live gateway endpoint.
         // Stryker disable once String : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a changed variable name, and publish leaves the value blank whatever the default
-        var baseDomainParameter = builder.AddParameter("base-domain", "");
+        var baseDomainParameter = builder.AddStackParameter("base-domain");
         // Stryker disable once String,Boolean : the AppHost entry point has no unit-test seam; the compose-bundle-drift job fails a changed description or required flag
         var baseDomain = baseDomainParameter.WithPublishMetadata(
             "Base domain",
@@ -308,53 +280,50 @@ class Program
         // CDN/proxy ranges the bundled Caddy will believe a client-address header from. Empty
         // means only the socket peer counts, which is right whenever Caddy is the outermost hop.
         // Loopback is never the peer of a proxied request, so the default trusts nothing.
-        var trustedProxies = builder.AddParameter("trusted-proxies", "127.0.0.1/32")
+        var trustedProxies = builder.AddStackParameter("trusted-proxies", "127.0.0.1/32")
             .WithPublishMetadata(
                 "Trusted proxy ranges",
-                "Space-separated CIDRs of a CDN in front of this deployment, e.g. Cloudflare's published ranges. Decides whose CF-Connecting-IP header is believed; leave as-is unless a CDN is present, and never set it empty.",
+                "Space-separated CIDRs of a CDN in front of this deployment, e.g. Cloudflare's published ranges. Decides whose X-Forwarded-For header is believed; leave as-is unless a CDN is present, and never set it empty.",
                 defaultValue: "127.0.0.1/32");
 
         // Sources allowed to frame the signed-in app. Empty forbids framing it; share links and
         // the clock face are frameable regardless (see security-headers.ts in the web app).
-        var allowedFrameAncestors = builder.AddParameter("allowed-frame-ancestors", "", secret: false)
+        var allowedFrameAncestors = builder.AddStackParameter("allowed-frame-ancestors")
             .WithPublishMetadata(
                 "Allowed frame ancestors",
                 "Space-separated origins allowed to embed the signed-in app in an iframe, e.g. https://ha.example.com:8123 for a Home Assistant dashboard. Leave empty to forbid it; share links can always be embedded.");
 
-        // Aggregate page counts (docs/operations/page-counts.md). One value for both containers, so
-        // the API never counts what the web app does not send, and the web app never sends what the
-        // API would ignore.
-        var pageCountsEnabled = builder.AddParameter("page-counts-enabled", "false", secret: false)
+        // One value for both containers, so the web app never sends what the settings turn off in the API.
+        // Blank leaves the choice to the switch on the platform admin page.
+        var pageCountsEnabled = builder.AddStackParameter("page-counts-enabled")
             .WithPublishMetadata(
                 "Count page views",
-                "true to count how often each page of the app is opened per day, summed across all sites, with nothing about who opened it. Off by default; update your privacy policy before turning it on.",
-                defaultValue: "false");
+                "Leave empty to count how often each page of the app is opened per day, summed across all sites, with nothing about who opened it, until an administrator opts out of usage tracking. false never counts; true keeps counting on this server after an opt-out.",
+                defaultValue: "");
+
+        var installType = builder.AddStackParameter("nocturne-install-type", "docker")
+            .WithPublishMetadata(
+                "Install type",
+                "How this server was installed, for the usage report. Leave as-is; Podman is detected.",
+                defaultValue: "docker");
 
         // Chat platform credentials. All optional — a deployment that only
         // uses Discord shouldn't need to supply Telegram/Slack/WhatsApp
         // values. Empty-string defaults let AppHost start cleanly; the
         // individual bot integrations no-op when their credentials are
         // absent.
-        var telegramBotToken = builder.AddParameter("telegram-bot-token", "", secret: true);
-        var telegramWebhookSecretToken = builder.AddParameter(
-            "telegram-webhook-secret-token",
-            "",
-            secret: true
-        );
-        var slackBotToken = builder.AddParameter("slack-bot-token", "", secret: true);
-        var slackSigningSecret = builder.AddParameter("slack-signing-secret", "", secret: true);
-        var whatsappAccessToken = builder.AddParameter("whatsapp-access-token", "", secret: true);
-        var whatsappVerifyToken = builder.AddParameter("whatsapp-verify-token", "", secret: true);
-        var whatsappAppSecret = builder.AddParameter("whatsapp-app-secret", "", secret: true);
-        var whatsappPhoneNumberId = builder.AddParameter(
-            "whatsapp-phone-number-id",
-            "",
-            secret: false
-        );
-        var resendApiKey = builder.AddParameter("resend-api-key", "", secret: true);
-        var resendFromAddress = builder.AddParameter("resend-from-address", "", secret: false);
-        var resendFromName = builder.AddParameter("resend-from-name", "", secret: false);
-        var resendWebhookSecret = builder.AddParameter("resend-webhook-secret", "", secret: true);
+        var telegramBotToken = builder.AddStackParameter("telegram-bot-token", secret: true);
+        var telegramWebhookSecretToken = builder.AddStackParameter("telegram-webhook-secret-token", secret: true);
+        var slackBotToken = builder.AddStackParameter("slack-bot-token", secret: true);
+        var slackSigningSecret = builder.AddStackParameter("slack-signing-secret", secret: true);
+        var whatsappAccessToken = builder.AddStackParameter("whatsapp-access-token", secret: true);
+        var whatsappVerifyToken = builder.AddStackParameter("whatsapp-verify-token", secret: true);
+        var whatsappAppSecret = builder.AddStackParameter("whatsapp-app-secret", secret: true);
+        var whatsappPhoneNumberId = builder.AddStackParameter("whatsapp-phone-number-id");
+        var resendApiKey = builder.AddStackParameter("resend-api-key", secret: true);
+        var resendFromAddress = builder.AddStackParameter("resend-from-address");
+        var resendFromName = builder.AddStackParameter("resend-from-name");
+        var resendWebhookSecret = builder.AddStackParameter("resend-webhook-secret", secret: true);
 
         // OpenTelemetry export. Optional and off by default: the OTLP exporters
         // (API .NET SDK and web Node SDK) only start when the endpoint is set, so
@@ -363,11 +332,11 @@ class Program
         // publish mode only — in run mode Aspire injects its own dashboard
         // endpoint, which we must not override. Protocol defaults to grpc so the
         // .NET and Node SDKs agree (their out-of-the-box defaults differ).
-        var otelExporterEndpoint = builder.AddParameter("otel-exporter-otlp-endpoint", "", secret: false)
+        var otelExporterEndpoint = builder.AddStackParameter("otel-exporter-otlp-endpoint")
             .WithPublishMetadata(
                 "OpenTelemetry OTLP endpoint",
                 "Collector URL to export metrics/traces/logs to, e.g. http://otel-collector:4317. Leave empty to disable telemetry.");
-        var otelExporterProtocol = builder.AddParameter("otel-exporter-otlp-protocol", "grpc", secret: false)
+        var otelExporterProtocol = builder.AddStackParameter("otel-exporter-otlp-protocol", "grpc")
             .WithPublishMetadata(
                 "OpenTelemetry OTLP protocol",
                 "grpc (port 4317) or http/protobuf (port 4318). Only used when the endpoint is set.",
@@ -394,6 +363,9 @@ class Program
         // never host-published — YARP is the only entry point. The bundle pins
         // Production rather than leaving it to the image default: the Development-only
         // surface must never be one stray variable away in a deployed stack.
+        // A database elsewhere is not on this machine's disk.
+        var probesDatabaseDisk = builder.ExecutionContext.IsPublishMode
+            && managedDatabase != null && persistence == PersistenceMode.Persistent;
         IResourceBuilder<IResourceWithServiceDiscovery> api;
         if (builder.ExecutionContext.IsRunMode)
         {
@@ -431,7 +403,18 @@ class Program
                 .WithEnvironment("DOTNET_gcServer", "0")
                 .WithEnvironment("DOTNET_GCConserveMemory", "5")
                 .PublishAsDockerComposeService((_, service) =>
-                    service.StopGracePeriod = ApplicationConstants.Shutdown.ContainerStopGracePeriod)
+                {
+                    service.StopGracePeriod = ApplicationConstants.Shutdown.ContainerStopGracePeriod;
+                    if (probesDatabaseDisk)
+                        service.AddVolume(new Volume
+                        {
+                            Name = PublishedStack.DiskProbeVolume,
+                            Type = "volume",
+                            Source = PublishedStack.DiskProbeVolume,
+                            Target = PublishedStack.DiskProbePath,
+                            ReadOnly = true,
+                        });
+                })
                 .WithRemoteImageName($"{PublishedStack.ImageRepository}/nocturne-api")
                 .WithRemoteImageTag("latest")
                 .WithPublishImageMetadata(
@@ -443,6 +426,10 @@ class Program
         apiEnvironment.WithEnvironment(ServiceNames.ConfigKeys.InstanceKey, instanceKey);
         apiEnvironment.WithEnvironment(ServiceNames.ConfigKeys.DataProtectionKey, dataProtectionKey);
         apiEnvironment.WithEnvironment("Telemetry__PageCounts__Enabled", pageCountsEnabled);
+        if (builder.ExecutionContext.IsPublishMode)
+            apiEnvironment.WithEnvironment(ServiceNames.ConfigKeys.InstallType, installType);
+        if (probesDatabaseDisk)
+            apiEnvironment.WithEnvironment(PublishedStack.DiskProbeVariable, PublishedStack.DiskProbePath);
 
         // Operator-supplied OTLP export (publish mode only — run mode uses
         // Aspire's auto-injected dashboard endpoint). Empty endpoint = disabled.
@@ -702,8 +689,7 @@ class Program
         if (builder.ExecutionContext.IsPublishMode)
         {
             const string gatewayImageDefault = "ghcr.io/nightscout/nocturne/nocturne-gateway:latest";
-            var gatewayImage = builder
-                .AddParameter("gateway-image", gatewayImageDefault)
+            var gatewayImage = builder.AddStackParameter("gateway-image", gatewayImageDefault)
                 .WithPublishMetadata("Gateway image", defaultValue: gatewayImageDefault);
             gateway.PublishAsDockerComposeService((resource, service) =>
             {
@@ -834,6 +820,26 @@ class Program
 
                 // Dev-only admin endpoints → API (not remote functions)
                 ApplyEdgeTransforms(yarp.AddRoute("/api/v4/dev-only/{**catch-all}", api.GetEndpoint("http")));
+
+                foreach (var version in new[] { "v1", "v2", "v3" })
+                {
+                    var route = yarp.AddRoute($"/api/{version}/{{**catch-all}}", api.GetEndpoint("http"));
+                    route.WithMatchHeaders(new RouteHeader
+                    {
+                        Name = "Cookie",
+                        Values = [],
+                        Mode = HeaderMatchMode.NotExists,
+                    });
+                    ApplyEdgeTransforms(route);
+                    foreach (var header in new[]
+                    {
+                        "X-Instance-Key",
+                        "X-Instance-Service",
+                        "X-Nocturne-Client-Ip",
+                        "X-Nocturne-Client-Ip-Signature",
+                    })
+                        route.WithTransformRequestHeaderRemove(header);
+                }
 
                 // Platform-admin tenant-access grant → API (sets the .basedomain grant cookie on a
                 // browser navigation; must come before /api/ → web catch-all)
@@ -1016,22 +1022,18 @@ class Program
             // compose turns the endpoints on only when the token is set
             // (PortainerComposePublisherExtensions.GateWatchtowerApiOnToken).
             var watchtowerApiToken = builder
-                .AddParameter(
-                    "watchtower-api-token",
-                    new GenerateParameterDefault { MinLength = 32, Special = false },
-                    secret: true)
+                .AddGeneratedSecret("watchtower-api-token", 32)
                 .WithPublishMetadata(
                     "Watchtower API token",
                     "Optional. Any random string, e.g. from openssl rand -hex 24. Lets the API read when Watchtower last checked for updates, so update notices show the install time.");
-            var watchtowerPollInterval = builder.AddParameter("watchtower-poll-interval", "86400")
+            var watchtowerPollInterval = builder.AddStackParameter("watchtower-poll-interval", "86400")
                 .WithPublishMetadata(
                     "Watchtower poll interval",
                     "Seconds between Watchtower's checks for new images. The API uses it to tell owners when an update installs.",
                     defaultValue: "86400");
 
             const string dockerSocket = "/var/run/docker.sock";
-            var dockerSocketPath = builder
-                .AddParameter("docker-socket-path", dockerSocket)
+            var dockerSocketPath = builder.AddStackParameter("docker-socket-path", dockerSocket)
                 .WithPublishMetadata(
                     "Docker socket path",
                     "The socket on the host that Watchtower uses to update the containers. For Podman as root: /run/podman/podman.sock. For Podman without root: /run/user/<your user ID>/podman/podman.sock.",
@@ -1039,7 +1041,7 @@ class Program
 
             builder
                 .AddContainer("watchtower", "ghcr.io/nicholas-fedor/watchtower", "latest")
-                .WithBindMount(dockerSocket, dockerSocket)
+                .WithBindMount((await dockerSocketPath.Resource.GetValueAsync(CancellationToken.None))!, dockerSocket)
                 .WithEnvironment("WATCHTOWER_CLEANUP", "true")
                 .WithEnvironment("WATCHTOWER_POLL_INTERVAL", watchtowerPollInterval)
                 .WithEnvironment("WATCHTOWER_INCLUDE_STOPPED", "false")

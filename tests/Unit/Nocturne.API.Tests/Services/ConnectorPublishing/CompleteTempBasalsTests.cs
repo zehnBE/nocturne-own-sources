@@ -134,6 +134,26 @@ public sealed class CompleteTempBasalsTests : IDisposable
             .Which.Should().Match<TempBasal>(t => t.Id == id && t.Rate == 0.75);
     }
 
+    /// <summary>Nightscout can hold the span of a person's edit, and the next sync finds nothing left to complete.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task What_a_completion_wrote_is_sent_upstream_also_when_it_failed_after_its_commit(bool fails)
+    {
+        await SyncAsync(Interval(0, 0, 0.5));
+        await SyncAsync(Interval(0, 0, null), Interval(1, 0.25, null));
+        var id = (await _store.Context.TempBasals.AsNoTracking().SingleAsync(t => t.LegacyId == "interval-1")).Id;
+        _store.SentToWriteBack.Clear();
+        _store.Changes.Failure = fails ? () => new DbUpdateException("store down") : null;
+
+        var completed = await _store.Publisher.CompleteTempBasalsAsync(
+            [Interval(0, 0, 0.5), Interval(1, 0.25, 0.5)], Source, WriteOrigin.Live);
+
+        completed.Should().Be(!fails);
+        _store.SentToWriteBack.Should().ContainSingle().Which.Should().BeOfType<TempBasal>()
+            .Which.Should().Match<TempBasal>(t => t.Id == id && t.Rate == 0.75);
+    }
+
     [Theory]
     [InlineData("rate")]
     [InlineData("percent")]
@@ -156,7 +176,7 @@ public sealed class CompleteTempBasalsTests : IDisposable
         read.ScheduledRate = 0.5;
         var written = await _store.TempBasals.CompleteAsync([read], WriteOrigin.Live);
 
-        written.Should().Be(0);
+        written.Should().BeEmpty();
         (await _store.Context.TempBasals.IgnoreQueryFilters().AsNoTracking().SingleAsync())
             .Rate.Should().Be(change == "rate" ? (double?)0.2 : null);
     }
@@ -405,7 +425,7 @@ public sealed class CompleteTempBasalsTests : IDisposable
         read.EndTimestamp = Noon.AddMinutes(22);
         var written = await _store.TempBasals.CompleteAsync([read], WriteOrigin.Live);
 
-        written.Should().Be(0);
+        written.Should().BeEmpty();
         (await _store.Context.TempBasals.IgnoreQueryFilters().AsNoTracking().SingleAsync())
             .EndTimestamp.Should().Be(change == "end" ? (DateTime?)Noon.AddMinutes(9) : null);
     }
@@ -449,6 +469,32 @@ public sealed class CompleteTempBasalsTests : IDisposable
         await SyncTwiistAsync([.. Intervals(0, 1), between, .. Intervals(7)], Dose("Resume", 37));
 
         (await SuspensionEndsAsync()).Should().Equal(ends ? Noon.AddMinutes(37) : (DateTime?)null);
+    }
+
+    /// <summary>
+    /// The interval at slot 3 ran 0.5 below a schedule. When that schedule is 0.5 then and now it delivered nothing. When it
+    /// was 0.75, the schedule of now makes the 0.25 it delivered read as 0.
+    /// </summary>
+    [Theory]
+    [InlineData(0.5, true)]
+    [InlineData(0.75, false)]
+    public async Task A_resume_ends_a_suspension_past_a_rate_of_zero_only_when_the_schedule_is_known(double before, bool ends)
+    {
+        await SyncTwiistAsync(Package(before, 0, 1), Dose("Suspend", 6));
+
+        await SyncTwiistAsync([.. Package(0.5, 0, 1), Interval(3, -0.5, 0.5), .. Package(0.5, 7)], Dose("Resume", 37));
+
+        (await SuspensionEndsAsync()).Should().Equal(ends ? Noon.AddMinutes(37) : (DateTime?)null);
+    }
+
+    [Fact]
+    public async Task A_resume_leaves_the_suspension_open_past_a_rate_of_zero_when_no_stored_interval_tells_the_schedule()
+    {
+        await SyncTwiistAsync([], Dose("Suspend", 6));
+
+        await SyncTwiistAsync([Interval(3, -0.5, 0.5), .. Package(0.5, 7)], Dose("Resume", 37));
+
+        (await SuspensionEndsAsync()).Should().Equal((DateTime?)null);
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+using Nocturne.API.Services.Devices;
 using System.Diagnostics;
 using System.Text.Json;
 using FluentAssertions;
@@ -401,7 +402,7 @@ public partial class FlagFactEvaluatorTests(ITestOutputHelper output)
         private ICanonicalGlucoseService Latest(Guid tenant)
         {
             var canonical = new Mock<ICanonicalGlucoseService>();
-            canonical.Setup(c => c.GetLatestTrustedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            canonical.Setup(c => c.GetLatestUsableAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
             {
                 Interlocked.Increment(ref _latestReads);
                 Interlocked.Increment(ref _roundTrips);
@@ -490,7 +491,7 @@ public partial class FlagFactEvaluatorTests(ITestOutputHelper output)
                     credentialLimitTo24Hours, person.MembershipLimitTo24Hours, person.EffectivePermissions);
                 await using var scope = TenantOverviewService.OpenTenantScope(TheRequest(evaluator), person.Tenant, clamped, "test");
                 var latest = live && !clamped
-                    ? await scope.ServiceProvider.GetRequiredService<ICanonicalGlucoseService>().GetLatestTrustedAsync(cancellationToken)
+                    ? await scope.ServiceProvider.GetRequiredService<ICanonicalGlucoseService>().GetLatestUsableAsync(DateTime.UnixEpoch, DateTime.MaxValue, cancellationToken)
                     : null;
                 var pump = devices ? await NewestPumpAsync(person, scope.ServiceProvider, cancellationToken) : null;
                 var onBoard = Scope.Satisfies(person.AllowedScopes, Scope.TreatmentsRead)
@@ -539,10 +540,10 @@ public partial class FlagFactEvaluatorTests(ITestOutputHelper output)
             return result;
         }
 
-        /// <summary>The newest pump snapshot, read as the overview reads it for a caller who may read devices.</summary>
-        public static async Task<PumpSnapshot?> NewestPumpAsync(GlucoseReadTenant person, IServiceProvider scope, CancellationToken cancellationToken) =>
+        /// <summary>The last pump levels, read as the overview reads it for a caller who may read devices.</summary>
+        public static async Task<LastPumpLevels?> NewestPumpAsync(GlucoseReadTenant person, IServiceProvider scope, CancellationToken cancellationToken) =>
             Scope.Satisfies(person.AllowedScopes, Scope.DevicesRead)
-                ? await scope.GetRequiredService<IPumpSnapshotRepository>().GetLatestAsync(null, cancellationToken)
+                ? await LastPumpLevels.ReadAsync(scope.GetRequiredService<IPumpSnapshotRepository>(), null, cancellationToken)
                 : null;
 
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<FlagFactEvaluator, Harness> Owners = new();

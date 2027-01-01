@@ -6,16 +6,20 @@
   let {
     ref = $bindable(null),
     class: className,
+    isToday,
     ...restProps
-  }: RangeCalendarPrimitive.DayProps = $props();
+  }: Omit<RangeCalendarPrimitive.DayProps, "child" | "children"> & {
+    /** Marks the day as today or not; bits-ui decides by the viewer's zone when not given. */
+    isToday?: boolean;
+  } = $props();
 </script>
 
 <RangeCalendarPrimitive.Day
   bind:ref
   class={cn(
     buttonVariants({ variant: "ghost", size: "icon-xs" }),
-    "flex size-(--cell-size) flex-col items-center justify-center gap-1 p-0 leading-none font-normal whitespace-nowrap select-none",
-    "[&[data-today]:not([data-selected])]:bg-accent [&[data-today]:not([data-selected])]:text-accent-foreground [&[data-today][data-disabled]]:text-muted-foreground data-[range-middle]:rounded-none",
+    "flex size-(--cell-size) flex-col items-center justify-center gap-1 p-0 leading-none font-normal data-selected:system-mark whitespace-nowrap select-none",
+    "[&[data-today]:not([data-selected])]:bg-accent [&[data-today]:not([data-selected])]:today-mark [&[data-today]:not([data-selected])]:text-accent-foreground [&[data-today][data-disabled]]:text-muted-foreground data-[range-middle]:rounded-none",
     // range Start
     "data-[range-start]:bg-primary dark:data-[range-start]:hover:bg-accent data-[range-start]:text-primary-foreground",
     // range End
@@ -30,10 +34,19 @@
     // hover
     "dark:hover:text-accent-foreground",
     // focus
-    "focus:border-ring focus:ring-ring/50 focus:relative",
+    "focus:border-ring focus:ring-ring focus:relative",
     // inner spans
     "[&>span]:text-xs [&>span]:opacity-70",
     className
   )}
   {...restProps}
-/>
+>
+  {#snippet child({ props, day })}
+    <div
+      {...props}
+      data-today={isToday === undefined ? props["data-today"] : isToday ? "" : undefined}
+    >
+      {day}
+    </div>
+  {/snippet}
+</RangeCalendarPrimitive.Day>

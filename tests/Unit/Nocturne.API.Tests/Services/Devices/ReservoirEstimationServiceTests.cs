@@ -49,7 +49,7 @@ public class ReservoirEstimationServiceTests
         SetupSegments();
         var insulinDelivery = new InsulinDeliveryReader(
             _boluses.Object, Mock.Of<ICarbIntakeRepository>(), _tempBasals.Object,
-            Mock.Of<IBasalInjectionRepository>(), _stateSpans.Object, _pumpSnapshots.Object, _basalSegments.Object,
+            Mock.Of<IBasalInjectionRepository>(), _stateSpans.Object, _pumpSnapshots.Object, _basalSegments.Object, ExtendedBolusSchedules.Of(_basalSegments.Object),
             Mock.Of<IStatisticsService>(), new CategoryReadContext(), TimeProvider.System);
         _sut = new ReservoirEstimationService(
             _pumpSnapshots.Object, _boluses.Object, _tempBasals.Object, insulinDelivery,
@@ -74,6 +74,45 @@ public class ReservoirEstimationServiceTests
         estimate.Should().Be(new ReservoirEstimate(42.5m, IsLowerBound: false, IsEstimated: false, IsUpperBound: false, Floor: null));
     }
 
+    private const string CareLink = "CareLink BLE";
+
+    /// <summary>A CareLink status with no level, or with a 0 that was stored before a 0 was no level.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0.0)]
+    public async Task ACareLinkStatusWithoutALevel_LeavesTheLastLevelAsTheAnchor(double? stored)
+    {
+        SetupSnapshots(
+            new PumpSnapshot { Reservoir = 51.8, Timestamp = Now.AddMinutes(-3), Device = CareLink },
+            new PumpSnapshot { Reservoir = stored, Timestamp = Now.AddMinutes(-1), Device = CareLink });
+        SetupSegments(new BasalSegment(Mills(Now.AddMinutes(-3)), Mills(Now), 0, 0, "Default"));
+
+        (await _sut.GetEstimateAsync(null))!.Units.Should().Be(51.8m);
+    }
+
+    /// <summary>An empty reservoir whose statuses without a level are more than the scan reads.</summary>
+    [Fact]
+    public async Task ManyCareLinkStatusesWithoutALevel_StillFindTheLastLevel()
+    {
+        SetupSnapshots([.. Enumerable.Range(0, 200).Select(i => new PumpSnapshot { Timestamp = Now.AddMinutes(-5 * i), Device = CareLink })]);
+        SetupSegments(new BasalSegment(Mills(Now.AddHours(-20)), Mills(Now), 0, 0, "Default"));
+        _pumpSnapshots.Setup(p => p.GetLastWithLevelAsync(
+                It.Is<PumpSnapshot>(s => s.Timestamp == Now), PumpLevel.Reservoir, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PumpSnapshot { Reservoir = 4, Timestamp = Now.AddHours(-20), Device = CareLink });
+
+        (await _sut.GetEstimateAsync(null))!.Units.Should().Be(4m);
+    }
+
+    [Fact]
+    public async Task AZeroOfAnotherPump_IsALevel()
+    {
+        SetupSnapshots(
+            new PumpSnapshot { Reservoir = 20, Timestamp = Now.AddMinutes(-3), Device = "loop://phone" },
+            new PumpSnapshot { Reservoir = 0, Timestamp = Now.AddMinutes(-1), Device = "loop://phone" });
+
+        (await _sut.GetEstimateAsync(null))!.Units.Should().Be(0m);
+    }
+
     [Fact]
     public async Task OldAnchor_DepletedByBolusesAndTempBasals()
     {
@@ -87,6 +126,30 @@ public class ReservoirEstimationServiceTests
         estimate.Should().Be(new ReservoirEstimate(42m, IsLowerBound: false, IsEstimated: true, IsUpperBound: true, Floor: 34m));
     }
 
+    /// <summary>
+    /// 3 U over two hours on a 1.0 U/h schedule, with the pump's reading an hour in: 1.5 U of it and 1 U of the
+    /// schedule left the reservoir since, whether one source reports it or two.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true, 120.0)]
+    [InlineData(true, false, 120.0)]
+    [InlineData(false, true, 120.0)]
+    [InlineData(true, true, null)]
+    [InlineData(true, true, 7200.0)]
+    public async Task AnAnchorInsideAnExtendedBolus_CountsThePartGivenSince(bool asBolus, bool asTempBasal, double? length)
+    {
+        SetupSnapshots(new PumpSnapshot { Reservoir = 50, Timestamp = Now.AddHours(-1) });
+        SetupSegments(new BasalSegment(Mills(Now.AddDays(-3)), Mills(Now.AddDays(1)), 1.0, 1.0, "Default"));
+        PumpDeliveryStores.HoldBoluses(_boluses, asBolus
+            ? [new Bolus { Insulin = 3, BolusType = Core.Models.V4.BolusType.Square, Duration = length, DataSource = "glooko-connector", Timestamp = Now.AddHours(-2) }]
+            : []);
+        PumpDeliveryStores.HoldTempBasals(_tempBasals, asTempBasal
+            ? [new TempBasal { StartTimestamp = Now.AddHours(-2), EndTimestamp = Now, Rate = 2.5, Origin = TempBasalOrigin.ExtendedBolus, Device = "openaps://AndroidAPS" }]
+            : []);
+
+        (await _sut.GetEstimateAsync(null))!.Units.Should().Be(47.5m);
+    }
+
     [Fact]
     public async Task ARunningExtendedBolus_TakesOnlyWhatItHasGiven()
     {
@@ -97,6 +160,51 @@ public class ReservoirEstimationServiceTests
             _boluses, new Bolus { Timestamp = Now.AddHours(-1), Insulin = 6, ImmediateInsulin = 2, BolusType = BolusType.Dual, Duration = 240 });
 
         (await _sut.GetEstimateAsync(null))!.Units.Should().Be(47m);
+    }
+
+    [Theory]
+    [InlineData(1e300)]
+    [InlineData(double.PositiveInfinity)]
+    public async Task ALevelNoReservoirHolds_IsPassedOver(double level)
+    {
+        SetupSnapshots(
+            new PumpSnapshot { Reservoir = level, Timestamp = Now.AddMinutes(-1) },
+            new PumpSnapshot { Reservoir = level, ReservoirDisplay = "50+U", Timestamp = Now.AddMinutes(-2) },
+            new PumpSnapshot { Reservoir = 42.5, Timestamp = Now.AddMinutes(-3) });
+        SetupSegments(new BasalSegment(Mills(Now.AddMinutes(-3)), Mills(Now), 0.5, 0.5, "Default"));
+
+        (await _sut.GetEstimateAsync(null))!.Units.Should().Be(42.5m);
+    }
+
+    [Fact]
+    public async Task ABolusNoPumpCanGive_LeavesTheLevelUnknown_NotEmpty()
+    {
+        SetupSnapshots(new PumpSnapshot { Reservoir = 50, Timestamp = Now.AddHours(-10) });
+        SetupBoluses(MakeBolus(1e300));
+
+        (await _sut.GetEstimateAsync(null)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ATempBasalNoPumpCanRun_CountsAsOneOfUnknownRate()
+    {
+        SetupSnapshots(new PumpSnapshot { Reservoir = 50, Timestamp = Now.AddHours(-10) });
+        SetupTempBasals(MakeTempBasal(rate: 1e300, start: Now.AddHours(-8), end: Now.AddHours(-6)));
+
+        var estimate = await _sut.GetEstimateAsync(null);
+
+        estimate!.IsUpperBound.Should().BeTrue();
+        estimate.Units.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task ALiveEstimate_ReadsNoSnapshotDatedPastWhatAWrongClockExplains()
+    {
+        await _sut.GetEstimateAsync(null);
+
+        _pumpSnapshots.Verify(r => r.GetAsync(
+            It.IsAny<DateTime?>(), Now + FutureDatedReadings.Margin, null, null,
+            It.IsAny<int>(), 0, true, It.IsAny<CancellationToken>()));
     }
 
     [Fact]
@@ -123,7 +231,7 @@ public class ReservoirEstimationServiceTests
 
         (await _sut.GetEstimateAsync(null))!.Units.Should().Be(42.5m);
         _pumpSnapshots.Verify(r => r.GetAsync(
-            Now.AddDays(-14), null, null, null, It.IsAny<int>(), 0, true, It.IsAny<CancellationToken>()));
+            Now.AddDays(-14), It.IsAny<DateTime?>(), null, null, It.IsAny<int>(), 0, true, It.IsAny<CancellationToken>()));
     }
 
     [Fact]
@@ -284,7 +392,7 @@ public class ReservoirEstimationServiceTests
     public async Task AidPump_TempsSeparatedByScheduledTime_CountsTheScheduleBetweenThem()
     {
         SetupSnapshots(new PumpSnapshot { Reservoir = 100, Timestamp = Now.AddHours(-4) });
-        SetupBoluses(new Bolus { Insulin = 0.5, Kind = BolusKind.Algorithm, Timestamp = Now.AddHours(-4) });
+        SetupBoluses(new Bolus { Insulin = 0.5, Kind = BolusKind.Algorithm, Timestamp = Now.AddHours(-4).AddSeconds(1) });
         // 2 U over the first temp, nothing over the zero temp, and 1 U/hr for the two hours between and after them
         SetupTempBasals(
             MakeTempBasal(rate: 2.0, start: Now.AddHours(-4), end: Now.AddHours(-3)),
@@ -621,7 +729,7 @@ public class ReservoirEstimationServiceTests
 
     private static long Mills(DateTime at) => new DateTimeOffset(at, TimeSpan.Zero).ToUnixTimeMilliseconds();
 
-    private static Bolus MakeBolus(double insulin) => new() { Insulin = insulin, Kind = BolusKind.Manual };
+    private static Bolus MakeBolus(double insulin) => new() { Insulin = insulin, Kind = BolusKind.Manual, Timestamp = Now.AddMinutes(-1) };
 
     private static TempBasal MakeTempBasal(double rate, DateTime start, DateTime end) => new()
     {

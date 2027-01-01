@@ -1,6 +1,7 @@
 using Nocturne.Core.Contracts.Health;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
 
@@ -162,6 +163,13 @@ public interface IStateSpanService
         WriteOrigin origin,
         CancellationToken cancellationToken = default);
 
+    /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.DeleteStateSpanAsync(string, IReadOnlySet{StateSpanCategory}, WriteOrigin, CancellationToken)"/>
+    Task<IReadOnlyList<StateSpan>> DeleteStateSpanAsync(
+        string id,
+        IReadOnlySet<StateSpanCategory> writable,
+        WriteOrigin origin,
+        CancellationToken cancellationToken = default);
+
     /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.WithdrawStateSpanAsync"/>
     Task<IReadOnlyList<StateSpan>> WithdrawStateSpanAsync(
         string id,
@@ -174,6 +182,14 @@ public interface IStateSpanService
     /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.GetDeletedPumpSuspensionsAsync"/>
     Task<IReadOnlySet<string>> GetDeletedPumpSuspensionsAsync(
         IReadOnlyCollection<string> keys, CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.RestoreEditedPumpSuspensionsAsync"/>
+    Task<IReadOnlyList<RestoredPumpSuspension>> RestoreEditedPumpSuspensionsAsync(
+        IReadOnlyCollection<string> keys, WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.GetEndedByAPersonAsync"/>
+    Task<IReadOnlySet<Guid>> GetEndedByAPersonAsync(
+        IReadOnlyCollection<Guid> recordIds, CancellationToken cancellationToken = default);
 
     /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.IsPumpSuspensionCorrectedAsync"/>
     Task<bool> IsPumpSuspensionCorrectedAsync(
@@ -220,10 +236,18 @@ public interface IStateSpanService
         WriteOrigin origin,
         CancellationToken cancellationToken = default);
 
-    /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.UpdateStateSpanAsync"/>
+    /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.UpdateStateSpanAsync(string, StateSpan, WriteOrigin, CancellationToken)"/>
     Task<StateSpan?> UpdateStateSpanAsync(
         string id,
         StateSpan stateSpan,
+        WriteOrigin origin,
+        CancellationToken cancellationToken = default);
+
+    /// <inheritdoc cref="Nocturne.Core.Contracts.Repositories.IStateSpanRepository.UpdateStateSpanAsync(string, StateSpan, IReadOnlySet{StateSpanCategory}, WriteOrigin, CancellationToken)"/>
+    Task<StateSpan?> UpdateStateSpanAsync(
+        string id,
+        StateSpan stateSpan,
+        IReadOnlySet<StateSpanCategory> writable,
         WriteOrigin origin,
         CancellationToken cancellationToken = default);
 
@@ -265,6 +289,9 @@ public interface IStateSpanService
         DateTime? from = null,
         DateTime? to = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>The number of activities <see cref="GetActivitiesAsync"/> returns with no page.</summary>
+    Task<int> CountActivitiesAsync(DateTime? from, DateTime? to, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Returns the latest start timestamp across activity-category state spans written by

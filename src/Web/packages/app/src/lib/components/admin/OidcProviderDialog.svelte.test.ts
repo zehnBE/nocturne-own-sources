@@ -3,11 +3,7 @@ import { page } from "vitest/browser";
 import { describe, it, expect, vi } from "vitest";
 import { overlayFocused } from "#lib/test-utils/overlay-focus.js";
 import OidcProviderDialog from "./OidcProviderDialog.svelte";
-import {
-  OidcProviderType,
-  type OidcProviderResponse,
-  type TenantRoleDto,
-} from "@nocturne/api-client";
+import { OidcProviderType, type OidcProviderResponse } from "@nocturne/api-client";
 
 function make_provider(overrides: Partial<OidcProviderResponse> = {}): OidcProviderResponse {
   return {
@@ -17,7 +13,6 @@ function make_provider(overrides: Partial<OidcProviderResponse> = {}): OidcProvi
     clientId: "client-123",
     hasSecret: true,
     scopes: ["openid", "profile", "email"],
-    defaultRoles: ["readable"],
     isEnabled: true,
     displayOrder: 5,
     icon: "google",
@@ -26,13 +21,10 @@ function make_provider(overrides: Partial<OidcProviderResponse> = {}): OidcProvi
   };
 }
 
-const NO_ROLES: TenantRoleDto[] = [];
-
 function default_props(overrides: Record<string, unknown> = {}) {
   return {
     open: false,
     editingProvider: null,
-    roles: NO_ROLES,
     onSave: vi.fn(async () => true),
     onCancel: vi.fn(),
     ...overrides,
@@ -104,6 +96,17 @@ describe("OidcProviderDialog", () => {
       .toBeVisible();
   });
 
+  it("tells a refusal over a changed issuer to enter the client secret again", async () => {
+    const onSave = vi.fn(async () => {
+      throw { status: 400, body: { message: "English", code: "client_secret_required" } };
+    });
+    await render(OidcProviderDialog, default_props({ open: true, onSave }));
+
+    await page.getByRole("button", { name: "Create provider" }).click();
+
+    await expect.element(page.getByText(/Enter the client secret again/)).toBeVisible();
+  });
+
   it("renders Add Identity Provider title when open with no editingProvider", async () => {
     await render(OidcProviderDialog, default_props({ open: true }));
 
@@ -125,7 +128,7 @@ describe("OidcProviderDialog", () => {
     await expect.element(page.getByLabelText("Client ID")).toBeVisible();
     await expect.element(page.getByLabelText("Client secret", { exact: true })).toBeVisible();
     await expect.element(page.getByLabelText("Scopes")).toBeVisible();
-    await expect.element(page.getByLabelText("Default roles")).toBeVisible();
+    expect(page.getByLabelText("Default roles").elements()).toHaveLength(0);
     await expect.element(page.getByLabelText("Icon")).toBeVisible();
     await expect.element(page.getByLabelText("Button color")).toBeVisible();
     await expect.element(page.getByLabelText("Display order")).toBeVisible();
@@ -143,6 +146,26 @@ describe("OidcProviderDialog", () => {
     await rerender({ editingProvider: make_provider({ clientSecretUnreadable: true }) });
 
     await expect.element(secret).toHaveAttribute("placeholder", "");
+  });
+
+  it("asks for the secret again when the provider gets another address", async () => {
+    await render(
+      OidcProviderDialog,
+      default_props({ open: true, editingProvider: make_provider() })
+    );
+    const save = page.getByRole("button", { name: "Save changes" });
+    const again = page.getByText("The address of the provider changed. Enter the secret again.");
+    await overlayFocused();
+    await expect.element(save).toBeEnabled();
+    await expect.element(again).not.toBeInTheDocument();
+
+    await page.getByLabelText("Issuer URL").fill("https://idp.other.example");
+    await expect.element(again).toBeVisible();
+    await expect.element(save).toBeDisabled();
+
+    await page.getByLabelText("Client secret", { exact: true }).fill("new-secret");
+    await expect.element(again).not.toBeInTheDocument();
+    await expect.element(save).toBeEnabled();
   });
 
   it("leaves email matching to the issuer default on a new provider", async () => {
@@ -197,6 +220,7 @@ describe("OidcProviderDialog", () => {
 
     await page.getByLabelText("Issuer URL").fill("https://idp.other.example");
     await expect.element(box).not.toBeInTheDocument();
+    await page.getByLabelText("Client secret", { exact: true }).fill("new-secret");
     await page.getByRole("button", { name: "Save changes" }).click();
 
     await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
@@ -231,7 +255,6 @@ describe("OidcProviderDialog", () => {
       issuerUrl: "https://accounts.google.com",
       clientId: "google-client-id",
       scopes: ["openid", "profile"],
-      defaultRoles: ["readable", "admin"],
       icon: "google",
       buttonColor: "#4285f4",
       displayOrder: 3,
@@ -247,7 +270,6 @@ describe("OidcProviderDialog", () => {
     await expect.element(page.getByLabelText("Client ID")).toHaveValue("google-client-id");
     await expect.element(page.getByLabelText("Client secret", { exact: true })).toHaveValue("");
     await expect.element(page.getByLabelText("Scopes")).toHaveValue("openid, profile");
-    await expect.element(page.getByLabelText("Default roles")).toHaveValue("readable, admin");
     await expect.element(page.getByLabelText("Icon")).toHaveValue("google");
     await expect.element(page.getByLabelText("Button color")).toHaveValue("#4285f4");
   });
@@ -268,12 +290,6 @@ describe("OidcProviderDialog", () => {
     await render(OidcProviderDialog, default_props({ open: true }));
 
     await expect.element(page.getByLabelText("Scopes")).toHaveValue("openid profile email");
-  });
-
-  it("shows default roles value for new provider", async () => {
-    await render(OidcProviderDialog, default_props({ open: true }));
-
-    await expect.element(page.getByLabelText("Default roles")).toHaveValue("readable");
   });
 
   describe("removing the stored client secret", () => {

@@ -52,7 +52,6 @@ const store = $state({
     sgv: number;
     outsideSensorRange?: string;
   },
-  lastUpdated: 0,
   now: 0,
   connectionStatus: "connected",
   entries: [{ mills: 0, sgv: 123 }],
@@ -65,6 +64,9 @@ const store = $state({
   },
   readRefused(list: string) {
     return this.glucoseRefused && list === "glucose";
+  },
+  awaitsFirstRead() {
+    return !this.glucoseRefused && !this.currentReadingLoaded;
   },
 });
 mocked.store = store;
@@ -82,12 +84,19 @@ import CurrentGlucoseWidget from "./CurrentGlucoseWidget.svelte";
 
 const tile = () => page.getByTestId("current-glucose-tile");
 
+const uploaderBattery = {
+  level: 62,
+  display: "62%",
+  status: "ok",
+  devices: { uploader: {} },
+  min: { isCharging: false },
+};
+
 describe("CurrentGlucoseWidget", () => {
   beforeEach(() => {
     store.glucoseFailed = false;
     store.currentBG = 123;
     store.currentEntry = { mills: now - 2 * 60_000, sgv: 123 };
-    store.lastUpdated = now - 2 * 60_000;
     store.now = now;
     battery.status = undefined;
     summary.current = undefined;
@@ -170,7 +179,6 @@ describe("CurrentGlucoseWidget", () => {
     const next = store.currentEntry.mills + 5 * 60_000;
     store.currentEntry = { mills: next, sgv: 60 };
     store.currentBG = 60;
-    store.lastUpdated = next;
     store.now = next + 60_000;
     summary.current = { mills: next, sgv: 60, status: GlucoseStatus.Low };
 
@@ -217,7 +225,7 @@ describe("CurrentGlucoseWidget", () => {
     [12 * 60_000, 0],
     [12 * 60_000 + 1, 1],
   ])("marks a reading %d ms old as stale %d times", async (age, marks) => {
-    store.lastUpdated = now - age;
+    store.currentEntry.mills = now - age;
     await render(CurrentGlucoseWidget);
 
     await expect.element(tile()).toMatchTextContent(/123/);
@@ -225,8 +233,8 @@ describe("CurrentGlucoseWidget", () => {
   });
 
   it("drops the trend and change of a stale reading but keeps its age", async () => {
+    store.currentEntry.mills = now - 30 * 60_000;
     summary.current = { ...store.currentEntry, status: GlucoseStatus.High, delta: 4 };
-    store.lastUpdated = now - 30 * 60_000;
     await render(CurrentGlucoseWidget);
 
     await expect.element(page.getByText(/30\s?m(in\.?)? ago/)).toBeVisible();
@@ -234,14 +242,20 @@ describe("CurrentGlucoseWidget", () => {
     await expect.element(page.getByText("+4", { exact: true })).not.toBeInTheDocument();
   });
 
+  it("gives a stale reading no range color, and no change beside the battery", async () => {
+    battery.status = uploaderBattery;
+    store.currentEntry.mills = now - 13 * 60_000;
+    summary.current = { ...store.currentEntry, status: GlucoseStatus.High, delta: 4 };
+    await render(CurrentGlucoseWidget);
+
+    await expect.element(page.getByText("62%")).toBeVisible();
+    expect(page.getByText("+4", { exact: true }).elements()).toHaveLength(0);
+    const value = tile().element().querySelector('[data-slot="glucose-value-indicator"] > div');
+    expect(value).toHaveClass("bg-muted");
+  });
+
   it("shows the uploader battery, named for a screen reader, beside the change", async () => {
-    battery.status = {
-      level: 62,
-      display: "62%",
-      status: "ok",
-      devices: { uploader: {} },
-      min: { isCharging: false },
-    };
+    battery.status = uploaderBattery;
     await render(CurrentGlucoseWidget);
 
     await expect.element(page.getByText("62%")).toBeVisible();
@@ -258,7 +272,6 @@ describe("CurrentGlucoseWidget", () => {
     const second = first + 5 * 60_000;
     store.currentEntry = { mills: second, sgv: 130 };
     store.currentBG = 130;
-    store.lastUpdated = second;
     store.now = second + 60_000;
 
     await expect.element(tile()).toMatchTextContent(/^123/);
@@ -288,7 +301,6 @@ describe("CurrentGlucoseWidget", () => {
       const second = first + 5 * 60_000;
       store.currentEntry = { mills: second, sgv: 190 };
       store.currentBG = 190;
-      store.lastUpdated = second;
       store.now = second + 60_000;
       flushSync();
       vi.advanceTimersByTime(PAIR_HOLD_MS);
@@ -326,7 +338,7 @@ describe("CurrentGlucoseWidget", () => {
   });
 
   it("drops the row under the tile when a stale reading has no battery to show", async () => {
-    store.lastUpdated = now - 30 * 60_000;
+    store.currentEntry.mills = now - 30 * 60_000;
     await render(CurrentGlucoseWidget);
     await expect.element(page.getByText(/30\s?m(in\.?)? ago/)).toBeVisible();
 
@@ -337,7 +349,7 @@ describe("CurrentGlucoseWidget", () => {
   });
 
   it("says a stale reading is stale to a screen reader", async () => {
-    store.lastUpdated = now - 30 * 60_000;
+    store.currentEntry.mills = now - 30 * 60_000;
     await render(CurrentGlucoseWidget);
 
     await expect.element(page.getByText("Stale reading")).toBeInTheDocument();

@@ -83,14 +83,24 @@ public interface ISensorGlucoseRepository
     Task<SensorGlucose?> GetLatestUsableOfDeviceAsync(
         Guid patientDeviceId, DateTime from, DateTime to, string? source, CancellationToken ct = default);
 
+    /// <summary>Every reading <see cref="GetLatestUsableOfDeviceAsync"/> chooses among, newest first.</summary>
+    Task<IReadOnlyList<SensorGlucose>> GetUsableOfDeviceAsync(
+        Guid patientDeviceId, DateTime from, DateTime to, string? source, CancellationToken ct = default);
+
     /// <summary>
     /// Counts the readings <see cref="GetTrustedAsync"/> pages through with its default source and
     /// streams: every source, the canonical stream.
     /// </summary>
     Task<int> CountTrustedAsync(DateTime? from, DateTime? to, CancellationToken ct = default);
 
-    /// <summary>When each reading <see cref="CountTrustedAsync"/> counts was taken, in no order.</summary>
-    Task<IReadOnlyList<DateTime>> GetTrustedTimesAsync(DateTime from, DateTime to, CancellationToken ct = default);
+    /// <summary>
+    /// When each reading of the canonical stream with a usable value (<see cref="SensorGlucoseQualityRules.HasUsableValue"/>)
+    /// was taken, in no order.
+    /// </summary>
+    Task<IReadOnlyList<DateTime>> GetUsableTimesAsync(DateTime from, DateTime to, CancellationToken ct = default);
+
+    /// <summary>When the oldest reading <see cref="GetUsableTimesAsync"/> would give was taken, or null without one.</summary>
+    Task<DateTime?> GetFirstUsableTimeAsync(CancellationToken ct = default);
 
     /// <summary>
     /// When each reading of <paramref name="source"/> in [<paramref name="from"/>, <paramref name="to"/>] was taken, in
@@ -105,10 +115,11 @@ public interface ISensorGlucoseRepository
         => CountAsync(from, to, device, source, patientDeviceId: null, ct: ct);
 
     /// <summary>
-    /// The readings of every stream in [<paramref name="from"/>, <paramref name="to"/>] that the
-    /// legacy entries count, which leaves out the untrusted ones as <see cref="GetForEntriesAsync"/> does.
+    /// How many readings <see cref="GetForEntriesAsync"/> pages through for the same window, source and
+    /// <paramref name="streams"/>.
     /// </summary>
-    Task<int> CountForEntriesAsync(DateTime? from, DateTime? to, CancellationToken ct = default);
+    Task<int> CountForEntriesAsync(
+        DateTime? from, DateTime? to, string? source, GlucoseStreams streams, CancellationToken ct = default);
 
     /// <summary>
     /// Partial readings for statistics only; these must not be returned as raw records or projected
@@ -290,14 +301,17 @@ public interface ISensorGlucoseRepository
     /// <returns>Number of records deleted.</returns>
     Task<int> DeleteByTimeRangeAsync(DateTime? from, DateTime? to, WriteOrigin origin, CancellationToken ct = default);
 
+    Task<int> DeleteByClientIdOrTimestampAsync(string clientId, DateTime timestamp, Guid? onlyId, WriteOrigin origin, CancellationToken ct = default);
+
     /// <summary>Soft-deletes every <see cref="SensorGlucose"/> record whose time is one of <paramref name="instants"/>, at least one.</summary>
     /// <returns>Number of records deleted.</returns>
     Task<int> DeleteAtInstantsAsync(IReadOnlyCollection<DateTime> instants, WriteOrigin origin, CancellationToken ct = default);
 
     /// <summary>
     /// Every live reading attributed to <paramref name="patientDeviceId"/> in [<paramref name="from"/>,
-    /// <paramref name="to"/>], oldest first, carrying only <see cref="V4RecordBase.Timestamp"/>,
-    /// <see cref="V4RecordBase.UtcOffset"/> and <see cref="V4RecordBase.DataSource"/>. Unlike the other reads it includes the copies
+    /// <paramref name="to"/>], with or without a value, oldest first, carrying only
+    /// <see cref="V4RecordBase.Timestamp"/>, <see cref="V4RecordBase.UtcOffset"/>,
+    /// <see cref="V4RecordBase.DataSource"/> and <see cref="SensorGlucose.Mgdl"/>. Unlike the other reads it includes the copies
     /// deduplication hides behind another source's primary: the attributed copy of a reading need not
     /// be the one that is shown, and the device's own series must not lose it.
     /// </summary>
@@ -329,9 +343,9 @@ public interface ISensorGlucoseRepository
     /// <summary>
     /// The first arrival of every stream the tenant ever stored a reading from: the earliest
     /// <c>sys_created_at</c> per writer, data source and device, in one grouped read. It is read with
-    /// the member history clamp lifted, since it feeds only replay's internal classification of
-    /// readings as live arrivals or imported history (docs/alerts/engine-semantics.md §8) and no row
-    /// of it reaches the caller.
+    /// the member history clamp lifted, since it feeds only the classification of readings as live
+    /// arrivals or imported history (docs/alerts/engine-semantics.md §8) and no row of it reaches the
+    /// caller, but for an instant inside the caller's own window.
     /// </summary>
     Task<IEnumerable<GlucoseStreamArrival>> GetStreamFirstArrivalsAsync(CancellationToken ct = default);
 
@@ -341,6 +355,12 @@ public interface ISensorGlucoseRepository
     /// </summary>
     Task<IEnumerable<GlucoseStreamReading>> GetStreamReadingsAsync(
         DateTime from, DateTime to, CancellationToken ct = default);
+
+    /// <summary>
+    /// Every live reading with a glucose value dated in [<paramref name="from"/>, <paramref name="to"/>), in no
+    /// order, the copies a canonical read hides included, each with its arrival.
+    /// </summary>
+    Task<IReadOnlyList<GlucoseArrival>> GetArrivalsAsync(DateTime from, DateTime to, CancellationToken ct = default);
 
     /// <summary>
     /// The live readings in [<paramref name="from"/>, <paramref name="to"/>] a

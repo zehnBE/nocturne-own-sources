@@ -1,8 +1,8 @@
 <script lang="ts">
   import { refreshOnTrackerChange } from "#lib/components/trackers/refresh-on-tracker-change.svelte.js";
   import { goto } from "$app/navigation";
+  import { shownAddress } from "#lib/navigation/shown-address.js";
   import { SEVERITY_STYLES, alertLevel, type AlertLevel } from "#lib/utils/severity-style.js";
-  import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import { startQueries } from "#lib/utils/start-queries.js";
   import * as Card from "#lib/components/ui/card/index.js";
@@ -13,7 +13,14 @@
     getDefinitions,
     getInstanceHistory,
   } from "#lib/api/generated/trackers.generated.remote.js";
-  import type { TrackerInstanceDto, TrackerDefinitionDto } from "#lib/api/index.js";
+  import {
+    StatisticsPart,
+    type TrackerInstanceDto,
+    type TrackerDefinitionDto,
+  } from "#lib/api/index.js";
+  import { NotAvailable } from "#lib/components/shared/index.js";
+  import { dayTreatments } from "#lib/utils/access-text.svelte.js";
+  import { readScopeName } from "#lib/constants/scope-labels.svelte.js";
   import { reachedUrgency } from "#lib/components/trackers/schedule.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { calendarShowTirPercent, glucoseUnits } from "#lib/stores/appearance-store.svelte.js";
@@ -24,6 +31,7 @@
   import CalendarHeader from "#lib/components/calendar/CalendarHeader.svelte";
   import CalendarMonthSummary from "#lib/components/calendar/CalendarMonthSummary.svelte";
   import { daysGlucoseCeiling } from "#lib/utils/days-glucose-ceiling.js";
+  import { dayReport } from "#lib/components/dashboard/glucose-chart/day-in-review.js";
   import CalendarDayCell from "#lib/components/calendar/CalendarDayCell.svelte";
   import ExcludedTimeNotice from "#lib/components/reports/ExcludedTimeNotice.svelte";
   import TimeZoneNote from "#lib/components/reports/TimeZoneNote.svelte";
@@ -112,7 +120,7 @@
 
   // Navigation functions
   function updateUrl(date: Date) {
-    const url = new URL(page.url.href);
+    const url = new URL(shownAddress().href);
     const today = thisMonth();
     const isCurrentMonth =
       today.getMonth() === date.getMonth() && today.getFullYear() === date.getFullYear();
@@ -185,11 +193,11 @@
         (day) => day.date,
         (day) => day
       ),
-      maxCarbs: monthData?.maxCarbs ?? 0,
-      maxInsulin: monthData?.maxInsulin ?? 0,
-      maxDiff: monthData?.maxCarbInsulinDiff ?? 0,
     };
   });
+
+  const withheldParts = $derived(punchCardQuery.current?.withheldParts ?? []);
+  const treatmentsWithheld = $derived(withheldParts.includes(StatisticsPart.Treatments));
 
   const glucoseCeiling = $derived(daysGlucoseCeiling(daysData.days.values()));
 
@@ -226,8 +234,11 @@
     return grid;
   });
 
+  const openedReport = $derived(dayReport());
+
   function handleDayClick(day: DayStats) {
-    goto(resolve(`reports/day-in-review?date=${day.date}`));
+    // eslint-disable-next-line svelte/no-navigation-without-resolve -- dayReport resolves it
+    if (openedReport && day.date) goto(openedReport.href(day.date));
   }
 
   const monthSummary = $derived(
@@ -314,7 +325,7 @@
     completingDefinition = null;
     completingDefaultDate = null;
     // eslint-disable-next-line svelte/no-navigation-without-resolve -- reloads the current page's URL, already resolved
-    goto(page.url.toString(), { refreshAll: true });
+    goto(shownAddress().href, { refreshAll: true });
   }
 </script>
 
@@ -390,6 +401,16 @@
               ]}
               class="mb-2"
             />
+            <!-- The days without glucose show no figure, so nothing else would say what is left out. -->
+            {#if withheldParts.includes(StatisticsPart.Glucose)}
+              <NotAvailable
+                parts={[
+                  readScopeName("glucose.read"),
+                  ...(treatmentsWithheld ? dayTreatments() : []),
+                ]}
+                class="pt-0 pb-2 text-sm"
+              />
+            {/if}
             {#if punchCardQuery.current?.timeZoneUnavailableReason}
               <p class="text-sm text-muted-foreground">
                 <TimeZoneNote reason={punchCardQuery.current.timeZoneUnavailableReason}>
@@ -429,6 +450,8 @@
                         {units}
                         {unitLabel}
                         {glucoseCeiling}
+                        {treatmentsWithheld}
+                        opens={openedReport?.opens}
                         {handleDayClick}
                         {getDefinition}
                         {getTrackerLevel}
@@ -442,7 +465,7 @@
               </div>
             </div>
 
-            <CalendarMonthSummary {monthSummary} {units} {unitLabel} />
+            <CalendarMonthSummary {monthSummary} {units} {unitLabel} {treatmentsWithheld} />
           </Card.Content>
         </Card.Root>
       </div>

@@ -70,7 +70,7 @@ public class Entry : ProcessableDocumentBase
     /// Nightscout entries use "date" as their primary timestamp; "mills" is not always present.
     /// </summary>
     [JsonPropertyName("date")]
-    [JsonConverter(typeof(FlexibleLongConverter))]
+    [JsonConverter(typeof(FlexibleMillsConverter))]
     public long DateMills
     {
         // Nightscout emits "date" and "mills" with the same value on every entry it returns, and
@@ -93,7 +93,7 @@ public class Entry : ProcessableDocumentBase
             // If date is not set but we have mills, calculate it
             if (_date == null && _mills > 0)
             {
-                return _mills.ToUtcDateTime();
+                return RepresentableInstant.Of(_mills);
             }
             // If date is not set but we have dateString, parse it
             if (_date == null && UploaderTimestamp.TryParse(_dateString, out var parsedDate))
@@ -120,9 +120,9 @@ public class Entry : ProcessableDocumentBase
                 return IsoTimestamp.Format(_date.Value);
             }
             // If dateString is not set but we have mills, format it
-            if (string.IsNullOrEmpty(_dateString) && _mills > 0)
+            if (string.IsNullOrEmpty(_dateString) && _mills > 0 && RepresentableInstant.Of(_mills) is { } at)
             {
-                return IsoTimestamp.Format(DateTimeOffset.FromUnixTimeMilliseconds(_mills));
+                return IsoTimestamp.Format(at);
             }
             return _dateString;
         }
@@ -161,6 +161,9 @@ public class Entry : ProcessableDocumentBase
     /// because it is the canonical mg/dL value and <c>sgv</c> is the legacy wire field.
     /// </summary>
     public double GlucoseMgdl() => Mgdl != 0 ? Mgdl : Sgv ?? 0;
+
+    /// <summary>Whether <see cref="GlucoseMgdl"/> is a glucose value: an upload without one is stored as 0.</summary>
+    public bool HasGlucose() => GlucoseMgdl() > 0;
 
     /// <summary>
     /// Direction of glucose trend as string for legacy compatibility

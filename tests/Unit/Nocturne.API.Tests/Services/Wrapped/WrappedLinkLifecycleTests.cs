@@ -19,8 +19,10 @@ using Nocturne.Core.Contracts.Platform;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Wrapped;
+using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
+using Nocturne.Infrastructure.Data.Security;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
 using SkiaSharp;
@@ -89,9 +91,12 @@ public sealed class WrappedLinkLifecycleTests : IDisposable
 
     private INocturneDbContextFactory Contexts() => _db.CreateContext().AsFactory();
 
-    private WrappedLinkService Service() => new(
+    private INocturneDbContextFactory Contexts(FirstTransactionFault fault) => new SuppliedContextFactory(
+        () => new NocturneDbContext(TransactionFaultOptions.RetryingSqlite(_db.Connection, fault)) { TenantId = Tenant });
+
+    private WrappedLinkService Service(FirstTransactionFault? fault = null) => new(
         _wrapped.Object,
-        Contexts(),
+        fault is null ? Contexts() : Contexts(fault),
         new SubjectRepository(Contexts(), AccountLinkRoutes.Off, time: TimeProvider.System),
         SettableTenantAccessor.Resolved(Tenant, slug: "test"),
         new ShareTokenGenerator(),
@@ -114,6 +119,56 @@ public sealed class WrappedLinkLifecycleTests : IDisposable
     private WrappedPublicReader Reader() => new(
         _db.CreateContext(Guid.Empty).AsFactory(), new TenantRepository(_db.CreateContext(Guid.Empty).AsFactory()), _cache, _time);
 
+    private async Task PauseAsync(Guid subject, DateTime? pausedAt)
+    {
+        await using var db = _db.CreateContext();
+        var member = await db.TenantMembers.FirstOrDefaultAsync(m => m.SubjectId == subject);
+        if (member is null)
+        {
+            member = new TenantMemberEntity { Id = Guid.CreateVersion7(), TenantId = Tenant, SubjectId = subject };
+            db.TenantMembers.Add(member);
+        }
+
+        member.PausedAt = pausedAt;
+        await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task A_link_serves_neither_its_snapshot_nor_its_images_while_its_maker_is_paused_and_serves_them_again_after()
+    {
+        var token = TokenOf((await CreateStoryAsync()).Link!);
+        await PauseAsync(_subject, pausedAt: null);
+        (await Reader().ReadAsync(token, CancellationToken.None)).Should().NotBeNull("a member who is not paused stops nothing");
+        var image = (await Reader().ReadImageAsync(token, WrappedCardFormat.Card, [], CancellationToken.None))!;
+
+        await PauseAsync(_subject, _time.GetUtcNow().UtcDateTime);
+
+        (await Reader().ReadAsync(token, CancellationToken.None)).Should().BeNull();
+        (await Reader().ReadImageAsync(token, WrappedCardFormat.Card, [], CancellationToken.None)).Should().BeNull();
+        (await Reader().ReadImageAsync(token, WrappedCardFormat.Card, [image.Sha256], CancellationToken.None)).Should().BeNull();
+
+        await PauseAsync(_subject, pausedAt: null);
+
+        (await Reader().ReadAsync(token, CancellationToken.None)).Should().NotBeNull();
+        (await Reader().ReadImageAsync(token, WrappedCardFormat.Card, [], CancellationToken.None)).Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task A_link_goes_on_while_another_member_is_paused_or_its_maker_is_no_member()
+    {
+        var token = TokenOf((await CreateStoryAsync()).Link!);
+        var other = Guid.CreateVersion7();
+        await using (var db = _db.CreateContext())
+        {
+            db.Subjects.Add(new SubjectEntity { Id = other, Name = "Sam" });
+            await db.SaveChangesAsync();
+        }
+
+        await PauseAsync(other, _time.GetUtcNow().UtcDateTime);
+
+        (await Reader().ReadAsync(token, CancellationToken.None)).Should().NotBeNull();
+    }
+
     /// <summary>The public controller over <see cref="Reader"/>, on the wrapped host unless <paramref name="wrappedHost"/> is false.</summary>
     private WrappedPublicController Public(bool wrappedHost = true, string? ifNoneMatch = null)
     {
@@ -132,10 +187,10 @@ public sealed class WrappedLinkLifecycleTests : IDisposable
 
     private static string TokenOf(WrappedLinkDto link) => link.Url!.Split('/')[^1];
 
-    private async Task PurgeAsync()
+    private async Task PurgeAsync(FirstTransactionFault? fault = null)
     {
         var services = new ServiceCollection()
-            .AddSingleton(Contexts())
+            .AddSingleton(fault is null ? Contexts() : Contexts(fault))
             .AddSingleton<IMemoryCache>(_cache)
             .BuildServiceProvider();
         await new WrappedLinkPurgeJob(NullLogger<WrappedLinkPurgeJob>.Instance).RunAsync(
@@ -218,6 +273,27 @@ public sealed class WrappedLinkLifecycleTests : IDisposable
     }
 
     [Fact]
+    public async Task ARouteEvictedWhileItIsReadIsNotKept()
+    {
+        var link = (await CreateStoryAsync()).Link!;
+        var platform = _db.CreateContext(Guid.Empty).AsFactory();
+        var contexts = new Mock<INocturneDbContextFactory>();
+        contexts.Setup(c => c.CreatePlatformAsync(It.IsAny<CancellationToken>())).Returns((CancellationToken ct) =>
+        {
+            WrappedPublicReader.Evict(_cache, CredentialHash.ShareToken(TokenOf(link)));
+            return platform.CreatePlatformAsync(ct);
+        });
+        contexts.Setup(c => c.CreateSystemPinnedAsync(Tenant, It.IsAny<CancellationToken>()))
+            .Returns((Guid tenant, CancellationToken ct) => platform.CreateSystemPinnedAsync(tenant, ct));
+        var reader = new WrappedPublicReader(contexts.Object, new TenantRepository(platform), _cache, _time);
+
+        (await reader.ReadAsync(TokenOf(link), CancellationToken.None)).Should().NotBeNull();
+        await reader.ReadAsync(TokenOf(link), CancellationToken.None);
+
+        contexts.Verify(c => c.CreatePlatformAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Fact]
     public async Task ADeleteStopsTheReadAndForgetsThePayloadTheImagesAndTheRoute()
     {
         var link = (await CreateStoryAsync()).Link!;
@@ -294,6 +370,27 @@ public sealed class WrappedLinkLifecycleTests : IDisposable
         second.Created.Should().BeTrue();
         (await Reader().ReadAsync(TokenOf(first), CancellationToken.None)).Should().BeNull();
         (await Reader().ReadAsync(TokenOf(second.Link!), CancellationToken.None)).Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARouteWhoseRemovalLandedAndThrewIsNoLongerCached(bool purges)
+    {
+        var link = (await CreateStoryAsync()).Link!;
+        (await Reader().ReadAsync(TokenOf(link), CancellationToken.None)).Should().NotBeNull();
+        _cache.Count.Should().Be(1, "the read cached the route");
+        var fault = TransactionFaultOptions.LandedCommitThrows();
+        if (purges)
+            _time.SetUtcNow(new DateTimeOffset(ExpiresAtUtc.AddDays(1)));
+
+        var remove = purges
+            ? () => PurgeAsync(fault)
+            : (Func<Task>)(() => Service(fault).DeleteAsync(link.Id, _subject, CancellationToken.None));
+
+        await remove.Should().ThrowAsync<IOException>();
+        fault.Fired.Should().BeTrue();
+        _cache.Count.Should().Be(0);
     }
 
     [Fact]
@@ -405,6 +502,7 @@ public sealed class WrappedLinkLifecycleTests : IDisposable
 
         result.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<WrappedPublicLink>()
             .Which.Story.Should().NotBeNull();
+        typeof(WrappedPublicLink).GetProperties().Select(p => p.Name).Should().NotContain("ExpiresAt");
         controller.Response.Headers.CacheControl.ToString().Should().Be("private, no-store");
         controller.Response.Headers["X-Robots-Tag"].ToString().Should().Be(WrappedPublicController.RobotsTag);
     }

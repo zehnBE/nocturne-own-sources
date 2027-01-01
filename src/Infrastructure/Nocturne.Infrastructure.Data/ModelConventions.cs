@@ -23,13 +23,6 @@ internal static class ModelConventions
     /// </summary>
     internal static void ConfigureSharedRecordIndexes(ModelBuilder modelBuilder)
     {
-        foreach (var entity in TimestampIndexedEntities.Select(t => modelBuilder.Entity(t)))
-        {
-            entity.HasIndex(nameof(IObservationTimestamped.Timestamp))
-                .HasDatabaseName($"ix_{entity.Metadata.GetTableName()}_timestamp")
-                .IsDescending();
-        }
-
         // Every table SourceTimestampIndexedEntities names gets the index, whether or not a connector
         // watermarks it. The connector watermark -- V4RepositoryBase.GetLatestTimestampAsync and
         // ObservedHealthSeriesRepository.GetLatestTimestampAsync -- asks for the newest timestamp of
@@ -61,12 +54,12 @@ internal static class ModelConventions
                 .HasFilter("deleted_at IS NULL");
         }
 
-        // The connector page's per-source count (CountsBySourceAsync, every table in V4RecordTables.All)
+        // The connector page's per-source count (CountsBySourceAsync, every table in V4RecordTables.Attributed)
         // and stats (StatsBySourceAsync, the same tables) read the rows only their Device names as ranges
         // of this index (SourceFilter.Parts). Without it each read goes through the tenant's rows of
         // that table, for every connector on every page load. Rows a connector writes usually carry
         // its id in both handles, so the ranges that leave out DataSource = Device are usually empty.
-        foreach (var entity in V4RecordTables.All
+        foreach (var entity in V4RecordTables.Attributed
                      .Select(t => t.Entity)
                      .Where(typeof(ISourcedEntity).IsAssignableFrom)
                      .Select(t => modelBuilder.Entity(t)))
@@ -161,11 +154,11 @@ internal static class ModelConventions
 
         // Every soft-deleted row, for the isValid:false upload paths, which ask whichever way a row
         // was deleted (GetDeletedLegacyIdsAsync, DecomposedTreatmentTable.DeletedAsync). Without it
-        // the lookup walks every tenant's deleted rows through ix_<table>_deleted_at: 133 ms and 49k
-        // buffers for 200 ids on a tenant of 1.5M sensor_glucose rows, 4% deleted, on an instance
-        // twice that. The tombstone index above cannot be widened to serve it: EF folds the
-        // tombstone arm of WhereBlocksRecreation to a bare deleted_by_user, which only the
-        // user-tombstone index's filter implies.
+        // the lookup walks the deleted rows, off an index that does not hold their legacy id: 133 ms and
+        // 49k buffers for 200 ids on a tenant of 1.5M sensor_glucose rows, 4% deleted, on an instance
+        // twice that, measured while that index held every tenant's rows. The tombstone index above
+        // cannot be widened to serve it: EF folds the tombstone arm of WhereBlocksRecreation to a bare
+        // deleted_by_user, which only the user-tombstone index's filter implies.
         foreach (var entity in DeletedLegacyIdLookupEntities.Select(t => modelBuilder.Entity(t)))
         {
             var name = $"ix_{entity.Metadata.GetTableName()}_tenant_legacy_id_deleted";
@@ -173,6 +166,41 @@ internal static class ModelConventions
                 .HasDatabaseName(name)
                 .HasFilter($"{LegacyIdColumn(entity)} IS NOT NULL AND deleted_at IS NOT NULL");
         }
+
+        // The lists of deleted rows, newest delete first. Two families, because neither serves the other's
+        // read: an index of the user's deletes lacks the rows ListDeleted also shows, and off an index of
+        // every deleted row the user's list fetches each row the system swept before it. For 9 user deletes
+        // behind 100k swept rows of one tenant that took 136 ms and 56k buffers, against 0.03 ms and 10.
+        // DeletedRowsReadEntities take the first family's index for its tenant and filter alone: their reads need no order.
+        foreach (var entity in DeletedListedEntities.Concat(DeletedRowsReadEntities).Select(t => modelBuilder.Entity(t)))
+        {
+            entity.HasIndex(nameof(ITenantScoped.TenantId), nameof(ISoftDeletable.DeletedAt), nameof(IIdentified.Id))
+                .HasDatabaseName($"ix_{entity.Metadata.GetTableName()}_tenant_deleted_at")
+                .IsDescending(false, true, true)
+                .HasFilter("deleted_at IS NOT NULL");
+        }
+
+        foreach (var entity in UserDeletedListedEntities.Select(t => modelBuilder.Entity(t)))
+        {
+            var name = $"ix_{entity.Metadata.GetTableName()}_tenant_user_deleted_at";
+            entity.HasIndex([nameof(ITenantScoped.TenantId), nameof(ISoftDeletable.DeletedAt), nameof(IIdentified.Id)], name)
+                .HasDatabaseName(name)
+                .IsDescending(false, true, true)
+                .HasFilter("deleted_by_user");
+        }
+
+        // A pull asks for a hash of live and deleted rows alike, so these are not partial on deleted_at.
+        foreach (var entity in WireHashedEntities.Select(t => modelBuilder.Entity(t)))
+        {
+            entity.HasIndex(nameof(ITenantScoped.TenantId), nameof(IWireHashedKey.LegacyIdHash))
+                .HasDatabaseName($"ix_{entity.Metadata.GetTableName()}_tenant_legacy_id_hash")
+                .HasFilter("legacy_id_hash IS NOT NULL");
+        }
+
+        modelBuilder.Entity<CarbIntakeEntity>()
+            .HasIndex(e => new { e.TenantId, e.SplitCarbsHash })
+            .HasDatabaseName("ix_carb_intakes_tenant_split_carbs_hash")
+            .HasFilter("split_carbs_hash IS NOT NULL");
 
         // Matches HistoryPage's (sys_updated_at, id) order under the tenant filter, so a poll reads
         // its page off the index instead of sorting the tenant's whole table. Not partial on
@@ -215,12 +243,6 @@ internal static class ModelConventions
         }
 
         foreach (var entity in V4ProfileNamedEntities.Select(t => modelBuilder.Entity(t)))
-        {
-            entity.HasIndex(nameof(BasalScheduleEntity.ProfileName))
-                .HasDatabaseName($"ix_{entity.Metadata.GetTableName()}_profile_name");
-        }
-
-        foreach (var entity in V4ProfileScheduleEntities.Select(t => modelBuilder.Entity(t)))
         {
             entity.HasIndex(
                     nameof(ITenantScoped.TenantId),
@@ -290,22 +312,31 @@ internal static class ModelConventions
     private static readonly ValueConverter<string[], string> EditedFieldsConverter =
         new(names => string.Join(',', names), names => names.Split(',', StringSplitOptions.RemoveEmptyEntries));
 
-    private static readonly ValueComparer<string[]> EditedFieldsComparer = new(
-        (left, right) => (left ?? Array.Empty<string>()).SequenceEqual(right ?? Array.Empty<string>()),
-        names => names.Aggregate(0, (hash, name) => HashCode.Combine(hash, name)),
-        names => names.ToArray());
+    private static readonly ValueConverter<Guid[], string> StayedCopyIdsConverter =
+        new(ids => string.Join(',', ids), ids => ids.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(Guid.Parse).ToArray());
 
     /// <summary>
-    /// Stores <see cref="IPersonEditedEntity.EditedFields"/> as one text. The insert by arrays
-    /// (<see cref="ArrayInsertExtensions"/>) sends an array for each column, so it cannot write an array column.
+    /// Stores <see cref="IPersonEditedEntity.EditedFields"/> and <see cref="IKeepsStayedCopies.StayedCopyIds"/> as one text
+    /// each. The insert by arrays (<see cref="ArrayInsertExtensions"/>) sends an array for each column, so it cannot write
+    /// an array column.
     /// </summary>
-    internal static void ConfigureEditedFields(ModelBuilder modelBuilder)
+    internal static void ConfigureListsStoredAsText(ModelBuilder modelBuilder)
     {
-        foreach (var edited in modelBuilder.Model.GetEntityTypes()
-                     .Where(e => typeof(IPersonEditedEntity).IsAssignableFrom(e.ClrType)).ToList())
+        StoreAsText<IPersonEditedEntity, string>(modelBuilder, nameof(IPersonEditedEntity.EditedFields), EditedFieldsConverter);
+        StoreAsText<IKeepsStayedCopies, Guid>(modelBuilder, nameof(IKeepsStayedCopies.StayedCopyIds), StayedCopyIdsConverter);
+    }
+
+    private static void StoreAsText<TRow, TItem>(ModelBuilder modelBuilder, string property, ValueConverter<TItem[], string> converter)
+        where TItem : notnull
+    {
+        var comparer = new ValueComparer<TItem[]>(
+            (left, right) => (left ?? Array.Empty<TItem>()).SequenceEqual(right ?? Array.Empty<TItem>()),
+            items => items.Aggregate(0, (hash, item) => HashCode.Combine(hash, item)),
+            items => items.ToArray());
+        foreach (var entity in modelBuilder.Model.GetEntityTypes().Where(e => typeof(TRow).IsAssignableFrom(e.ClrType)).ToList())
         {
-            modelBuilder.Entity(edited.ClrType).Property<string[]>(nameof(IPersonEditedEntity.EditedFields))
-                .HasConversion(EditedFieldsConverter, EditedFieldsComparer)
+            modelBuilder.Entity(entity.ClrType).Property<TItem[]>(property)
+                .HasConversion(converter, comparer)
                 .HasColumnType("text")
                 .IsRequired(false);
         }

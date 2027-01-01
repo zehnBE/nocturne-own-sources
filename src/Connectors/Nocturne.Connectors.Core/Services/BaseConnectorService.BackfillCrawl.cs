@@ -25,6 +25,9 @@ public abstract partial class BaseConnectorService<TConfig> : IBackfillBudgeted
     /// <summary>When a background run's backfill crawls stop taking pages; null outside one.</summary>
     private DateTimeOffset? _backfillDeadline;
 
+    /// <summary>Whether this is a background run, which is stopped after <see cref="ConnectorRunLimits.PerTenantSyncTimeout"/>.</summary>
+    protected bool BackfillBudgetArmed => _backfillDeadline is not null;
+
     /// <summary>Whether a background run has spent <see cref="BackfillBudget"/>; never so on a range.</summary>
     protected bool BackfillBudgetSpent => _backfillDeadline is { } deadline && Clock.GetUtcNow() >= deadline;
 
@@ -342,9 +345,10 @@ public abstract partial class BaseConnectorService<TConfig> : IBackfillBudgeted
                 through = reached;
         }
 
+        // A record that lasts can be listed for the range and have started before it.
         Task OweAsync() =>
             (progress.Lowest ?? progress.FirstUnpublished) is { } top
-                ? WriteAsync(AddGap([], collection, new Gap(from, top).Hull(owed)))
+                ? WriteAsync(AddGap([], collection, new Gap(from, TimeBounds.Later(top, from)).Hull(owed)))
                 : Task.CompletedTask;
 
         async Task WriteAheadAsync()

@@ -1,8 +1,10 @@
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Nocturne.API.Authorization;
 using Nocturne.API.Helpers;
 using Nocturne.API.Services.Realtime;
+using Nocturne.API.Services.Uploads;
 using Nocturne.API.Services.V4;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Core.Clinical.Treatments;
@@ -15,6 +17,7 @@ using Nocturne.Core.Contracts.Uploads;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
+using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Queries;
 using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data.Services;
@@ -48,6 +51,7 @@ internal class TreatmentService : ITreatmentService
     private readonly ServedTreatmentEvents _told;
     private readonly V4TreatmentChanges? _meals;
     private readonly ServedRowChanges? _rowChanges;
+    private readonly TreatmentTelling? _telling;
 
     /// <summary>
     /// Initializes a new instance of <see cref="TreatmentService"/>.
@@ -65,6 +69,7 @@ internal class TreatmentService : ITreatmentService
     /// <param name="overlapping">The writes that overlap this scope's; none in tests of one write.</param>
     /// <param name="meals">Sends the meals that do not go upstream as one document; none in tests that send none.</param>
     /// <param name="rowChanges">Announces the writes that name rows; none in tests that do not look.</param>
+    /// <param name="telling">Told that this service tells of its own writes; none in tests where no one else would.</param>
     public TreatmentService(
         ITreatmentStore store,
         ITreatmentDecomposer decomposer,
@@ -78,12 +83,17 @@ internal class TreatmentService : ITreatmentService
         HiddenTreatmentCopies? hiddenCopies = null,
         OverlappingWrites? overlapping = null,
         V4TreatmentChanges? meals = null,
-        ServedRowChanges? rowChanges = null)
+        ServedRowChanges? rowChanges = null,
+        TreatmentTelling? telling = null)
     {
         _meals = meals;
         _rowChanges = rowChanges;
         _overlapping = overlapping;
-        _told = new ServedTreatmentEvents(events, overlapping, rows => store.ReadServedRowsAsync(rows, CancellationToken.None));
+        _telling = telling;
+        _told = new ServedTreatmentEvents(
+            events, overlapping, rows => store.ReadServedRowsAsync(rows, CancellationToken.None),
+            (copies, besideStored) => store.ReadReshapedAsync(copies, besideStored, CancellationToken.None), logger,
+            rows => store.ReadWithheldFromLoopsAsync(rows, CancellationToken.None));
         _hiddenCopies = hiddenCopies;
         _services = services;
         _rejected = rejected;
@@ -135,17 +145,25 @@ internal class TreatmentService : ITreatmentService
         _store.GetToEditAsync(id, cancellationToken);
 
     /// <inheritdoc />
+    public Task<Treatment?> GetWholeTreatmentToEditAsync(string id, CancellationToken cancellationToken = default) =>
+        _store.GetWholeToEditAsync(id, cancellationToken);
+
+    /// <inheritdoc />
     public async Task<Treatment?> GetUploadedTreatmentAsync(string id, CancellationToken cancellationToken = default) =>
         (await _store.GetUploadAsync(id, cancellationToken))?.Treatment;
 
     /// <inheritdoc />
     public Task<IReadOnlyList<Treatment>> GetUploadsAtAsync(long mills, CancellationToken cancellationToken = default) =>
-        _store.GetUploadsAtAsync(mills, cancellationToken);
+        _store.GetUploadsAtAsync([mills], cancellationToken);
 
     /// <inheritdoc />
     public Task<Treatment?> GetLatestTreatmentOfTypeAsync(
         string eventType, long fromMills, long toMills, CancellationToken cancellationToken = default) =>
         _store.GetLatestOfTypeAsync(eventType, fromMills, toMills, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<string> GetCurrentTreatmentIdAsync(string id, CancellationToken cancellationToken = default) =>
+        _store.GetCurrentIdAsync(id, cancellationToken);
 
     /// <inheritdoc />
     public async Task<bool> IsTreatmentDeletedByUserAsync(
@@ -163,6 +181,11 @@ internal class TreatmentService : ITreatmentService
         await _store.QueryAsync(query, cancellationToken);
 
     /// <inheritdoc />
+    public Task<IReadOnlyList<Treatment>> GetDosesByRangeAsync(
+        long fromMills, long toMills, CancellationToken cancellationToken = default) =>
+        _store.GetDosesByRangeAsync(fromMills, toMills, cancellationToken);
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<Treatment>> GetTreatmentsByRangeAsync(
         long fromMills, long toMills, CancellationToken cancellationToken = default)
     {
@@ -174,41 +197,199 @@ internal class TreatmentService : ITreatmentService
         Treatment treatment, bool upload, CancellationToken cancellationToken = default)
     {
         var stored = await FindSameEventAsync(treatment, _store, upload, cancellationToken);
-        return upload ? stored?.RecordId?.ToString() ?? stored?.Id : stored?.Id;
+        return stored is null ? null : IdOfMatch(stored, upload);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<Treatment, string>> FindSameEventIdsAsync(
+        IReadOnlyCollection<Treatment> treatments, bool upload, CancellationToken cancellationToken = default) =>
+        (await FindSameEventsAsync(treatments, _store, upload, cancellationToken))
+        .ToDictionary(match => match.Key, match => IdOfMatch(match.Value, upload));
+
+    private static string IdOfMatch(Treatment stored, bool upload) =>
+        upload && stored.RecordId is { } recordId ? recordId.ToString() : stored.Id!;
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// For a history-clamped caller the switch is looked for in a scope that reads as no one
+    /// (<see cref="TenantJobScope"/>), as its write reaches a hidden record too, and only the answer leaves it.
+    /// </remarks>
+    public async Task<bool> ReachesAProfileSwitchAsync(
+        IReadOnlyCollection<Treatment> written, IReadOnlyCollection<string> ids, bool create,
+        CancellationToken cancellationToken = default)
+    {
+        string[] named =
+        [
+            .. ids.Where(id => !string.IsNullOrWhiteSpace(id))
+                .Concat(written.SelectMany(TreatmentDecomposer.IdentitiesOf))
+                .Distinct(StringComparer.Ordinal),
+        ];
+        if (named.Length == 0)
+            return false;
+
+        if (_services?.GetService<ICategoryReadContext>() is not { IsHistoryClamped: true })
+            return await _store.NamesAProfileSwitchAsync(named, create, cancellationToken);
+
+        await using var job = TenantJobScope.Open(
+            _services, _services.GetRequiredService<ITenantAccessor>().Context, SameEventActor);
+        return await job.ServiceProvider.GetRequiredService<ITreatmentStore>().NamesAProfileSwitchAsync(named, create, cancellationToken);
     }
 
     /// <inheritdoc />
     /// <remarks>
-    /// The stored meal is found in a scope that reads as no one (<see cref="TenantJobScope"/>), and only the
-    /// match decision reads it. The meal is written under its legacy id with the client ids it keeps
+    /// It is written under the legacy id of the stored treatment with the client ids it keeps
     /// (<see cref="TreatmentClientId.KeepStored"/>), split as <see cref="CreateV1TreatmentsAsync"/> splits it. A
-    /// POST's replace is an upload, as <see cref="ReplaceV1TreatmentAsync"/> writes a shown meal, and a PUT's is
+    /// POST's replace is an upload, as <see cref="ReplaceV1TreatmentAsync"/> writes a shown treatment, and a PUT's is
     /// an edit, as <see cref="UpdateV1TreatmentAsync"/> writes one. The answer is as <see cref="HiddenMatchEcho"/>
-    /// says. A hidden meal stored without a legacy id is not matched, so a clamped re-send of it is stored again.
+    /// says. One <see cref="FindHiddenAsync"/> leaves out is stored again.
     /// </remarks>
     public async Task<Treatment?> ReplaceHiddenSameEventAsync(
         Treatment treatment, bool upload, CancellationToken cancellationToken = default)
     {
-        if (_services is null
-            || !PreBolusSplit.Applies(treatment)
-            || _services.GetService<ICategoryReadContext>() is not { IsHistoryClamped: true })
+        if (await FindHiddenAsync(
+                EarliestOf(treatment), store => FindSameEventAsync(treatment, store, upload, cancellationToken), cancellationToken) is not { } stored)
             return null;
 
-        Treatment? stored;
-        await using (var job = TenantJobScope.Open(
-                         _services, _services.GetRequiredService<ITenantAccessor>().Context, SameEventActor))
-            stored = await FindSameEventAsync(
-                treatment, job.ServiceProvider.GetRequiredService<ITreatmentStore>(), upload, cancellationToken);
-        if (stored is not { LegacyId: { Length: > 0 } key })
-            return null;
-
+        var over = WrittenOver(treatment, stored, stored.LegacyId);
+        SettleLengthOver(over, stored);
+        over.LeavesCarbs = TreatmentFallbackKey.LeavesCarbs(over);
         // Stryker disable once Conditional,Boolean : only HistoryClampedResendIntegrationTests reaches this path, whose PUT and POST cases pin each mode and the split
         var written = await CreateAsync(
-            [WrittenOver(treatment, stored, key)], splitPreBolus: true, WriteOrigin.Live,
+            [over], splitPreBolus: true, WriteOrigin.Live,
             upload ? TreatmentWriteMode.Upload : TreatmentWriteMode.Edit, cancellationToken);
-        // Stryker disable once Linq : only HistoryClampedResendIntegrationTests reaches this path, and a write of one meal lands one
-        return HiddenMatchEcho(TreatmentEcho.InSubmittedOrder(written).FirstOrDefault(), treatment);
+        return HiddenMatchEcho(written, treatment, stored);
     }
+
+    /// <inheritdoc />
+    public bool MayRepeatHidden(Treatment treatment) => CanBeHidden(EarliestOf(treatment));
+
+    private static long EarliestOf(Treatment treatment) =>
+        Math.Min(treatment.Mills, PreBolusSplit.AsStored(treatment).Mills);
+
+    /// <inheritdoc />
+    public Task<Treatment?> FindRepeatedDocumentAsync(Treatment treatment, CancellationToken cancellationToken = default) =>
+        FindRepeatedDocumentAsync(treatment, _store, cancellationToken);
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// Written as <see cref="ReplaceHiddenSameEventAsync"/> writes a POST, but whole.
+    /// </remarks>
+    public async Task<Treatment?> ReplaceHiddenDocumentAsync(
+        Treatment treatment, Func<Treatment, bool> mayReplace, CancellationToken cancellationToken = default)
+    {
+        if (await FindHiddenAsync(
+                treatment.Mills, store => FindRepeatedDocumentAsync(treatment, store, cancellationToken), cancellationToken) is not { } stored
+            || !mayReplace(stored))
+            return null;
+
+        var over = WrittenOver(treatment, stored, stored.LegacyId);
+        over.LeavesCarbs = TreatmentFallbackKey.LeavesCarbsOf(over, stored);
+        var written = await CreateAsync(
+            [over], splitPreBolus: false, WriteOrigin.Live, TreatmentWriteMode.Upload, cancellationToken);
+        return written.Rejected is [{ Reason: var reason }]
+            ? throw new TreatmentRefusedException(reason)
+            : HiddenMatchEcho(written, treatment, stored);
+    }
+
+    /// <inheritdoc cref="ITreatmentService.FindRepeatedDocumentAsync"/>
+    private static async Task<Treatment?> FindRepeatedDocumentAsync(
+        Treatment treatment, ITreatmentStore store, CancellationToken cancellationToken)
+    {
+        // A time and an event type name no treatment to delete (V1 TreatmentsController.ReplaceSameEventAsync).
+        if (treatment.IsValid == false || treatment.Mills <= 0 || !RepresentableInstant.Holds(treatment.Mills))
+            return null;
+
+        var typed = treatment.ShallowCopy();
+        typed.EventType = UntypedTreatment.TypeOf(treatment);
+        var uploads = await store.GetUploadsAtAsync([treatment.Mills], cancellationToken);
+        if (uploads.Count == 0)
+            return null;
+
+        IReadOnlyList<Treatment> ofTheApp = [.. TreatmentFallbackKey.OfTheApp(typed, uploads).OrderBy(DoseDistance)];
+        var own = await FindUploadBesideDoseAsync(ofTheApp)
+            ?? ofTheApp.FirstOrDefault(IsRepeated)
+            ?? await FindUploadBesideDoseAsync(uploads.OrderByDescending(IsOfTheUploader).ThenBy(DoseDistance));
+        var served = (await store.GetByRangeAsync(treatment.Mills, treatment.Mills, cancellationToken)).Where(IsRepeated);
+        // A part of the upload that reads show apart from its dose is sent again as they show it.
+        return own is null
+            ? served.OrderByDescending(IsOfTheUploader).ThenBy(DoseDistance).FirstOrDefault()
+            : served.FirstOrDefault(part => own.LegacyId is { Length: > 0 } && part.LegacyId == own.LegacyId && DoseDistance(part) == 0) ?? own;
+
+        bool IsOfTheUploader(Treatment stored) => TreatmentFallbackKey.IsSameUploader(typed, stored);
+
+        int DoseDistance(Treatment stored) => TreatmentFallbackKey.DoseDistance(typed, stored);
+
+        bool IsRepeated(Treatment stored) =>
+            EffectiveProfileSwitch.AreAlike(typed, stored) && TreatmentFallbackKey.IsSameV3Document(typed, stored);
+
+        // The first upload that the treatment repeats with its dose. A dose sent as a profile switch is served as no switch.
+        async Task<Treatment?> FindUploadBesideDoseAsync(IEnumerable<Treatment> stored)
+        {
+            var asServed = typed.ShallowCopy();
+            foreach (var dose in stored)
+            {
+                asServed.EventType = dose.EventType;
+                if (TreatmentFallbackKey.IsSameV3Document(asServed, dose)
+                    && await UploadBesideDoseAsync(store, dose, typed.EventType, cancellationToken) is { } upload)
+                    return upload;
+            }
+
+            return null;
+        }
+    }
+
+    /// <inheritdoc />
+    public Task<Treatment?> GetUploadBesideDoseAsync(
+        Treatment dose, string? eventType, CancellationToken cancellationToken = default) =>
+        UploadBesideDoseAsync(_store, dose, eventType, cancellationToken);
+
+    private static async Task<Treatment?> UploadBesideDoseAsync(
+        ITreatmentStore store, Treatment stored, string? eventType, CancellationToken cancellationToken) =>
+        eventType is not null && stored.EventType != eventType && (stored.Insulin is > 0 || TreatmentFallbackKey.HoldsFood(stored))
+            ? await store.GetUploadBesideDoseAsync(stored, eventType, cancellationToken)
+            : null;
+
+    /// <summary>
+    /// What <paramref name="find"/> finds in a scope that reads as no one (<see cref="TenantJobScope"/>), for a caller whose
+    /// history clamp can hide a treatment at <paramref name="earliest"/>; null for any other. Only the match decision may
+    /// read it.
+    /// </summary>
+    /// <remarks>
+    /// Null too for one that a write under its legacy id cannot replace. One stored through v4 has no such id. Carbs and a
+    /// calculation served apart from the bolus they were sent with share its id, so the write would drop the bolus. A profile switch the clamp
+    /// hides is kept as stored by <see cref="ITreatmentDecomposer"/>, so the answer would name a change that was lost.
+    /// </remarks>
+    private async Task<Treatment?> FindHiddenAsync(
+        long earliest, Func<ITreatmentStore, Task<Treatment?>> find, CancellationToken cancellationToken)
+    {
+        if (!CanBeHidden(earliest))
+            return null;
+
+        await using var job = TenantJobScope.Open(
+            _services!, _services!.GetRequiredService<ITenantAccessor>().Context, SameEventActor);
+        return await find(job.ServiceProvider.GetRequiredService<ITreatmentStore>()) is { LegacyId: { Length: > 0 } key } found
+            && !EffectiveProfileSwitch.IsAnySwitch(found) && (found.Insulin is not null || !await SharesItsIdAsync(found, key))
+            ? found
+            : null;
+
+        async Task<bool> SharesItsIdAsync(Treatment part, string key)
+        {
+            var isCalculation = part.EventType == TreatmentTypes.BolusWizard;
+            if ((isCalculation || TreatmentFallbackKey.HoldsFood(part))
+                && await job.ServiceProvider.GetRequiredService<IBolusRepository>().GetByLegacyIdAsync(key, cancellationToken) is not null)
+                return true;
+            return isCalculation
+                && await job.ServiceProvider.GetRequiredService<ICarbIntakeRepository>().GetByLegacyIdAsync(key, cancellationToken) is { } carbs
+                && carbs.Id != part.RecordId && carbs.Id != part.CarbsRecordId;
+        }
+    }
+
+    private bool CanBeHidden(long earliest) =>
+        _services?.GetService<ICategoryReadContext>() is { IsHistoryClamped: true }
+        && earliest <= (_services.GetRequiredService<TimeProvider>().GetUtcNow() - WindowSurelyShown).ToUnixTimeMilliseconds();
+
+    /// <summary>The window of the history clamp, less the most the clocks of this server and the database may differ.</summary>
+    private static readonly TimeSpan WindowSurelyShown = HistoryClamp.Window - TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// <paramref name="treatment"/> as it is written over a stored one: under <paramref name="key"/>, keeping the
@@ -216,27 +397,31 @@ internal class TreatmentService : ITreatmentService
     /// </summary>
     private static Treatment WrittenOver(Treatment treatment, Treatment stored, string? key)
     {
-        var written = treatment.ShallowCopy();
-        written.AdditionalProperties = treatment.AdditionalProperties is { } extra ? new(extra) : null;
-        TreatmentClientId.KeepStored(written, stored);
-        written.Id = key;
-        return written;
+        var meal = OwnCopy(treatment);
+        TreatmentClientId.KeepStored(meal, stored);
+        meal.Id = key;
+        return meal;
     }
 
-    /// <summary>The audit actor of the read that matches a re-sent meal to one the writer's history clamp hides.</summary>
+    /// <summary>The audit actor of the read that matches a re-sent treatment to one the writer's history clamp hides.</summary>
     private const string SameEventActor = "treatment-same-event";
 
     /// <summary>
-    /// The answer to a meal <see cref="ReplaceHiddenSameEventAsync"/> wrote over a stored one the writer's
-    /// history clamp hides: the treatment as written, under the stored meal's id, as Nightscout and an
-    /// unclamped writer are answered. It is the one stored value a clamped writer is answered
+    /// The answer to a treatment written over a stored one the writer's history clamp hides: the treatment as
+    /// written, under the stored one's id, as Nightscout and an unclamped writer are answered. It is the one stored value
+    /// a clamped writer is answered
     /// (<see cref="Infrastructure.Data.Extensions.HistoryClampLiftExtensions"/>).
     /// </summary>
-    private static Treatment? HiddenMatchEcho(Treatment? written, Treatment sent)
+    private static Treatment? HiddenMatchEcho(BulkWrite<Treatment> written, Treatment sent, Treatment stored)
     {
-        if (written is not null)
-            TreatmentClientId.DropKept(written, TreatmentClientId.AllOf(sent));
-        return written;
+        // Stryker disable once Linq : only HistoryClampedResendIntegrationTests reaches this path, and a write of one treatment lands one
+        if (TreatmentEcho.InSubmittedOrder(written).FirstOrDefault() is not { } echo)
+            return null;
+
+        TreatmentClientId.DropKept(echo, TreatmentClientId.AllOf(sent));
+        // The write names it by its key, which reads do not serve for a state span or for one that was refused.
+        echo.Id = stored.Id;
+        return echo;
     }
 
     /// <summary>
@@ -244,42 +429,51 @@ internal class TreatmentService : ITreatmentService
     /// <paramref name="store"/> reads it.
     /// </summary>
     private static async Task<Treatment?> FindSameEventAsync(
-        Treatment treatment, ITreatmentStore store, bool upload, CancellationToken cancellationToken)
+        Treatment treatment, ITreatmentStore store, bool upload, CancellationToken cancellationToken) =>
+        (await FindSameEventsAsync([treatment], store, upload, cancellationToken)).GetValueOrDefault(treatment);
+
+    private static async Task<Dictionary<Treatment, Treatment>> FindSameEventsAsync(
+        IReadOnlyCollection<Treatment> treatments, ITreatmentStore store, bool upload, CancellationToken cancellationToken)
     {
-        var stored = !upload;
-        if (upload && await FindSameEventAsync(
-                treatment,
-                async (at, ct) =>
-                {
-                    var uploads = await store.GetUploadsAtAsync(at, ct);
-                    stored |= uploads.Count > 0;
-                    return TreatmentFallbackKey.OfTheApp(treatment, uploads);
-                },
-                cancellationToken) is { } own)
-            return own;
+        var matches = new Dictionary<Treatment, Treatment>();
+        List<(Treatment Treatment, long[] Times)> sent =
+        [
+            .. treatments
+                .Where(t => t.Mills > 0 && RepresentableInstant.Holds(t.Mills))
+                .Select(t => (t, new[] { PreBolusSplit.AsStored(t).Mills, t.Mills }.Distinct().ToArray())),
+        ];
 
-        return stored
-            ? await FindSameEventAsync(treatment, (at, ct) => store.GetByRangeAsync(at, at, ct), cancellationToken)
-            : null;
-    }
+        if (upload)
+        {
+            var uploads = await StoredAtAsync(store.GetUploadsAtAsync);
+            Match((treatment, at) => TreatmentFallbackKey.OfTheApp(treatment, uploads[at]));
+            sent.RemoveAll(t => matches.ContainsKey(t.Treatment) || !t.Times.Any(uploads.Contains));
+        }
 
-    /// <summary>The treatment of the same event among those <paramref name="storedAt"/> reads at an instant.</summary>
-    private static async Task<Treatment?> FindSameEventAsync(
-        Treatment treatment, Func<long, CancellationToken, Task<IReadOnlyList<Treatment>>> storedAt, CancellationToken cancellationToken)
-    {
-        if (treatment.Mills <= 0)
-            return null;
+        var served = await StoredAtAsync(store.GetAtAsync);
+        Match((_, at) => served[at]);
+        return matches;
 
-        var stored = new List<Treatment>();
-        foreach (var at in new[] { PreBolusSplit.AsStored(treatment).Mills, treatment.Mills }.Distinct())
-            stored.AddRange((await storedAt(at, cancellationToken)).Where(t => !string.IsNullOrEmpty(t.Id)));
+        async Task<ILookup<long, Treatment>> StoredAtAsync(
+            Func<IReadOnlyCollection<long>, CancellationToken, Task<IReadOnlyList<Treatment>>> read) =>
+            (sent.Count == 0 ? [] : await read([.. sent.SelectMany(t => t.Times).Distinct()], cancellationToken))
+            .ToLookup(t => t.Mills);
 
-        return SameEventAmong(treatment, stored);
+        void Match(Func<Treatment, long, IEnumerable<Treatment>> storedAt)
+        {
+            foreach (var (treatment, times) in sent)
+            {
+                List<Treatment> stored = [.. times.SelectMany(at => storedAt(treatment, at)).Where(t => !string.IsNullOrEmpty(t.Id))];
+                if (SameEventAmong(treatment, stored) is { } match)
+                    matches[treatment] = match;
+            }
+        }
     }
 
     /// <summary>The treatment of <paramref name="stored"/> that <paramref name="treatment"/> is a re-send of by its <see cref="TreatmentFallbackKey"/>.</summary>
     internal static Treatment? SameEventAmong(Treatment treatment, IReadOnlyCollection<Treatment> stored)
     {
+        stored = [.. stored.Where(t => EffectiveProfileSwitch.AreAlike(treatment, t))];
         // NIGHTSCOUT-COMPAT: when no record matches the meal as it is stored, it is matched as sent,
         // with its carbs at its own time, as a meal stored whole (by the socket's dbAdd, or before the
         // split) still holds them. Nightscout keeps the re-send beside it, which counts the carbs
@@ -320,9 +514,11 @@ internal class TreatmentService : ITreatmentService
         IReadOnlyList<Treatment> treatments, CancellationToken cancellationToken = default)
     {
         _processing.PurifyDocuments(treatments);
+        (var dated, var refused) = TreatmentRefusal.SplitByTime(_logger, treatments);
+        await RecordRejectedAsync(refused);
 
-        var result = await _decomposer.DecomposeBatchAsync(treatments, WriteOrigin.Backfill, cancellationToken);
-        result.RefusedAlone += result.Rejected.Count;
+        var result = await _decomposer.DecomposeBatchAsync(dated, WriteOrigin.Backfill, cancellationToken);
+        result.RefusedAlone += refused.Count + result.Rejected.Count;
         return result;
     }
 
@@ -352,10 +548,10 @@ internal class TreatmentService : ITreatmentService
         _decomposer.GetClosedSpansFromSourceAsync(source, from, before, after, limit, cancellationToken);
 
     /// <inheritdoc />
-    /// <remarks>Write-back is told nothing: the source took the treatments back itself.</remarks>
     public async Task<int> DeleteFromSourceAsync(
         string source, IReadOnlySet<string> legacyIds, CancellationToken cancellationToken = default)
     {
+        using var telling = _telling?.ByTheWriter();
         var began = BeginAnnouncedWrite();
         try
         {
@@ -364,22 +560,94 @@ internal class TreatmentService : ITreatmentService
         finally
         {
             // The delete can fail after its commit, and the next pull finds nothing left to delete.
-            await AnnounceServedAsync(ToldChanges.None, [], WrittenCopies(), began);
+            var copies = WrittenCopies();
+            await _told.TellWriteAsync(ToldChanges.None, [], copies, began);
+            await SendDeletedByConnectorAsync(copies?.DeletedRows ?? []);
         }
     }
 
+    /// <inheritdoc />
+    /// <remarks>What it deletes beside treatments is passed over.</remarks>
+    public async Task<T> DeletingByConnectorAsync<T>(Func<Task<T>> delete)
+    {
+        BeginAnnouncedWrite();
+        try
+        {
+            return await delete();
+        }
+        finally
+        {
+            await SendDeletedByConnectorAsync(WrittenCopies()?.DeletedRows ?? []);
+        }
+    }
+
+    /// <inheritdoc />
+    public Task SendDeletedByConnectorAsync(IReadOnlyCollection<IV4Record> deleted) =>
+        SendDeletedByConnectorAsync([.. deleted.Select(V4TreatmentChanges.RowOf).OfType<V4TreatmentChanges.Row>()]);
+
+    /// <summary>
+    /// Takes the documents of the records a connector deleted out of Nightscout
+    /// (<see cref="V4TreatmentChanges.SendDeletedByConnectorAsync"/>), unless it is the Nightscout connector: its source
+    /// took the records back itself.
+    /// </summary>
+    private Task SendDeletedByConnectorAsync(IReadOnlyCollection<V4TreatmentChanges.Row> deleted) =>
+        _meals is null || deleted.Count == 0 || NightscoutPull.IsUnderWay
+            ? Task.CompletedTask
+            : _meals.SendDeletedByConnectorAsync([.. deleted.Where(row => !DataSources.IsNightscoutConnector(row.DataSource))]);
+
     private async Task<T> AnnouncingAsync<T>(
-        Func<Task<IReadOnlyList<StoredTreatmentRow>>> rows, Func<Task<T>> write, CancellationToken ct) =>
-        _rowChanges is null ? await write() : await _rowChanges.AnnounceAsync(async () => await rows(), write, ct);
+        Func<Task<IReadOnlyList<StoredTreatmentRow>>> rows, Func<Task<T>> write, CancellationToken ct, Guid? joins = null) =>
+        _rowChanges is null ? await write() : await _rowChanges.AnnounceAsync(async () => await rows(), write, ct, joins);
 
     /// <inheritdoc />
     public Task<T> AnnouncingRowsAsync<T>(
-        Type recordType, Func<Task<IReadOnlyCollection<Guid>>> ids, Func<Task<T>> write,
+        Type recordType, Func<Task<IReadOnlyCollection<Guid>>> ids, Func<Task<T>> write, Guid? joins = null,
         CancellationToken cancellationToken = default) =>
         LegacyTreatmentTables.Models.Contains(recordType)
             ? AnnouncingAsync(
-                async () => [.. (await ids()).Select(id => new StoredTreatmentRow(recordType, id))], write, cancellationToken)
+                async () => [.. (await ids()).Select(id => new StoredTreatmentRow(recordType, id))], write, cancellationToken, joins)
             : write();
+
+    /// <inheritdoc />
+    public Task<T> AnnouncingFoodsAsync<T>(
+        Func<Task<IReadOnlyCollection<Guid>>> carbIntakeIds, Func<Task<T>> write, CancellationToken cancellationToken = default) =>
+        _rowChanges is null ? write() : _rowChanges.AnnounceFoodsAsync(carbIntakeIds, write, _meals, cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<T> AnnouncingPurgeAsync<T>(
+        DateTime now, Func<DateTime, DateTime, Task<ILookup<Type, Guid>>> current, Func<Task<T>> purge, Func<T, long> deleted,
+        CancellationToken cancellationToken = default)
+    {
+        // A purge that fails has deleted what its earlier tables held, however many that was.
+        long count = 0;
+        var failed = true;
+        try
+        {
+            var result = await AnnouncingAsync(async () => await PurgedRowsAsync(), purge, cancellationToken);
+            count = deleted(result);
+            failed = false;
+            return result;
+        }
+        finally
+        {
+            if (failed || count > 0)
+                await _events.OnBulkDeletedAsync(count, CancellationToken.None);
+        }
+
+        async Task<IReadOnlyList<StoredTreatmentRow>> PurgedRowsAsync()
+        {
+            var rows = (await current(now - CurrentTreatments.Window, now))
+                .SelectMany(ofModel => ofModel.Select(id => new StoredTreatmentRow(ofModel.Key, id))).ToList();
+            foreach (var (eventType, within) in CurrentTreatments.LatestOf)
+            {
+                if (await _store.GetLatestOfTypeAsync(eventType, (now - within).ToMills(), now.ToMills(), cancellationToken) is { RecordId: { } latest })
+                    rows.Add(new StoredTreatmentRow(
+                        eventType == TreatmentTypes.ProfileSwitch ? typeof(ProfileActivation) : typeof(Core.Models.V4.DeviceEvent), latest));
+            }
+
+            return rows;
+        }
+    }
 
     /// <inheritdoc />
     public Task<int> RekeyClientIdRecordsAsync(
@@ -402,6 +670,7 @@ internal class TreatmentService : ITreatmentService
         CancellationToken cancellationToken = default)
     {
         _processing.PurifyDocuments(treatments);
+        using var telling = origin == WriteOrigin.Live ? _telling?.ByTheWriter() : null;
         var began = BeginAnnouncedWrite();
         var written = await _decomposer.RepublishSpansAsync(source, treatments, origin, cancellationToken);
         if (origin == WriteOrigin.Live)
@@ -427,13 +696,18 @@ internal class TreatmentService : ITreatmentService
             treatmentList = await SplitPreBolusAsync(treatmentList, cancellationToken);
         }
 
+        // After the split, whose halves the write counts; a meal with such a time is not split.
+        (treatmentList, var refused) = TreatmentRefusal.SplitByTime(_logger, treatmentList);
+        await RecordRejectedAsync(refused);
+
         var stored = new List<StoredTreatment>();
+        using var telling = origin == WriteOrigin.Live ? _telling?.ByTheWriter() : null;
         var began = BeginAnnouncedWrite();
         try
         {
-            var created = await _store.CreateAsync(treatmentList, origin, cancellationToken, stored, mode);
+            var created = origin == WriteOrigin.Live || _telling is null ? await StoreAsync() : await _telling.TogetherAsync(StoreAsync);
             await RecordRejectedAsync(created);
-            return created;
+            return refused.Count == 0 ? created : WithRefused(created, refused);
         }
         catch (TreatmentBatchFailedException failed)
         {
@@ -452,7 +726,26 @@ internal class TreatmentService : ITreatmentService
             foreach (var (treatment, sent) in resent ?? new Dictionary<Treatment, IReadOnlyList<string?>>())
                 TreatmentClientId.DropKept(treatment, sent);
         }
+
+        async Task<BulkWrite<Treatment>> StoreAsync() =>
+            treatmentList.Count == 0 && refused.Count > 0
+                ? new BulkWrite<Treatment>([], 0)
+                : await _store.CreateAsync(treatmentList, origin, cancellationToken, stored, mode);
     }
+
+    /// <summary><paramref name="written"/>, whose positions count the treatments left, with those <paramref name="refused"/> before the write.</summary>
+    private static BulkWrite<Treatment> WithRefused(
+        BulkWrite<Treatment> written, IReadOnlyList<BulkWriteRejection<Treatment>> refused) =>
+        new(written, written.SkippedDeleted)
+        {
+            Updated = written.Updated,
+            Unchanged = written.Unchanged,
+            HeldByAnother = written.HeldByAnother,
+            Invalidated = written.Invalidated,
+            SpansKept = written.SpansKept,
+            Rejected = refused.WithLater(written.Rejected),
+            StoredInPart = [.. refused.WithLater(written.StoredInPart).Except(refused)],
+        };
 
     /// <summary>
     /// Announces stored treatments as reads serve them, for the reason <see cref="PatchTreatmentAsync"/>
@@ -462,7 +755,7 @@ internal class TreatmentService : ITreatmentService
     /// is, so write-back looks for the copy upstream holds before writing, as for any edit: sent as a
     /// create, unlooked-for, it would store a second copy beside one held under another form. A live
     /// treatment the create deleted (<see cref="StoredTreatment.Deleted"/>) is announced as a delete to write-back;
-    /// a client is told what the delete changed of the treatments reads serve (<see cref="AnnounceServedAsync"/>).
+    /// a client is told what the delete changed of the treatments reads serve (<see cref="ServedTreatmentEvents.TellWriteAsync"/>).
     /// </summary>
     /// <param name="stored">What the create stored.</param>
     /// <param name="began"><see cref="BeginAnnouncedWrite"/> of the create.</param>
@@ -477,15 +770,17 @@ internal class TreatmentService : ITreatmentService
         stored = [.. stored.Where(s => s is not StoredTreatment.Deleted)];
         if (stored.Count == 0)
         {
-            await AnnounceServedAsync(ToldChanges.None, deleted, linked, began);
+            await _told.TellWriteAsync(ToldChanges.None, deleted, linked, began);
             foreach (var treatment in deleted)
                 await _events.OnDeletedAsync(treatment, CancellationToken.None);
             await SendTakenBackAsync(linked, row => row.LegacyId is { } id && takenBack.Contains(id));
             return;
         }
 
-        var readBack = await ReadBackAsync(stored);
+        (stored, var readBack) = WithoutUnreadBeside(stored, await ReadBackAsync(stored));
+        var unread = new List<StoredTreatment>();
         var served = new List<Treatment>(stored.Count);
+        var upstream = new List<Treatment>(stored.Count);
         var updated = new HashSet<Treatment>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < stored.Count; i++)
         {
@@ -494,12 +789,22 @@ internal class TreatmentService : ITreatmentService
                 _logger.LogWarning("Created treatment {Id} did not read back", created.Id);
 
             var read = readBack?.Served[i];
-            var announced = read ?? UnderHeldId(stored[i]);
+            if (read is null)
+                unread.Add(stored[i]);
+            var announced = read ?? UnderHeldId(stored[i], NamingItsRecord(stored[i]));
             // A state span reads back with no data source, and a treatment not read back has the upload's.
             announced.DataSource = read?.DataSource ?? stored[i].Source;
             served.Add(announced);
+            // Upstream holds one document for both.
+            if (stored[i].IsBeside)
+                continue;
+            var sent = readBack?.WithoutCarbsApart.GetValueOrDefault(i) ?? announced;
+            if (read is not null && stored[i].HasBeside && await ReadSplitUploadAsync(stored[i].LegacyId, created.Id) is { } split)
+                sent = split.Upstream ?? split.Served.FirstOrDefault() ?? sent;
+            sent.DataSource ??= announced.DataSource;
+            upstream.Add(sent);
             if (stored[i].Updated)
-                updated.Add(announced);
+                updated.Add(sent);
         }
 
         var unshown = linked is null
@@ -510,14 +815,14 @@ internal class TreatmentService : ITreatmentService
         var besideStored = stored
             .Where(s => s.InsertedRows.Count > 0 && s.Records.Any(record => !s.InsertedRows.Contains(record.Id)))
             .SelectMany(s => s.InsertedRows).ToHashSet();
-        var distinct = served.DistinctBy(t => t.Id).ToList();
+        var distinct = upstream.DistinctBy(t => t.Id).ToList();
         List<Treatment> inserted = [.. distinct.Where(t => !updated.Contains(t))];
         List<Treatment> reuploads = [.. distinct.Where(updated.Contains)];
-        IReadOnlyList<ServedChange> written = [.. served.Select(t => new ServedChange(t, !updated.Contains(t)))];
+        IReadOnlyList<ServedChange> written = [.. served.Select((t, i) => new ServedChange(t, !stored[i].Updated))];
         var told = linked is null || (linked.Hidden.Count == 0 && linked.Joined.Count == 0 && unshown.Count == 0)
             ? new ToldChanges([.. written.DistinctBy(change => change.Served.Id)])
             : await ServedChangesAsync(stored, written, linked, unshown);
-        var reshaped = await AnnounceServedAsync(
+        var reshaped = await _told.TellWriteAsync(
             told, deleted, linked, began, besideStored, stored.SelectMany(s => s.InsertedRows.Concat(s.UpdatedRows)));
 
         foreach (var treatment in deleted)
@@ -529,13 +834,100 @@ internal class TreatmentService : ITreatmentService
             && s.Records.Any(r => r is Core.Models.V4.CarbIntake && !s.InsertedRows.Contains(r.Id)));
         var apart = await SendMealsApartAsync(distinct, linked, byRow: t => doseTookCarbs && LacksItsCarbs(t));
         inserted.RemoveAll(apart.Contains);
-        if (inserted.Count > 0)
-            await _events.OnCreatedAsync(inserted, CancellationToken.None);
+        var groups = GroupsByRow(told);
+        foreach (var treatment in unread)
+        {
+            if (treatment.NamedBy is { } row)
+                groups[row.Id] = [.. groups.GetValueOrDefault(row.Id) ?? [], .. treatment.InsertedRows, .. treatment.UpdatedRows];
+        }
+
+        await SendCreatedUpstreamAsync(inserted, linked, groups, began);
         foreach (var reupload in reuploads.Where(t => !apart.Contains(t)))
-            await SendUpdatedUpstreamAsync(reupload, linked, [], CancellationToken.None);
+            await SendUpdatedUpstreamAsync(reupload, linked, [], groups, began);
         if (doseTookCarbs)
-            await SendMealsLeftUpstreamAsync(reshaped, linked, distinct.Select(t => t.Id).ToHashSet());
+            await SendMealsLeftUpstreamAsync(reshaped, linked, distinct.Select(t => t.Id).ToHashSet(), began);
+        await SendLeftOutAsync(stored.Where(s => s.InsertedRows.Count > 0).Select(s => s.LegacyId));
     }
+
+    /// <summary>
+    /// <paramref name="stored"/> with what <paramref name="readBack"/> serves of it, without each treatment beside another
+    /// (<see cref="StoredTreatment.IsBeside"/>) that did not read back, and each dose beside a treatment that did not and is
+    /// then told of as it was sent, dose included.
+    /// </summary>
+    private static (IReadOnlyList<StoredTreatment> Stored, TreatmentReadBack? ReadBack) WithoutUnreadBeside(
+        IReadOnlyList<StoredTreatment> stored, TreatmentReadBack? readBack)
+    {
+        List<int> told = [.. Enumerable.Range(0, stored.Count)
+            .Where(i => !stored[i].IsBeside
+                || (readBack?.Served[i] is not null && (readBack.Served[i - 1] is not null || !HoldsDoseOf(stored[i - 1].Created, stored[i]))))];
+        if (told.Count == stored.Count)
+            return (stored, readBack);
+
+        return ([.. told.Select(i => stored[i])], readBack is null ? null : readBack with
+        {
+            Served = [.. told.Select(i => readBack.Served[i])],
+            WithoutCarbsApart = told.Index().Where(t => readBack.WithoutCarbsApart.ContainsKey(t.Item))
+                .ToDictionary(t => t.Index, t => readBack.WithoutCarbsApart[t.Item]),
+        });
+
+        // A temp basal is told of as its row holds it, without the dose.
+        static bool HoldsDoseOf(Treatment sent, StoredTreatment beside) =>
+            sent is { Insulin: not null } or { Carbs: not null }
+            && beside.NamedBy is { } row && (row.Model == typeof(Bolus) || row.Model == typeof(CarbIntake));
+    }
+
+    /// <summary>
+    /// The treatment as the create returned it, with the identity a read would have given it: without its row and its
+    /// legacy id, an overlapping delete is not found and its copy upstream can never be removed.
+    /// </summary>
+    private static Treatment NamingItsRecord(StoredTreatment stored)
+    {
+        var created = stored.Created;
+        created.LegacyId ??= stored.LegacyId;
+        if (stored.NamedBy is { } row)
+        {
+            created.RecordId ??= row.Id;
+            if (row.Model == typeof(Bolus))
+                created.CarbsRecordId ??= stored.Records.OfType<CarbIntake>().FirstOrDefault()?.Id;
+        }
+
+        return created;
+    }
+
+    /// <summary>
+    /// Sends created treatments upstream in one batch, but for those another write changed since: they go one by one, as
+    /// reads serve them now, and each of the batch follows once a write changed it during the send
+    /// (<see cref="SendUpdatedUpstreamAsync"/>).
+    /// </summary>
+    private async Task SendCreatedUpstreamAsync(
+        IReadOnlyList<Treatment> inserted, LinkedCopies? copies, IReadOnlyDictionary<Guid, IReadOnlyList<Guid>> groups, long began)
+    {
+        var since = began;
+        var moved = _overlapping?.TakeMoved([.. inserted.SelectMany(t => RowsAndCopiesOf(t, groups))], ref since) ?? [];
+        var overtaken = inserted.Where(t => RowsAndCopiesOf(t, groups).Any(moved.Contains)).ToList();
+        List<Treatment> batch = [.. inserted.Except(overtaken)];
+        if (batch.Count > 0)
+            await _events.OnCreatedAsync(batch, CancellationToken.None);
+        foreach (var treatment in batch)
+            await SendUpdatedUpstreamAsync(treatment, copies, [], groups, since, sent: true);
+        foreach (var treatment in overtaken)
+            await SendUpdatedUpstreamAsync(treatment, copies, [], groups, began);
+    }
+
+    private static IEnumerable<Guid> RowsOf(Treatment treatment) =>
+        new[] { treatment.RecordId, treatment.CarbsRecordId }.OfType<Guid>();
+
+    /// <summary>The rows of <paramref name="treatment"/> and of the groups they are in.</summary>
+    private static IReadOnlyCollection<Guid> RowsAndCopiesOf(
+        Treatment treatment, IReadOnlyDictionary<Guid, IReadOnlyList<Guid>> groups) =>
+        [.. RowsOf(treatment).SelectMany(row => groups.TryGetValue(row, out var group) ? group.Append(row) : [row]).Distinct()];
+
+    /// <summary>The duplicate group of each row that is in one of <paramref name="told"/>'s.</summary>
+    private static Dictionary<Guid, IReadOnlyList<Guid>> GroupsByRow(ToldChanges told) =>
+        told.Groups
+            .SelectMany(group => group.Select(row => (Row: row, Group: group)))
+            .DistinctBy(member => member.Row)
+            .ToDictionary(member => member.Row, member => member.Group);
 
     /// <summary>
     /// Sends upstream the meals of <paramref name="written"/> that are not one document there
@@ -562,22 +954,21 @@ internal class TreatmentService : ITreatmentService
     private static bool IsFromASource => NightscoutPull.IsUnderWay || UpstreamFingerprintScope.IsConnectorPublish;
 
     /// <summary>
-    /// Takes back upstream the boluses among the records <paramref name="copies"/> deleted that
-    /// <paramref name="isTakenBack"/> picks, those an upload sent with <c>isValid: false</c>, with what went with them
-    /// (<see cref="V4TreatmentChanges.SendTakenBackAsync"/>).
+    /// Takes back upstream the records <paramref name="copies"/> deleted that <paramref name="isTakenBack"/> picks, those
+    /// an app sent with <c>isValid: false</c>, with what went with them (<see cref="V4TreatmentChanges.SendTakenBackAsync"/>).
     /// </summary>
     private async Task SendTakenBackAsync(LinkedCopies? copies, Func<V4TreatmentChanges.Row, bool> isTakenBack)
     {
-        if (_meals is null || copies is null || IsFromASource)
+        if (_meals is null || copies is null || NightscoutPull.IsUnderWay)
             return;
 
-        var boluses = copies.DeletedRows.Where(row => row.Model == typeof(Bolus) && isTakenBack(row)).ToList();
-        if (boluses.Count == 0)
+        var rows = copies.DeletedRows.Where(isTakenBack).ToList();
+        if (rows.Count == 0)
             return;
 
-        var groups = boluses.Select(row => row.CorrelationId).OfType<Guid>().ToHashSet();
+        var groups = rows.Select(row => row.CorrelationId).OfType<Guid>().ToHashSet();
         // With the carbs a v1 write split off the meal, which are a treatment of their own.
-        var keys = boluses.SelectMany(row => PreBolusSplit.CarbsIdLookupForms(row.Key).Append(row.Key)).ToHashSet(StringComparer.Ordinal);
+        var keys = rows.SelectMany(row => PreBolusSplit.CarbsIdLookupForms(row.Key).Append(row.Key)).ToHashSet(StringComparer.Ordinal);
         await _meals.SendTakenBackAsync(
             [.. copies.DeletedRows.Where(row => keys.Contains(row.Key) || (row.CorrelationId is { } group && groups.Contains(group)))]);
     }
@@ -591,10 +982,12 @@ internal class TreatmentService : ITreatmentService
     /// <summary>The halves an edit or a delete took out of the meal it left as <paramref name="written"/>, where they had, or may have had, a document of their own.</summary>
     private static List<V4TreatmentChanges.Row> TakenOutOf(Treatment written, LinkedCopies? copies) =>
     [
-        .. (copies?.DeletedRows ?? []).Where(half => half.Record is Bolus or CarbIntake && !copies!.DeletedCopies.Contains(half.Id)
-            && (half.Key != (written.LegacyId ?? written.RecordId?.ToString())
-                || V4TreatmentChanges.IsOfAConnector(half.DataSource) || V4TreatmentChanges.IsOfAConnector(written.DataSource))),
+        .. DeletedHalves(copies).Where(half => half.Key != (written.LegacyId ?? written.RecordId?.ToString())
+            || V4TreatmentChanges.IsOfAConnector(half.DataSource) || V4TreatmentChanges.IsOfAConnector(written.DataSource)),
     ];
+
+    private static IEnumerable<V4TreatmentChanges.Row> DeletedHalves(LinkedCopies? copies) =>
+        (copies?.DeletedRows ?? []).Where(half => HiddenTreatmentCopies.IsDose(half.Record) && !copies!.DeletedCopies.Contains(half.Id));
 
     /// <summary>Forgets what earlier writes of the scope did, so <see cref="WrittenCopies"/> answers for the write that follows.</summary>
     /// <returns><see cref="OverlappingWrites.Begin"/>.</returns>
@@ -606,62 +999,6 @@ internal class TreatmentService : ITreatmentService
 
     /// <summary>What the writes since <see cref="BeginAnnouncedWrite"/> did, or <c>null</c> when nothing keeps it.</summary>
     private LinkedCopies? WrittenCopies() => _hiddenCopies?.Take();
-
-    /// <summary>
-    /// Tells clients what a write changed of the treatments reads serve, each once: <paramref name="written"/>, what
-    /// it changed by storing records, and what the records it deleted or resized, and those of
-    /// <paramref name="besideStored"/> it inserted for a treatment that keeps a stored record, changed of the others. A treatment of
-    /// <paramref name="deleted"/> that is still served, because only a part of it went or a copy took its place, is
-    /// not deleted for them.
-    /// </summary>
-    /// <param name="written">What the write changed by storing records.</param>
-    /// <param name="deleted">The treatments it deleted.</param>
-    /// <param name="copies">What it did to the stored records.</param>
-    /// <param name="began"><see cref="BeginAnnouncedWrite"/> of the write.</param>
-    /// <param name="besideStored">The rows it inserted for a treatment that keeps a stored record.</param>
-    /// <param name="rows">The rows it stored, beside those <paramref name="written"/> names.</param>
-    /// <returns>What the write changed of the treatments beside those it wrote.</returns>
-    private async Task<ServedReshape> AnnounceServedAsync(
-        ToldChanges written, IReadOnlyList<Treatment> deleted, LinkedCopies? copies, long began,
-        IReadOnlySet<Guid>? besideStored = null, IEnumerable<Guid>? rows = null)
-    {
-        var reshaped = ServedReshape.None;
-        if (copies is not null && copies.Deleted.Count + copies.Resized.Count + (besideStored?.Count ?? 0) > 0)
-        {
-            try
-            {
-                reshaped = await _store.ReadReshapedAsync(copies, besideStored ?? new HashSet<Guid>(), CancellationToken.None);
-            }
-            catch (Exception ex) when (StoreFailure.Is(ex))
-            {
-                _logger.LogWarning(ex, "What reads serve of the records beside those a write changed could not be read");
-                // A client drops an update of a dose it does not hold, so one served under a new row is still created.
-                var started = (besideStored ?? new HashSet<Guid>()).Except(copies.Joined.SelectMany(ids => ids)).ToHashSet();
-                written = written with
-                {
-                    Changes = [.. written.Changes.Select(change =>
-                        change with { Created = change.Created || (change.Served.RecordId is { } lead && started.Contains(lead)) })],
-                };
-            }
-        }
-
-        List<ServedChange> changes =
-        [
-            .. written.Changes.Concat(reshaped.Changes)
-                .GroupBy(change => change.Served.Id)
-                .Select(same => new ServedChange(same.First().Served, same.Any(change => change.Created))),
-        ];
-        var served = changes.Select(change => change.Served.Id).Concat(reshaped.Served).ToHashSet();
-        List<Treatment> removed =
-            [.. deleted.Concat(reshaped.Removed).Where(treatment => !served.Contains(treatment.Id)).DistinctBy(treatment => treatment.Id)];
-        await _told.TellAsync(
-            written with { Changes = changes, Removed = removed },
-            [
-                .. (rows ?? []).Concat(copies?.Deleted.SelectMany(ids => ids) ?? [])
-                    .Concat(copies?.Resized.Select(record => record.Id) ?? []),
-            ], began);
-        return reshaped;
-    }
 
     /// <summary>
     /// Whether <paramref name="read"/>, the read-back of a treatment <paramref name="row"/> names, shows that row or
@@ -722,6 +1059,7 @@ internal class TreatmentService : ITreatmentService
         {
             Groups = copies.Groups,
             Untold = copies.Untold,
+            Removed = copies.Removed,
         };
 
         IEnumerable<ServedChange> Told(StoredTreatment treatment, ServedChange change)
@@ -757,15 +1095,8 @@ internal class TreatmentService : ITreatmentService
     }
 
     /// <summary>What the create answered, under the id reads serve it by when that is another than its app was given.</summary>
-    private static Treatment UnderHeldId(StoredTreatment stored)
-    {
-        if (stored is not StoredTreatment.Named { ServedId: { } held } || held == stored.Created.Id)
-            return stored.Created;
-
-        var served = stored.Created.ShallowCopy();
-        served.Id = held;
-        return served;
-    }
+    private static Treatment UnderHeldId(StoredTreatment stored, Treatment created) =>
+        stored is StoredTreatment.Named { ServedId: { } held } ? ServedTreatmentEvents.Under(created, held) : created;
 
     /// <returns><c>null</c> when the read failed.</returns>
     /// <remarks>The write has committed, so a failed read-back announces the treatments as written.</remarks>
@@ -810,8 +1141,7 @@ internal class TreatmentService : ITreatmentService
     private async Task<TreatmentRefusedException> RefuseAsync(Treatment treatment, Exception ex)
     {
         var rejection = TreatmentRefusal.Reject(_logger, 0, treatment, ex);
-        if (_rejected is not null)
-            await _rejected.RecordTreatmentsAsync([rejection], CancellationToken.None);
+        await RecordRejectedAsync([rejection]);
         return new TreatmentRefusedException(rejection.Reason, ex);
     }
 
@@ -835,9 +1165,39 @@ internal class TreatmentService : ITreatmentService
         }
     }
 
+    /// <summary>
+    /// What to show the owner of treatments stored <paramref name="inPart"/> and of those whose span was left out for the
+    /// one stored under their id, whose uploader is answered as if they were stored. The rejected uploads hold one reason
+    /// for an id, so a treatment that is both has them in one.
+    /// </summary>
+    private static IReadOnlyList<BulkWriteRejection<Treatment>> LeftOut(
+        IReadOnlyList<BulkWriteRejection<Treatment>> inPart, IReadOnlyList<KeptSpan<Treatment>> kept)
+    {
+        var both = inPart.Where(r => r.Change is null && r.Record.Id is { Length: > 0 }).ToLookup(r => r.Record.Id);
+        var joined = kept.Where(k => both.Contains(k.Record.Id)).Select(k => k.Record.Id).ToHashSet();
+        return
+        [
+            .. inPart.Where(r => r.Change is not null || !joined.Contains(r.Record.Id)),
+            .. kept.Select(k => new BulkWriteRejection<Treatment>(
+                k.Position, k.Record,
+                string.Join(" ", [StateSpanWriteScopeGuard.KeptReason(k.Stored), .. both[k.Record.Id].Select(r => r.Reason)]))),
+        ];
+    }
+
+    /// <summary>A copy of <paramref name="treatment"/> that a write over a stored one, which takes ids it holds, does not change.</summary>
+    private static Treatment AsSent(Treatment treatment)
+    {
+        var sent = treatment.ShallowCopy();
+        sent.AdditionalProperties = treatment.AdditionalProperties is { } extra ? new(extra) : null;
+        return sent;
+    }
+
     private Task RecordRejectedAsync(BulkWrite<Treatment> written) =>
-        _rejected is not null && written.Rejected.Count > 0
-            ? _rejected.RecordTreatmentsAsync(written.Rejected, CancellationToken.None)
+        RecordRejectedAsync([.. written.Rejected, .. LeftOut(written.StoredInPart, written.SpansKept)]);
+
+    private Task RecordRejectedAsync(IReadOnlyList<BulkWriteRejection<Treatment>> refused) =>
+        _rejected is not null && refused.Count > 0
+            ? _rejected.RecordTreatmentsAsync(refused, CancellationToken.None)
             : Task.CompletedTask;
 
     /// <inheritdoc />
@@ -887,13 +1247,50 @@ internal class TreatmentService : ITreatmentService
     private async Task<Treatment?> UpdateAsync(
         string id, Treatment treatment, TreatmentWriteMode mode, CancellationToken cancellationToken)
     {
+        if (treatment.HasDoseBeside && (treatment.Carbs is not null || treatment.Fat is not null || treatment.Protein is not null))
+            treatment.UnreadDoses &= ~UnreadDoses.Carbs;
+
+        if (TreatmentRefusal.SplitByTime(_logger, [treatment]).Refused is [{ } undated])
+        {
+            await RecordRejectedAsync([undated]);
+            throw new TreatmentRefusedException(undated.Reason);
+        }
+
+        using var telling = _telling?.ByTheWriter();
         var began = BeginAnnouncedWrite();
-        var updated = await RefusingAsync(() => treatment, () => _store.UpdateAsync(id, treatment, mode, cancellationToken));
-        if (updated is null) return null;
+        var sent = AsSent(treatment);
+        List<StateSpanCategory> kept = [];
+        var updated = await RefusingAsync(() => treatment, () => _store.UpdateAsync(id, treatment, mode, cancellationToken, kept));
+        if (kept.Count > 0)
+        {
+            if (string.IsNullOrEmpty(sent.Id))
+                sent.Id = id;
+            if (updated is null)
+                await _told.TellWriteAsync(ToldChanges.None, [], WrittenCopies(), began);
+        }
+        else if (updated is null)
+        {
+            return null;
+        }
 
-        await AnnounceWrittenAsync(updated, began, cancellationToken);
+        if (updated is not null)
+            await AnnounceEditAsync(updated, treatment.Id, began);
 
-        return updated;
+        var answer = kept.Count > 0 ? sent : updated!;
+
+        IReadOnlyList<KeptSpan<Treatment>> keptSpan = kept.Count > 0 ? [new(0, sent, kept[0])] : [];
+        var lost = treatment.IsSentAsChange ? UnreadDoseFields.LostOfSent(treatment) : UnreadDoseFields.LeftOut(treatment);
+        if (treatment.IsValid == false || lost.Count == 0)
+        {
+            await RecordRejectedAsync(LeftOut([], keptSpan));
+            return answer;
+        }
+
+        var inPart = treatment.IsSentAsChange
+            ? TreatmentRefusal.ChangedInPart(_logger, treatment, lost)
+            : TreatmentRefusal.StoredInPart(_logger, 0, kept.Count > 0 ? sent : treatment);
+        await RecordRejectedAsync(LeftOut([inPart], keptSpan));
+        return TreatmentEcho.StoredInPart(answer, inPart.Reason);
     }
 
     /// <inheritdoc />
@@ -915,18 +1312,27 @@ internal class TreatmentService : ITreatmentService
         string id, Treatment treatment, CancellationToken cancellationToken = default) =>
         WriteV1Async(id, treatment, TreatmentWriteMode.Upload, cancellationToken);
 
-    private async Task<Treatment?> WriteV1Async(
-        string id, Treatment treatment, TreatmentWriteMode mode, CancellationToken cancellationToken)
+    /// <summary>
+    /// Takes the duration of <paramref name="treatment"/>, sent through v1 over <paramref name="served"/>, before its
+    /// milliseconds when those alone are as served: a v1 client edits duration alone and sends back the milliseconds it read
+    /// beside it, as the treatment report of Nightscout does. A v3 PUT takes the milliseconds, as Nightscout's does.
+    /// </summary>
+    private static void SettleLengthOver(Treatment treatment, Treatment served)
     {
-        // A v1 client edits duration alone and sends back the milliseconds it read beside it, as the treatment report of
-        // Nightscout does. A v3 PUT takes the milliseconds, as Nightscout's does.
         if (treatment is { DurationInMilliseconds: { } exact, DurationIsSent: true }
-            && await (mode == TreatmentWriteMode.Upload
-                ? GetUploadedTreatmentAsync(id, cancellationToken)
-                : _store.GetToEditAsync(id, cancellationToken)) is { } served
             && served.DurationInMilliseconds == exact
             && served.DurationOnWire != treatment.DurationOnWire)
             treatment.SettleEditedLength(["duration"]);
+    }
+
+    private async Task<Treatment?> WriteV1Async(
+        string id, Treatment treatment, TreatmentWriteMode mode, CancellationToken cancellationToken)
+    {
+        if (treatment is { DurationInMilliseconds: not null, DurationIsSent: true }
+            && await (mode == TreatmentWriteMode.Upload
+                ? GetUploadedTreatmentAsync(id, cancellationToken)
+                : _store.GetToEditAsync(id, cancellationToken)) is { } served)
+            SettleLengthOver(treatment, served);
 
         var split = treatment.IsValid == false ? PreBolusSplit.SplitsOffCarbs(treatment) : PreBolusSplit.Applies(treatment);
         if (mode == TreatmentWriteMode.Upload)
@@ -937,84 +1343,461 @@ internal class TreatmentService : ITreatmentService
     }
 
     /// <inheritdoc />
+    public Treatment? Patched(Treatment stored, JsonElement patchData)
+    {
+        var merged = OwnCopy(stored);
+        try
+        {
+            ApplyJsonPatch(merged, patchData, _processing);
+            return merged;
+        }
+        catch (UnreadablePatchException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A copy whose unread fields can be changed without changing <paramref name="treatment"/>'s.</summary>
+    private static Treatment OwnCopy(Treatment treatment)
+    {
+        var copy = treatment.ShallowCopy();
+        copy.AdditionalProperties = treatment.AdditionalProperties is { } extra ? new(extra) : null;
+        return copy;
+    }
+
+    /// <inheritdoc />
     /// <returns>The patched <see cref="Treatment"/>, or <see langword="null"/> if not found.</returns>
     public async Task<Treatment?> PatchTreatmentAsync(
         string id, JsonElement patchData, CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return await PatchAsync(id, patchData, cancellationToken);
+        }
+        catch (UnreadablePatchException)
+        {
+            await RecordUnreadChangeAsync(id, patchData, JsonSerializerOptions.Default);
+            throw;
+        }
+    }
+
+    private async Task<Treatment?> PatchAsync(string id, JsonElement patchData, CancellationToken cancellationToken)
+    {
         Treatment? merged = null;
+        List<StateSpanCategory> kept = [];
+        using var telling = _telling?.ByTheWriter();
+        Treatment? held = null;
         var began = BeginAnnouncedWrite();
         var existing = await RefusingAsync(() => merged, () => _store.EditAsync(id, async (stored, ct) =>
         {
+            var before = stored.ShallowCopy();
+            // A client restates the type it reads, which is that of the dose alone when the upload is an exercise too.
+            var eventType = stored.EventType;
             ApplyJsonPatch(stored, patchData, _processing);
+            stored.EventType = eventType ?? stored.EventType;
+            if (JsonMergePatch.NamesOf(patchData).Any(name => name is "carbs" or "fat" or "protein"))
+                stored.UnreadDoses &= ~UnreadDoses.Carbs;
             merged = stored;
-            (await _decomposer.EditBatchAsync([stored], WriteOrigin.Live, ct: ct)).ThrowIfRejected(0);
-            return new TreatmentEdit(stored);
-        }, TreatmentWriteMode.Edit, cancellationToken));
+            var written = await _decomposer.EditBatchAsync([stored], WriteOrigin.Live, ct: ct);
+            written.ThrowIfRejected(0);
+            kept.AddRange(written.SpansKept.Values);
+            if (written.HeldFoodLogs.Count == 0)
+                return new TreatmentEdit(stored);
+
+            // Reads serve the food log no more, and no client is to be told what it holds now.
+            before.IsValid = false;
+            held = before;
+            return new TreatmentEdit(before);
+        }, TreatmentWriteMode.Patch, cancellationToken));
         if (existing is null) return null;
 
         // The merged record carries the upsert key, which the wire would coerce to a different
         // identifier than the create returned; AAPS stores the identifier from every response and
         // every pushed record, so the response and the event carry the record as reads serve it.
         // The upsert key is a stored legacy id, so it resolves exactly, with no hash scan.
-        var served = await _store.GetByIdAsync(existing.Id ?? id, cancellationToken);
-        if (served is null)
+        // Uncancellable, since the edit has committed.
+        var served = held ?? await _store.GetByIdAsync(existing.Id ?? id, CancellationToken.None);
+        if (kept.Count > 0)
+            await RecordRejectedAsync(LeftOut([], [new KeptSpan<Treatment>(0, existing, kept[0])]));
+
+        if (served is null && kept.Count > 0)
         {
-            _logger.LogWarning("Patched treatment {Id} did not read back under its upsert key", id);
+            await _told.TellWriteAsync(ToldChanges.None, [], WrittenCopies(), began);
             served = existing;
         }
+        else
+        {
+            if (served is null)
+            {
+                _logger.LogWarning("Patched treatment {Id} did not read back under its upsert key", id);
+                served = existing;
+            }
 
-        await AnnounceWrittenAsync(served, began, cancellationToken);
+            await AnnounceEditAsync(served, existing.Id, began);
+        }
+
+        if (merged is not null && UnreadDoseFields.LostOfSent(merged) is { Count: > 0 } lost)
+            await RecordRejectedAsync([TreatmentRefusal.ChangedInPart(_logger, merged, lost)]);
 
         return served;
     }
 
     /// <inheritdoc />
-    public Task SendChangedByConnectorAsync(
-        IReadOnlyCollection<IV4Record> changed, IReadOnlyCollection<IV4Record> deleted) =>
-        _meals?.SendChangedByConnectorAsync(changed, deleted) ?? Task.CompletedTask;
+    public async Task EditHeldFoodLogAsync(
+        string id, Treatment? treatment, JsonElement patchData, CancellationToken cancellationToken = default)
+    {
+        if (await _store.GetHeldFoodLogAsync(id, cancellationToken) is not { } edited)
+            return;
+
+        if (treatment is null)
+            ApplyJsonPatch(edited, patchData, _processing);
+        else
+            edited = treatment;
+        if (edited.Carbs is null)
+            return;
+
+        // To the client the treatment is deleted, so nothing it adds beside the carbs is stored.
+        var carbs = new Treatment
+        {
+            Id = id,
+            EventType = TreatmentTypes.CarbCorrection,
+            Mills = edited.Mills,
+            UtcOffset = edited.UtcOffset,
+            Carbs = edited.Carbs,
+            Fat = edited.Fat,
+            Protein = edited.Protein,
+            CarbTime = edited.CarbTime,
+            AbsorptionTime = edited.AbsorptionTime,
+        };
+        await CreateAsync([carbs], splitPreBolus: false, WriteOrigin.Live, TreatmentWriteMode.Edit, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>The treatment is read again, as a change that failed part way has changed the one it was applied to.</remarks>
+    public Task RecordUnreadChangeAsync(string id, JsonElement change, JsonSerializerOptions readWith) => RecordingUnreadAsync(async () =>
+    {
+        if ((await _store.GetToEditAsync(id, CancellationToken.None)
+                ?? (await _store.GetUploadAsync(id, CancellationToken.None))?.Treatment) is { } stored
+            && TreatmentRefusal.UnreadChange(_logger, stored, change, readWith) is { } refused)
+            await RecordRejectedAsync([refused]);
+    });
+
+    /// <inheritdoc />
+    public Task RecordUnreadUploadAsync(JsonElement body, JsonSerializerOptions readWith, string? id = null) =>
+        RecordingUnreadAsync(() => RecordRejectedAsync(TreatmentRefusal.Unread(_logger, body, readWith, id)));
+
+    /// <summary>
+    /// Runs <paramref name="record"/>, whose failure is only logged: the refusal is answered as it was before this. An
+    /// exception over what was sent can quote it, so its type alone is logged.
+    /// </summary>
+    private async Task RecordingUnreadAsync(Func<Task> record)
+    {
+        try
+        {
+            await record();
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException || StoreFailure.Is(ex))
+        {
+            _logger.LogWarning("A refused treatment could not be kept in the rejected uploads: {Kind}", ex.GetType().Name);
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The documents that stayed are read before the change, which can take a record out of the duplicate group that names them.
+    /// </remarks>
+    public async Task<BulkWrite<T>> ChangingByConnectorAsync<T>(
+        Func<Task<IReadOnlyCollection<Guid>>> rows, Func<Task<BulkWrite<T>>> change) where T : class, IV4Record
+    {
+        if (_meals is null || NightscoutPull.IsUnderWay)
+            return await change();
+
+        var stayed = await _store.GetStayedDocumentsAsync(await rows(), CancellationToken.None);
+        return await CommittedWrite.HandingOnAsync(change, changed => _meals.SendChangedByConnectorAsync(changed.Updated, stayed));
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The sink itself takes out the documents that stayed for a record. It finds them by its duplicate group, and those of
+    /// a bolus or carbs that left it by the copies the row keeps.
+    /// </remarks>
+    public Task SendChangedByConnectorAsync<T>(IReadOnlyCollection<T> changed) where T : class, IV4Record =>
+        _meals is null || changed.Count == 0 || NightscoutPull.IsUnderWay
+            ? Task.CompletedTask
+            : _meals.SendChangedByConnectorAsync(changed, new Dictionary<Guid, IReadOnlyList<SentDocument>>());
+
+    /// <summary>
+    /// <see cref="AnnounceWrittenAsync"/> of the edit written under <paramref name="key"/>, for each treatment reads serve
+    /// of its upload.
+    /// </summary>
+    private async Task AnnounceEditAsync(Treatment written, string? key, long began)
+    {
+        var split = written.IsValid == false ? null : await ReadSplitUploadAsync(key, written.Id);
+        if (split is { Served: [var first, ..] })
+            await AnnounceWrittenAsync(first, began, [.. split.Served.Skip(1)], split.Upstream);
+        else
+            await AnnounceWrittenAsync(written, began);
+    }
+
+    /// <summary>The upload stored under <paramref name="key"/> when reads serve it as more than one treatment, or null when it could not be read.</summary>
+    private async Task<SplitUpload?> ReadSplitUploadAsync(string? key, string? writtenId)
+    {
+        if (key is not { Length: > 0 })
+            return null;
+
+        try
+        {
+            return await _store.GetSplitUploadAsync(key, CancellationToken.None);
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            _logger.LogWarning(ex, "What is served beside the written treatment {Id} could not be read", writtenId);
+            return null;
+        }
+    }
 
     /// <summary>
     /// Announces an edited treatment, or its delete when the edit carried <c>isValid: false</c>, which
-    /// stores it deleted.
+    /// stores it deleted. Uncancellable, since the write has committed.
     /// </summary>
-    private async Task AnnounceWrittenAsync(Treatment written, long began, CancellationToken ct)
+    /// <param name="written">The treatment as reads serve it.</param>
+    /// <param name="began"><see cref="BeginAnnouncedWrite"/> of the edit.</param>
+    /// <param name="beside">The other treatments reads serve of the same upload.</param>
+    /// <param name="whole">The upload as one document, to send upstream in place of <paramref name="written"/>.</param>
+    private async Task AnnounceWrittenAsync(
+        Treatment written, long began, IReadOnlyList<Treatment>? beside = null, Treatment? whole = null)
     {
         var copies = WrittenCopies();
         if (written.IsValid == false)
         {
-            await AnnounceServedAsync(ToldChanges.None, [written], copies, began);
-            await _events.OnDeletedAsync(written, ct);
+            await _told.TellWriteAsync(ToldChanges.None, [written], copies, began);
+            await _events.OnDeletedAsync(written, CancellationToken.None);
             await SendTakenBackAsync(copies, _ => true);
             return;
         }
 
         var inserted = copies?.Inserted.SelectMany(ids => ids).ToHashSet();
-        var reshaped = await AnnounceServedAsync(await ServedAfterEditAsync(written, copies), [], copies, began, inserted, inserted);
+        var told = await ServedAfterEditAsync(written, copies);
+        if (beside is { Count: > 0 })
+            told = told with { Changes = [.. told.Changes, .. beside.Select(other => new ServedChange(other, Created: false))] };
+        var reshaped = await _told.TellWriteAsync(told, [], copies, began, inserted, inserted);
         var leadInserted = written.RecordId is { } lead && inserted?.Contains(lead) == true;
         await SendUpdatedUpstreamAsync(
-            written, copies, TakenOutOf(written, copies), ct,
+            whole ?? written, copies, TakenOutOf(written, copies), GroupsByRow(told), began,
             byRow: leadInserted && written.EventType != TreatmentTypes.TempBasal && LacksItsCarbs(written));
         if (leadInserted)
-            await SendMealsLeftUpstreamAsync(reshaped, copies, new HashSet<string?> { written.Id });
+            await SendMealsLeftUpstreamAsync(reshaped, copies, new HashSet<string?> { written.Id }, began);
+        if (inserted?.Count > 0)
+            await SendLeftOutAsync([written.LegacyId]);
+    }
+
+    /// <summary>Sends <see cref="V4TreatmentChanges.SendLeftOutAsync"/> for the records a write stored under <paramref name="keys"/>.</summary>
+    private Task SendLeftOutAsync(IEnumerable<string?> keys) =>
+        _meals is null || NightscoutPull.IsUnderWay
+            ? Task.CompletedTask
+            : _meals.SendLeftOutAsync([.. keys.OfType<string>().Where(key => key.Length > 0).Distinct(StringComparer.Ordinal)]);
+
+    private static readonly IReadOnlyDictionary<Guid, IReadOnlyList<Guid>> NoGroups = new Dictionary<Guid, IReadOnlyList<Guid>>();
+
+    /// <summary>
+    /// Sends a stored treatment upstream (<see cref="SendDocumentAsync"/>), so that upstream ends with what reads serve
+    /// whatever other write changed it meanwhile (<see cref="OverlappingWrites"/>). It is read again only when another
+    /// write noted it: before the send, one that is gone is not sent; after it, one that changed is sent again and the
+    /// copy of one that is gone is removed.
+    /// </summary>
+    /// <param name="written">The treatment as the write left it.</param>
+    /// <param name="copies">What the write did.</param>
+    /// <param name="gone">The halves the write took out of it (<see cref="TakenOutOf"/>).</param>
+    /// <param name="groups">The duplicate groups the write touched, since a delete notes the copy reads serve.</param>
+    /// <param name="since">When the write began, or when its notes were last looked for.</param>
+    /// <param name="byRow">Whether it goes as its rows say.</param>
+    /// <param name="sent">Whether it has already gone upstream.</param>
+    /// <remarks>Uncancellable, since the write has committed.</remarks>
+    private async Task SendUpdatedUpstreamAsync(
+        Treatment written, LinkedCopies? copies, IReadOnlyList<V4TreatmentChanges.Row> gone,
+        IReadOnlyDictionary<Guid, IReadOnlyList<Guid>> groups, long since, bool byRow = false, bool sent = false)
+    {
+        HashSet<Guid> watched = [];
+        HashSet<Guid> held = [];
+        var began = since;
+        Watch(written);
+        var current = written;
+        var settled = sent;
+        while (true)
+        {
+            if (_overlapping?.TakeMoved(watched, ref since) is { Count: > 0 })
+            {
+                (var read, current) = await ReadForUpstreamAsync(written);
+                if (!read)
+                    return;
+
+                // A write that changed the kind of the treatment stored it in another row.
+                if (current is not null)
+                    Watch(current);
+            }
+            else if (settled)
+            {
+                return;
+            }
+
+            if (current is not null)
+            {
+                // What the write inserted has a document of its own once it was sent.
+                var changed = sent && copies is not null ? copies with { Inserted = LinkedCopies.None.Inserted } : copies;
+                var (document, apart) = await SendDocumentAsync(current, changed, gone, byRow);
+                if (apart)
+                    return;
+                if (document is not null)
+                {
+                    Watch(document);
+                    sent = true;
+                }
+            }
+            else if (sent && (await RemoveUpstreamAsync(written, held, overtakenSince: began)).StoredAgain is { } back)
+            {
+                current = back;
+                Watch(back);
+                settled = false;
+                continue;
+            }
+
+            settled = true;
+        }
+
+        void Watch(Treatment treatment)
+        {
+            watched.UnionWith(RowsAndCopiesOf(treatment, groups));
+            held.UnionWith(RowsOf(treatment));
+        }
+    }
+
+    /// <summary>What to send upstream of <paramref name="written"/> now, or no treatment when it is not found.</summary>
+    /// <remarks>
+    /// A failed read answers no treatment either: a dose that may be deleted is not sent, and a copy already sent stays.
+    /// A hidden copy is read by its own rows, since its id is served with another record's content. Carbs are looked for
+    /// by their row first, as a bolus they are served apart from can hold their legacy id; those that joined a meal go
+    /// as the meal, and a calculation that joined a dose as the dose.
+    /// </remarks>
+    private async Task<(bool Read, Treatment? Current)> ReadForUpstreamAsync(Treatment written)
+    {
+        if ((written.LegacyId ?? written.Id) is not { Length: > 0 } id)
+            return (true, written);
+
+        try
+        {
+            var now = await ReadingForUpstreamAsync(ReadAsync);
+            if (now is not null)
+                now.DataSource ??= written.DataSource;
+            return (true, now);
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            _logger.LogWarning(ex, "Treatment {Id}, which an overlapping write changed, could not be read to send it upstream", id);
+            return (false, null);
+        }
+
+        async Task<Treatment?> ReadAsync(ITreatmentStore store)
+        {
+            if (written is { HasDoseBeside: true, LegacyId: { } upload }
+                && await _store.GetSplitUploadAsync(upload, CancellationToken.None) is { Upstream: { } whole })
+                return whole;
+
+            var now = written is { Insulin: null, Carbs: not null, RecordId: { } carbs }
+                ? await store.GetByIdAsync(carbs.ToString(), CancellationToken.None)
+                : null;
+            now ??= await store.GetByIdAsync(id, CancellationToken.None);
+            var isAnothers = now is not null && written.RecordId is { } row && now.RecordId != row && now.CarbsRecordId != row
+                && !now.DosePartIds.Contains(row)
+                && (written.LegacyId is null || now.LegacyId != written.LegacyId);
+            return isAnothers
+                ? (await store.GetUploadAsync(written.RecordId!.Value.ToString(), CancellationToken.None))?.Treatment
+                : now;
+        }
+    }
+
+    /// <summary>The audit actor of the reads that decide what goes upstream for a writer limited to the last day.</summary>
+    private const string UpstreamReadActor = "treatment-upstream-read";
+
+    /// <summary>
+    /// Reads what upstream is to hold in a scope that reads as no one (<see cref="TenantJobScope"/>) when the writer's
+    /// history clamp hides records: upstream holds them, and would be left with the old one or with half a meal. What is
+    /// read goes upstream alone, and never into the answer.
+    /// </summary>
+    private async Task<T> ReadingForUpstreamAsync<T>(Func<ITreatmentStore, Task<T>> read)
+    {
+        if (_services?.GetService<ICategoryReadContext>() is not { IsHistoryClamped: true })
+            return await read(_store);
+
+        await using var job = TenantJobScope.Open(
+            _services, _services.GetRequiredService<ITenantAccessor>().Context, UpstreamReadActor);
+        return await read(job.ServiceProvider.GetRequiredService<ITreatmentStore>());
+    }
+
+    /// <summary>
+    /// Removes upstream the documents of the deleted <paramref name="rows"/> of <paramref name="deleted"/>
+    /// (<see cref="ITreatmentStore.GetDeletedDocumentsAsync"/>).
+    /// </summary>
+    /// <param name="deleted">The treatment as it was before the delete.</param>
+    /// <param name="rows">Its rows.</param>
+    /// <param name="overtakenSince">
+    /// For a send that other writes deleted the treatment of, when it began: the rows went upstream as one document, and
+    /// what those deletes leave there stays (<see cref="OverlappingWrites.OriginalsThatStay"/>).
+    /// </param>
+    /// <returns>
+    /// The treatment, when it was stored again under one of the keys meanwhile: the removal may have taken the new document.
+    /// And whether a document held the deleted half alone, beside a live one whose dose it need not hold
+    /// (<see cref="DeletedDocument.LiveHalfHasNoOther"/>).
+    /// </returns>
+    /// <remarks>The delete has committed, so a failed read leaves the documents.</remarks>
+    private async Task<(Treatment? StoredAgain, bool WentAlone)> RemoveUpstreamAsync(Treatment deleted, IReadOnlyCollection<Guid> rows, long? overtakenSince = null)
+    {
+        if (_upstreamDeletion is null || rows.Count == 0)
+            return (null, false);
+
+        var wentAlone = false;
+        try
+        {
+            var gone = await _store.GetDeletedDocumentsAsync(rows, asOneDocument: overtakenSince is not null, CancellationToken.None);
+            var stay = overtakenSince is { } since ? _overlapping?.OriginalsThatStay(gone, since) ?? [] : [];
+            List<SentDocument> documents = [.. gone.Select(d => d.Document).Except(stay)];
+            if (documents.Count == 0)
+                return (null, false);
+
+            wentAlone = gone.Any(d => d is { IsBesideALiveHalf: true, LiveHalfHasNoOther: false });
+            await _upstreamDeletion.DeleteUpstreamAsync(deleted, documents, CancellationToken.None);
+            // A live half beside the document was not stored again: it was never sent, or is held in another document.
+            foreach (var document in documents.Except(gone.Where(d => d.IsBesideALiveHalf).Select(d => d.Document)))
+            {
+                if (await ReadingForUpstreamAsync(store => store.GetByIdAsync(document.Id, CancellationToken.None)) is { } back)
+                    return (back, wentAlone);
+            }
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            _logger.LogWarning(ex, "Whether a deleted treatment has a copy upstream could not be read");
+        }
+
+        return (null, wentAlone);
     }
 
     /// <summary>
     /// Sends upstream a treatment that <paramref name="copies"/> changed: half by half when it is a meal upstream does not
-    /// hold as one document (<see cref="SendMealsApartAsync"/>), else as the document that holds it. <paramref name="gone"/>
-    /// holds the halves the write took out of it (<see cref="TakenOutOf"/>). A connector's that the write only left, and
-    /// one to go <paramref name="byRow"/>, are sent as their rows say, which for a connector's own is not at all.
+    /// hold as one document (<see cref="SendMealsApartAsync"/>), else as the document that holds it. A connector's that the
+    /// write only left, and one to go <paramref name="byRow"/>, are sent as their rows say, which for a connector's own is
+    /// not at all.
     /// </summary>
+    /// <returns>The document sent, if any, and whether <see cref="V4TreatmentWrites"/> took it, which settles it itself.</returns>
     /// <remarks>The write has committed, so a failed read sends the treatment as it was written.</remarks>
-    private async Task SendUpdatedUpstreamAsync(
-        Treatment written, LinkedCopies? copies, IReadOnlyList<V4TreatmentChanges.Row> gone, CancellationToken ct, bool byRow = false)
+    private async Task<(Treatment? Document, bool Apart)> SendDocumentAsync(
+        Treatment written, LinkedCopies? copies, IReadOnlyList<V4TreatmentChanges.Row> gone, bool byRow)
     {
         if (await IsSentApartAsync(written, gone))
-            return;
+            return (null, true);
 
         var document = written;
         try
         {
-            if (await _store.GetUpstreamDocumentAsync(written, CancellationToken.None) is { } upstream)
+            if (await ReadingForUpstreamAsync(store => store.GetUpstreamDocumentAsync(written, CancellationToken.None)) is { } upstream)
                 document = upstream.Treatment;
         }
         catch (Exception ex) when (StoreFailure.Is(ex))
@@ -1022,8 +1805,14 @@ internal class TreatmentService : ITreatmentService
             _logger.LogWarning(ex, "The document upstream holds of treatment {Id} could not be read", written.Id);
         }
 
-        if (document is not null && (ReferenceEquals(document, written) || !await IsSentApartAsync(document, [])))
-            await _events.OnUpdatedAsync(document, ct);
+        if (document is null)
+            return (null, false);
+        if (!ReferenceEquals(document, written) && await IsSentApartAsync(document, []))
+            return (null, true);
+
+        // Upstream finds the document of a record without a legacy id by its own id.
+        await _events.OnUpdatedAsync(ServedTreatmentEvents.Under(document, document.OwnId()), CancellationToken.None);
+        return (document, false);
 
         async Task<bool> IsSentApartAsync(Treatment treatment, IReadOnlyList<V4TreatmentChanges.Row> taken) =>
             (await SendMealsApartAsync([treatment], copies, taken, _ => byRow)).Count > 0;
@@ -1033,11 +1822,11 @@ internal class TreatmentService : ITreatmentService
     /// Sends upstream the meals a dose that carbs of theirs were sent with changed. Upstream holds such a meal as one
     /// document, and the carbs, which are in the document of the dose now, would count twice.
     /// </summary>
-    private async Task SendMealsLeftUpstreamAsync(ServedReshape reshaped, LinkedCopies? copies, IReadOnlySet<string?> written)
+    private async Task SendMealsLeftUpstreamAsync(ServedReshape reshaped, LinkedCopies? copies, IReadOnlySet<string?> written, long began)
     {
-        foreach (var left in reshaped.Changes.Where(change => !change.Created && !written.Contains(change.Served.Id)))
+        foreach (var left in reshaped.Changes.Where(change => change is { Created: false, OnlyStamped: false } && !written.Contains(change.Served.Id)))
             await SendUpdatedUpstreamAsync(
-                left.Served, copies, [], CancellationToken.None, byRow: V4TreatmentChanges.IsOfAConnector(left.Served.DataSource));
+                left.Served, copies, [], NoGroups, began, byRow: V4TreatmentChanges.IsOfAConnector(left.Served.DataSource));
     }
 
     /// <summary>
@@ -1051,7 +1840,7 @@ internal class TreatmentService : ITreatmentService
         {
             var inserted = written.RecordId is { } lead && copies?.Inserted.Any(ids => ids.Contains(lead)) == true
                 && !copies.Joined.Any(ids => ids.Contains(lead));
-            return new ToldChanges([new ServedChange(written, inserted)]);
+            return await WithCarbsTakenAsync(new ToldChanges([new ServedChange(written, inserted)]), written, copies);
         }
 
         var row = new StoredTreatmentRow(typeof(TempBasal), id);
@@ -1064,6 +1853,42 @@ internal class TreatmentService : ITreatmentService
         };
         return await ServedChangesAsync(
             [stored], [new ServedChange(written, Created: false)], LinkedCopies.None, new HashSet<StoredTreatmentRow> { row });
+    }
+
+    /// <summary>
+    /// <paramref name="told"/> with what the carbs an edit gave <paramref name="written"/> changed of the treatments that
+    /// held a copy of them: the delete of carbs served on their own, or the meal of another bolus, which has none now.
+    /// </summary>
+    private async Task<ToldChanges> WithCarbsTakenAsync(ToldChanges told, Treatment written, LinkedCopies? copies)
+    {
+        if (copies is null || written.CarbsRecordId is null || copies.Hidden.Count + copies.Joined.Count == 0)
+            return told;
+
+        // Only a row the edit inserted is linked, so an edit of a stored copy takes nothing over.
+        var inserted = copies.Inserted.SelectMany(ids => ids).ToHashSet();
+        if (!inserted.Overlaps(new[] { written.RecordId, written.CarbsRecordId }.OfType<Guid>()))
+            return told;
+
+        try
+        {
+            var served = await _store.ReadServedCopiesAsync(
+                new CopyWrite(
+                    copies, inserted, new HashSet<Guid>(),
+                    Array.Empty<StoredTreatmentRow>().ToLookup(row => row.Model, row => row.Id)),
+                CancellationToken.None);
+            return told with
+            {
+                Changes = [.. told.Changes, .. served.Changes.Where(change => change.Served.Id != written.Id)],
+                Groups = served.Groups,
+                Untold = served.Untold,
+                Removed = served.Removed,
+            };
+        }
+        catch (Exception ex) when (StoreFailure.Is(ex))
+        {
+            _logger.LogWarning(ex, "The duplicate groups of the edited treatment {Id} could not be read", written.Id);
+            return told;
+        }
     }
 
     /// <summary>
@@ -1081,7 +1906,7 @@ internal class TreatmentService : ITreatmentService
 
         var before = UploadedRest.StandingOf(treatment);
         var fields = JsonMergePatch.NamesOf(patchData);
-        if (!LegacyRetime.Change(treatment, fields, () => JsonMergePatch.ApplyClientPatch(treatment, patchData), processing))
+        if (!LegacyRetime.Change(treatment, fields, () => JsonMergePatch.ApplyClientPatch(treatment, patchData, (patched, patch) => UnreadDoseFields.KeepSent(patched, patch)), processing))
             throw new UnreadablePatchException("The patch leaves created_at with no time.");
         processing.SanitizeNamed(treatment, fields);
         treatment.SettleEditedLength(fields);
@@ -1095,36 +1920,69 @@ internal class TreatmentService : ITreatmentService
 
     /// <inheritdoc />
     /// <remarks>
-    /// It and <see cref="TakeBackTreatmentAsync"/> are the only deletes that remove the upstream copy
-    /// (<see cref="ITreatmentUpstreamDeletion"/>): a bulk delete would send one request per record.
+    /// The only delete of a person that removes the upstream copy (<see cref="ITreatmentUpstreamDeletion"/>): a bulk
+    /// delete would send one request per record. A send of the treatment that overlaps any other delete removes the copy
+    /// Nocturne stored, and leaves the original of another writer (<see cref="SendUpdatedUpstreamAsync"/>).
     /// </remarks>
-    public Task<bool> DeleteTreatmentAsync(string id, CancellationToken cancellationToken = default) =>
-        DeleteAsync(() => _store.DeleteAsync(id, findUpstreamCopies: true, cancellationToken), cancellationToken);
-
-    /// <inheritdoc />
-    public Task<bool> TakeBackTreatmentAsync(string id, CancellationToken cancellationToken = default) =>
-        DeleteAsync(() => _store.TakeBackAsync(id, cancellationToken), cancellationToken);
-
-    private async Task<bool> DeleteAsync(Func<Task<TreatmentDeletion?>> delete, CancellationToken cancellationToken)
+    public async Task<bool> DeleteTreatmentAsync(string id, CancellationToken cancellationToken = default)
     {
+        using var telling = _telling?.ByTheWriter();
         var began = BeginAnnouncedWrite();
-        if (await delete() is not { } deletion)
+        if (await _store.DeleteAsync(id, cancellationToken) is not { } deletion)
             return false;
 
         var copies = WrittenCopies();
-        await AnnounceServedAsync(ToldChanges.None, deletion.Served is { } gone ? [gone] : [], copies, began);
+        await _told.TellWriteAsync(ToldChanges.None, deletion.Served is { } gone ? [gone] : [], copies, began);
         if (deletion.Served is null)
             return true;
 
-        await _events.OnDeletedAsync(deletion.Served, cancellationToken);
-        if (deletion.UpstreamLegacyIds.Count > 0 && _upstreamDeletion is not null)
-            await _upstreamDeletion.DeleteUpstreamAsync(deletion.Served, deletion.UpstreamLegacyIds, cancellationToken);
-        // Upstream holds a meal as one document, which has the deleted carbs until it is sent again.
-        if (deletion.LeftId is { } leftId && await _store.GetByIdAsync(leftId, cancellationToken) is { } left)
+        await _events.OnDeletedAsync(deletion.Served, CancellationToken.None);
+        Guid[] rows = [.. (copies?.Deleted.SelectMany(ids => ids) ?? []).Union(RowsOf(deletion.Served))];
+        _overlapping?.NoteUpstreamDelete(rows);
+        var (back, wentAlone) = await RemoveUpstreamAsync(deletion.Served, rows);
+        if (back is not null)
+            await SendUpdatedUpstreamAsync(back, null, [], NoGroups, began);
+
+        // Upstream holds a meal as one document, which has the deleted carbs until it is sent again. Beside carbs that went
+        // alone, a hidden bolus is sent only when no other document holds its dose.
+        if (deletion.LeftId is { } leftId && !(wentAlone && deletion.LeftHidden is not null)
+            && (deletion.LeftHidden
+                ?? await ReadingForUpstreamAsync(store => store.GetByIdAsync(leftId, CancellationToken.None))) is { } left)
             await SendUpdatedUpstreamAsync(
-                left, copies, TakenOutOf(left, copies), cancellationToken, byRow: V4TreatmentChanges.IsOfAConnector(left.DataSource));
+                left, copies, deletion.LeftHidden is null ? TakenOutOf(left, copies) : [.. DeletedHalves(copies)], NoGroups, began,
+                byRow: deletion.LeftHidden is not null || V4TreatmentChanges.IsOfAConnector(left.DataSource));
 
         return true;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>Upstream is told as of an upload with <c>isValid: false</c>, whichever way the app took it back.</remarks>
+    public async Task<bool> TakeBackTreatmentAsync(string id, CancellationToken cancellationToken = default)
+    {
+        using var telling = _telling?.ByTheWriter();
+        var began = BeginAnnouncedWrite();
+        if (await _store.TakeBackAsync(id, cancellationToken) is not { } deletion)
+            return false;
+
+        var copies = WrittenCopies();
+        await _told.TellWriteAsync(ToldChanges.None, deletion.Served is { } gone ? [gone] : [], copies, began);
+        if (deletion.Served is not null)
+            await _events.OnDeletedAsync(deletion.Served, CancellationToken.None);
+        await SendTakenBackAsync(copies, _ => true);
+        return true;
+    }
+
+    /// <inheritdoc />
+    public async Task<long?> DeleteTrioOverrideAsync(long startMills, CancellationToken cancellationToken = default)
+    {
+        var atStart = await _store.GetByRangeAsync(startMills, startMills, cancellationToken);
+        var exercises = atStart.Where(t => t.Mills == startMills && t.EventType == TreatmentTypes.Exercise).ToArray();
+        if (exercises.Length == 0)
+            return 0;
+        if (exercises is not [{ Id: { Length: > 0 } } run] || !run.IsTrioExercise())
+            return null;
+
+        return await DeleteMatchingTreatmentsAsync(exercises, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -1135,6 +1993,23 @@ internal class TreatmentService : ITreatmentService
     /// <inheritdoc />
     public Task SettleDeletedPumpEventsAsync(IReadOnlyCollection<Guid> deviceEventIds) =>
         _decomposer.SettleDeletedPumpEventsAsync(deviceEventIds);
+
+    /// <inheritdoc />
+    public Task SettleWithdrawnPumpEventsAsync(IReadOnlyCollection<Guid> deviceEventIds, DateTime? auditedSince) =>
+        _decomposer.SettleWithdrawnPumpEventsAsync(deviceEventIds, auditedSince);
+
+    /// <inheritdoc />
+    public Task SettleGonePumpStatusesAsync(IReadOnlyCollection<Core.Models.V4.PumpSnapshot> statuses, WriteOrigin origin) =>
+        _decomposer.SettleGonePumpStatusesAsync(statuses, origin);
+
+    /// <inheritdoc />
+    public Task<int> RemovePumpSuspensionsAsync(IReadOnlyCollection<string> keys, CancellationToken cancellationToken = default) =>
+        _decomposer.RemovePumpSuspensionsAsync(keys, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<T> EditPumpEventsAsync<T>(
+        IReadOnlyCollection<(Core.Models.V4.DeviceEvent Stored, Core.Models.V4.DeviceEvent Sent)> edits, Func<Task<T>> write) =>
+        _decomposer.EditPumpEventsAsync(edits, write);
 
     /// <inheritdoc />
     public Task FoldRestoredPumpEventsAsync(IReadOnlyCollection<Guid> deviceEventIds) =>
@@ -1166,7 +2041,11 @@ internal class TreatmentService : ITreatmentService
         // treatments through the filtered read path instead and delete them individually, which
         // also removes correlated siblings (e.g. a meal bolus's carb) via LegacyId.
         if (FindQuery.Parse(find).HasFieldFilters)
-            return await DeleteMatchingTreatmentsAsync(find, cancellationToken);
+        {
+            var matching = await _store.QueryAsync(
+                new TreatmentQuery { Find = find, Count = int.MaxValue }, cancellationToken);
+            return await DeleteMatchingTreatmentsAsync(matching, cancellationToken);
+        }
 
         return await AnnouncingAsync(
             () => _decomposer.GetRowsInWindowAsync(find, cancellationToken),
@@ -1174,21 +2053,20 @@ internal class TreatmentService : ITreatmentService
             cancellationToken);
     }
 
-    private async Task<long> DeleteMatchingTreatmentsAsync(string? find, CancellationToken ct)
+    private async Task<long> DeleteMatchingTreatmentsAsync(IReadOnlyList<Treatment> matching, CancellationToken ct)
     {
-        // A find that names isValid also reads deleted treatments, which are already gone.
-        var matching = await _store.QueryAsync(
-            new TreatmentQuery { Find = find, Count = int.MaxValue }, ct);
-
         long deleted = 0;
+        // A find that names isValid also reads deleted treatments, which are already gone.
         foreach (var treatment in matching.Where(t => !string.IsNullOrEmpty(t.Id) && t.IsValid != false))
         {
+            using var telling = _telling?.ByTheWriter();
             var began = BeginAnnouncedWrite();
-            if (await _store.DeleteAsync(treatment.Id!, findUpstreamCopies: false, ct) is not null)
+            if (await _store.DeleteAsync(treatment.Id!, ct) is { } deletion)
             {
                 deleted++;
-                await AnnounceServedAsync(ToldChanges.None, [treatment], WrittenCopies(), began);
-                await _events.OnDeletedAsync(treatment, ct);
+                treatment.Copies = deletion.Served?.Copies;
+                await _told.TellWriteAsync(ToldChanges.None, [treatment], WrittenCopies(), began);
+                await _events.OnDeletedAsync(treatment, CancellationToken.None);
             }
         }
 

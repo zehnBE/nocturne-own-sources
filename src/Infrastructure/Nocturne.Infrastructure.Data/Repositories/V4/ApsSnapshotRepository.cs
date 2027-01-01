@@ -506,6 +506,18 @@ public class ApsSnapshotRepository : SyncUpsertRepositoryBase<ApsSnapshot, ApsSn
         var start = from;
         do
         {
+            // A profile can be dated years before the first snapshot, so each batch starts at a snapshot.
+            var next = await ctx.Database.SqlQuery<DateTime?>(LiveRows.Apply(tenantId, $"""
+                SELECT min(s.timestamp) AS "Value" FROM aps_snapshots s
+                WHERE LIVE_ROWS(s) AND s.aps_system = {loop}
+                  AND s.timestamp >= {start} AND s.timestamp <= {last}
+                """,
+                // Stryker disable once String : SQL text and alias arguments are exercised only by the Postgres integration tests, which Stryker.NET does not run
+                "s")).SingleAsync(ct);
+            if (next is not { } first)
+                break;
+
+            start = first;
             var stop = last - start > StampBatch ? start + StampBatch : last;
             changed += await ctx.Database.ExecuteSqlInterpolatedAsync(LiveRows.Apply(tenantId, $"""
                 WITH versions AS (
@@ -543,42 +555,27 @@ public class ApsSnapshotRepository : SyncUpsertRepositoryBase<ApsSnapshot, ApsSn
     private static readonly TimeSpan StampBatch = TimeSpan.FromDays(7);
 
     /// <inheritdoc />
-    public async Task<DateTime?> GetLatestTimestampAsOfAsync(DateTime? asOf, CancellationToken ct = default)
-    {
-        await using var ctx = await ContextFactory.CreateAsync(ct);
-        var query = ctx.ApsSnapshots.AsNoTracking();
-        if (asOf.HasValue) query = query.Where(e => e.Timestamp <= asOf.Value);
-        return await query
-            .OrderByDescending(e => e.Timestamp)
-            .Select(e => (DateTime?)e.Timestamp)
-            .FirstOrDefaultAsync(ct);
-    }
+    public async Task<DateTime?> GetLatestTimestampAsOfAsync(DateTime? asOf, CancellationToken ct = default) =>
+        (await NewestAsync("times", asOf, of: null, e => new RowTime(e.Timestamp), r => r.At, ct))?.At;
+
+    private sealed record RowTime(DateTime At);
+
+    private sealed record RatioAt(DateTime At, double? Ratio);
 
     /// <inheritdoc />
-    public async Task<DateTime?> GetLatestEnactedTimestampAsync(DateTime? asOf, CancellationToken ct = default)
-    {
-        await using var ctx = await ContextFactory.CreateAsync(ct);
-        var query = ctx.ApsSnapshots.AsNoTracking().Where(e => e.Enacted);
-        if (asOf.HasValue) query = query.Where(e => e.Timestamp <= asOf.Value);
-        return await query
-            .OrderByDescending(e => e.Timestamp)
-            .Select(e => (DateTime?)e.Timestamp)
-            .FirstOrDefaultAsync(ct);
-    }
+    public async Task<DateTime?> GetLatestEnactedTimestampAsync(DateTime? asOf, CancellationToken ct = default) =>
+        (await NewestAsync(
+            "enacted times", asOf, rows => rows.Where(e => e.Enacted), e => new RowTime(e.Timestamp), r => r.At, ct))?.At;
 
     /// <inheritdoc />
     /// <remarks>
-    /// Non-finite (Infinity/NaN) values from corrupt connector payloads are coerced to null rather than throwing.
+    /// A ratio past <see cref="ValueLimits.SensitivityRatio"/> is read as null.
     /// </remarks>
     public async Task<decimal?> GetLatestSensitivityRatioAsync(DateTime? asOf, CancellationToken ct = default)
     {
-        await using var ctx = await ContextFactory.CreateAsync(ct);
-        var query = ctx.ApsSnapshots.AsNoTracking().Where(e => e.SensitivityRatio != null);
-        if (asOf.HasValue) query = query.Where(e => e.Timestamp <= asOf.Value);
-        var value = await query
-            .OrderByDescending(e => e.Timestamp)
-            .Select(e => e.SensitivityRatio)
-            .FirstOrDefaultAsync(ct);
-        return value is double v && double.IsFinite(v) ? v.ToDecimal() : null;
+        var newest = await NewestAsync(
+            "sensitivity ratios", asOf, rows => rows.Where(e => e.SensitivityRatio != null),
+            e => new RatioAt(e.Timestamp, e.SensitivityRatio), r => r.At, ct);
+        return (newest?.Ratio).OrUnknown(ValueLimits.SensitivityRatio)?.ToDecimal();
     }
 }

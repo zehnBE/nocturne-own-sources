@@ -544,6 +544,28 @@ describe("NotificationItem relay notice", () => {
   });
 });
 
+describe("NotificationItem fallback channel that does not work", () => {
+  it("names the channel and what to do about it", async () => {
+    await render(NotificationItem, {
+      notification: {
+        id: "n12",
+        type: InAppNotificationType.SystemFallbackFailed,
+        urgency: NotificationUrgency.Warn,
+        title: NotificationLabel.FallbackFailed,
+        shownInBell: true,
+        raisedOnDevice: false,
+        createdAt: new Date().toISOString(),
+        metadata: { channelType: "webhook", destination: "hooks.example.org" },
+      } as InAppNotificationDto,
+    });
+
+    await expect.element(page.getByText("A fallback channel does not work")).toBeVisible();
+    await expect
+      .element(page.getByText(/^\s*Webhook \(hooks\.example\.org\) did not get a message/))
+      .toBeVisible();
+  });
+});
+
 describe("NotificationItem relay outage", () => {
   function outage(metadata: Record<string, unknown>): InAppNotificationDto {
     const restored = metadata.Restored === true;
@@ -620,5 +642,48 @@ describe("NotificationItem for an alert", () => {
 
     await expect.element(page.getByText("Low soon")).toBeVisible();
     expect(page.getByTestId("alert-met-by").elements()).toHaveLength(0);
+  });
+});
+
+describe("NotificationItem refused key notice", () => {
+  it("shows each sender on a line of its own, as plain text, and links to the keys", async () => {
+    await render(NotificationItem, {
+      notification: {
+        ...notice("stopped"),
+        type: InAppNotificationType.ApiKeyRefused,
+        title: NotificationLabel.KeyRefused,
+        subtitle: NotificationLabel.KeyRefusedSubtitle,
+        metadata: {
+          refusedCount: 13,
+          refusedKeys: [
+            {
+              count: 12,
+              address: "203.0.113.7",
+              app: "<b>xDrip+</b>",
+              key: "revoked_key",
+              label: "Kitchen tablet",
+            },
+            { count: 1, address: "203.0.113.8", app: null, key: "unknown_key", label: null },
+          ],
+        },
+        actions: [
+          {
+            actionId: NotificationActionId.ManageKeys,
+            label: NotificationLabel.ManageKeys,
+            destination: NotificationDestination.ApiKeys,
+          },
+        ],
+      },
+    });
+
+    await expect.element(page.getByText("Nocturne refused a key")).toBeVisible();
+    const lines = page.getByText("Refused 12 times").element() as HTMLElement;
+    expect(lines.innerText.split("\n").slice(1)).toEqual([
+      "Refused 12 times: 203.0.113.7, <b>xDrip+</b>, revoked key Kitchen tablet",
+      "Refused 1 time: 203.0.113.8, unknown key",
+    ]);
+    await expect
+      .element(page.getByRole("link", { name: "Manage keys" }))
+      .toHaveAttribute("href", expect.stringMatching(/connectors#api-tokens-section$/));
   });
 });

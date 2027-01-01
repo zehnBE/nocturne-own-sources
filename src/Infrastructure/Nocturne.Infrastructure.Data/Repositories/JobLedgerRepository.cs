@@ -128,6 +128,11 @@ public class JobLedgerRepository : IJobLedger
         ON CONFLICT DO NOTHING
         """;
 
+    private const string BringForwardSql = """
+        UPDATE job_ledger SET next_due_at = @now
+        WHERE job = @job AND next_due_at > @now AND (lease_until IS NULL OR lease_until < @now)
+        """;
+
     /// <remarks>
     /// The rule is <see cref="IJobLedger.RequestAsync(string, Guid?, TimeSpan, CancellationToken)"/>.
     /// A leased row's time marks a request for <see cref="CompleteSql"/> and <see cref="FailSql"/>,
@@ -285,6 +290,10 @@ public class JobLedgerRepository : IJobLedger
         ExecuteAsync(EnrolPlatformSql, ct, Id(Guid.CreateVersion7()), Text("job", job), Timestamp("due", dueAt));
 
     /// <inheritdoc/>
+    public Task BringForwardAsync(string job, DateTimeOffset now, CancellationToken ct) =>
+        ExecuteAsync(BringForwardSql, ct, Text("job", job), Timestamp("now", now));
+
+    /// <inheritdoc/>
     public Task RequestAsync(string job, Guid? tenantId, TimeSpan after, CancellationToken ct) =>
         ExecuteAsync(RequestSql, ct, RequestParameters(job, tenantId, _time.GetUtcNow(), after));
 
@@ -342,6 +351,22 @@ public class JobLedgerRepository : IJobLedger
     /// </summary>
     public static Task<bool> IsPendingInTransactionAsync(NocturneDbContext db, string job, CancellationToken ct) =>
         db.JobLedger.AnyAsync(Pending(job, db.TenantId), ct);
+
+    /// <summary>
+    /// Whether <paramref name="job"/> is finished for <paramref name="db"/>'s tenant, or is to resume from a cursor that
+    /// meets <paramref name="reached"/>. A job the tenant has no row of has reached nothing.
+    /// </summary>
+    public static async Task<bool> HasReachedAsync(
+        NocturneDbContext db, string job, Func<JobCursor, bool> reached, CancellationToken ct)
+    {
+        var row = await db.JobLedger.AsNoTracking()
+            .Where(j => j.Job == job && j.TenantId == db.TenantId)
+            .Select(j => new { j.NextDueAt, j.Cursor })
+            .FirstOrDefaultAsync(ct);
+        return row is not null
+            && (row.NextDueAt is null
+                || (row.Cursor is not null && JsonSerializer.Deserialize<JobCursor>(row.Cursor, CursorJson) is { } cursor && reached(cursor)));
+    }
 
     /// <summary>A row not finished: due, or held by a run whose own due time stays until it completes.</summary>
     private static Expression<Func<JobLedgerEntity, bool>> Pending(string job, Guid? tenantId) =>

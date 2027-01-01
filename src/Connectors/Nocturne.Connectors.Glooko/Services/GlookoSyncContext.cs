@@ -34,6 +34,8 @@ internal sealed class GlookoSyncContext
         StepCountMapper = new GlookoStepCountMapper(connectorSource, TimeMapper, logger);
         HeartRateMapper = new GlookoHeartRateMapper(connectorSource, TimeMapper, logger);
         SettingsProfileMapper = new GlookoSettingsProfileMapper(connectorSource, logger, clock);
+        ClockCheck = new GlookoClockCheck(TimeMapper);
+        RepeatedHourCheck = new GlookoRepeatedHourCheck(TimeMapper);
     }
 
     internal GlookoConnectorConfiguration Config { get; }
@@ -60,6 +62,11 @@ internal sealed class GlookoSyncContext
     internal GlookoHeartRateMapper HeartRateMapper { get; }
     internal GlookoSettingsProfileMapper SettingsProfileMapper { get; }
 
+    /// <summary>Which clock the fields fit that this run read.</summary>
+    internal GlookoClockCheck ClockCheck { get; }
+
+    internal GlookoRepeatedHourCheck RepeatedHourCheck { get; }
+
     /// <summary>Glooko's session cookie, which doubles as this run's auth token. Null until authenticated.</summary>
     internal string? SessionCookie { get; set; }
 
@@ -79,9 +86,10 @@ internal sealed class GlookoSyncContext
 
     /// <summary>
     ///     The SSV2 resume cursors this run's scans reached, by resource, awaiting the publish of the
-    ///     records fetched under them.
+    ///     records fetched under them, each with the keys it is stored under.
     /// </summary>
-    internal Dictionary<string, GlookoSsv2Cursor> PendingSsv2Cursors { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, (GlookoSsv2Cursor Cursor, IReadOnlyList<string> Keys)> PendingSsv2Cursors { get; } =
+        new(StringComparer.Ordinal);
 
     /// <summary>Whether this SSV2 pass reads on from the stored cursors, rather than a range.</summary>
     internal bool ReadsFromCursors { get; set; }
@@ -96,7 +104,7 @@ internal sealed class GlookoSyncContext
     internal HashSet<string> CutOffFeeds { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
-    ///     Whether pump modes Glooko did not give are all that failed the run. They are no reason to read the other feeds
+    ///     Whether pump modes Glooko did not give are all that was not read in the run. They are no reason to read the other feeds
     ///     in a new zone again, and a graph that always refuses would have every run do so.
     /// </summary>
     internal bool OnlyPumpModesUnread { get; set; }
@@ -112,6 +120,20 @@ internal sealed class GlookoSyncContext
     ///     so a feed it does not read counts as short.
     /// </summary>
     internal HashSet<string> FeedsReadInFull { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    ///     The SSV2 feeds the current pass reads on from a stored cursor, by resource. Even when read to its last
+    ///     record, such a feed gives only what changed.
+    /// </summary>
+    internal HashSet<string> FeedsReadFromCursor { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    ///     The SSV2 feeds the current pass reads for a type that is behind: records of a long time ago, which are no news.
+    /// </summary>
+    internal HashSet<string> FeedsCatchingUp { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>The foods and meals this run read, but for those of a pass that starts again.</summary>
+    internal GlookoFoodCounts FoodCounts { get; set; } = new();
 
     /// <summary>The V3 basal series this run has already warned are missing.</summary>
     internal HashSet<string> MissingSeriesWarned { get; } = new(StringComparer.Ordinal);

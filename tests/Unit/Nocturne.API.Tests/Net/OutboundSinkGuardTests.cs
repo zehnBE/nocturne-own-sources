@@ -48,8 +48,9 @@ public class OutboundSinkGuardTests
             "a Nightscout that answers 3xx is ordinary, and the hop has to be re-checked and the " +
             "tenant's api-secret dropped if it crosses origin");
         client.Pin.Should().NotBeNull();
-        client.Pin!.Policy.Should().Be(OutboundAddressPolicy.NotLinkLocal,
-            "the Nightscout being migrated from is routinely on the LAN or the same Docker network");
+        client.Pin!.Policy.Should().Be(OutboundAddressPolicy.PublicUnlessPermitted,
+            "the Nightscout being migrated from is routinely on the LAN or the same Docker network, " +
+            "which the guard permits where whoever runs the server chose it");
         client.FollowsRedirects.Should().BeFalse(
             "the guard follows them instead, so every hop is checked");
     }
@@ -101,7 +102,7 @@ public class OutboundSinkGuardTests
         var sender = scope.ServiceProvider.GetRequiredService<WebhookRequestSender>();
         var failed = await sender.SendAsync(
             [privateIp, privateName, ipv4Metadata, ipv6Metadata, "https://203.0.113.10/hook"],
-            "{}", secret: null);
+            "{}", secret: null, what: "a test");
 
         string[] expectedFailures = allowsPrivate
             ? [ipv4Metadata, ipv6Metadata]

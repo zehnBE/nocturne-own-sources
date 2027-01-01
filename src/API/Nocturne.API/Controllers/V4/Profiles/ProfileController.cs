@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
+using Nocturne.API.Authorization;
 using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Services.Profiles;
 using Nocturne.API.Services.Profiles.Resolvers;
@@ -193,7 +194,7 @@ public class ProfileController : ControllerBase, IWriteScopedController
             ActionTime = await settingsResolver.GetActionTimeAsync(now, ct: ct),
             Origins = (await _origins.ReadAllAsync(ct)).Values.OrderBy(o => o.ProfileName, StringComparer.Ordinal).ToList(),
             Standings = await _deletionService.GetStandingsAsync(ct),
-            TherapySettings = therapySettings,
+            TherapySettings = PushTargetReadGuard.Redact(therapySettings, HttpContext),
             BasalSchedules = basalSchedules,
             CarbRatioSchedules = carbRatioSchedules,
             SensitivitySchedules = sensitivitySchedules,
@@ -441,20 +442,6 @@ public class ProfileController : ControllerBase, IWriteScopedController
                 "This record belongs to a therapy profile. Change a profile that was entered by hand with the edit endpoint. A profile that an app uploaded cannot be changed here.");
     }
 
-    /// <summary>
-    /// <see cref="RefusePersonsEdit"/>, except for a schedule listed as still holding mmol/L values, which the
-    /// owner corrects in place.
-    /// </summary>
-    private async Task RefusePersonsEditUnlessRawMmolAsync(
-        Guid id, V4RecordBase written, V4RecordBase? stored, CancellationToken ct)
-    {
-        if (!IsPersonsEdit(written, stored))
-            return;
-        if ((await _rawMmol.DetectAsync(ct)).All(listed => listed.Id != id))
-            RefusePersonsEditOf(written, stored);
-        (written.AdditionalProperties ??= [])[ProfileOrigins.CorrectedHereKey] = true;
-    }
-
     /// <summary><see cref="RefusePersonsEdit"/> for a write of a stored row; one that is not stored is not found.</summary>
     private void RefusePersonsEditOf(V4RecordBase? written, V4RecordBase? stored)
     {
@@ -473,29 +460,49 @@ public class ProfileController : ControllerBase, IWriteScopedController
     #region Raw mmol Values
 
     /// <summary>
-    /// Get the live target range and sensitivity schedules whose values still look like mmol/L stored
-    /// as mg/dL, which every reader takes as mg/dL until the owner corrects or dismisses them.
+    /// Get the target range and sensitivity schedules in force now whose values look like mmol/L stored as mg/dL. For a
+    /// caller who can answer: it needs the scope to write therapy settings.
     /// </summary>
     [HttpGet("raw-mmol")]
-    [RequireScope(Scope.TherapyRead)]
+    [RequireScope(Scope.TherapyReadWrite)]
     [RemoteQuery]
-    // Never cached, as GetProfileSummary: an edit or a dismiss must clear the list at once.
+    // Never cached, as GetProfileSummary: an answer must clear the list at once.
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(List<RawMmolSchedule>), StatusCodes.Status200OK)]
     public async Task<ActionResult<List<RawMmolSchedule>>> GetRawMmolSchedules(CancellationToken ct = default) =>
         Ok((await _rawMmol.DetectAsync(ct)).ToList());
 
     /// <summary>
-    /// Record that the ISF of a listed sensitivity schedule's store is already mg/dL/U, so it is not
-    /// listed again.
+    /// Record that the values of a listed schedule are right. They are not listed again.
     /// </summary>
-    [HttpPost("raw-mmol/sensitivity/{id:guid}/dismiss")]
+    [HttpPost("raw-mmol/{id:guid}/confirm")]
     [RequireDeclaredWriteScope]
     [RemoteCommand(Invalidates = ["GetRawMmolSchedules"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<ActionResult> DismissRawMmolIsf(Guid id, CancellationToken ct = default) =>
-        await _rawMmol.DismissIsfAsync(id, ct) ? NoContent() : NotFound();
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult> ConfirmRawMmolSchedule(
+        Guid id, [FromBody] ConfirmRawMmolRequest request, CancellationToken ct = default)
+    {
+        await _rawMmol.AnswerAsync(id, request.Revision, null, ct);
+        return NoContent();
+    }
+
+    /// <summary>
+    /// Write the values a person typed in place of those of a listed schedule, also of a profile that an app uploaded.
+    /// </summary>
+    [HttpPost("raw-mmol/{id:guid}/correct")]
+    [RequireDeclaredWriteScope]
+    [RemoteCommand(Invalidates = ["GetRawMmolSchedules", "GetProfileSummary", "ProfileActivations_GetActivationStatus"])]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult> CorrectRawMmolSchedule(
+        Guid id, [FromBody] CorrectRawMmolRequest request, CancellationToken ct = default)
+    {
+        await _rawMmol.AnswerAsync(
+            id, request.Revision, new RawMmolCorrection(request.GlucoseUnits, request.Sensitivity, request.TargetRange, request.OthersAreRight), ct);
+        return NoContent();
+    }
 
     #endregion
 
@@ -518,13 +525,14 @@ public class ProfileController : ControllerBase, IWriteScopedController
         limit = Math.Clamp(limit, 1, 1000);
         offset = Math.Max(0, offset);
 
-        var data = await _projectionService.GetProfilesAsync(count: limit, skip: offset, ct: ct);
+        var data = (await _projectionService.GetProfilesAsync(count: limit, skip: offset, ct: ct)).ToList();
+        ProfileStoreLimits.CheckRepeated(data);
         var total = (int)await _projectionService.CountProfilesAsync(ct: ct);
 
         return Ok(
             new PaginatedResponse<Profile>
             {
-                Data = data,
+                Data = PushTargetReadGuard.Redact(data, HttpContext),
                 Pagination = new(limit, offset, total),
             }
         );
@@ -584,7 +592,7 @@ public class ProfileController : ControllerBase, IWriteScopedController
             includeTotal,
             () => _therapyRepo.CountAsync(from, to, device, source, ct)
         );
-        return Ok(new PaginatedResponse<TherapySettings> { Data = data, Pagination = pagination });
+        return Ok(new PaginatedResponse<TherapySettings> { Data = PushTargetReadGuard.Redact(data, HttpContext), Pagination = pagination });
     }
 
     /// <summary>
@@ -599,7 +607,7 @@ public class ProfileController : ControllerBase, IWriteScopedController
     )
     {
         var data = await _therapyRepo.GetByProfileNameAsync(profileName, ct);
-        return Ok(data);
+        return Ok(PushTargetReadGuard.Redact(data, HttpContext));
     }
 
     /// <summary>
@@ -615,7 +623,7 @@ public class ProfileController : ControllerBase, IWriteScopedController
     )
     {
         var result = await _therapyRepo.GetByIdAsync(id, ct);
-        return result is null ? NotFound() : Ok(result);
+        return result is null ? NotFound() : Ok(PushTargetReadGuard.Redact(result, HttpContext));
     }
 
     /// <summary>
@@ -637,6 +645,7 @@ public class ProfileController : ControllerBase, IWriteScopedController
     )
     {
         RefusePersonsEdit(model, null);
+        ProfileStoreLimits.CheckRoomFor(await _therapyRepo.GetStoreIndexAsync(ct), model);
         var makeDefault = model.IsDefault;
         model.IsDefault = false;
         var created = await _therapyRepo.CreateAsync(model, WriteOrigin.Live, ct);
@@ -670,6 +679,8 @@ public class ProfileController : ControllerBase, IWriteScopedController
     {
         var stored = await _therapyRepo.GetByIdAsync(id, ct);
         RefusePersonsEditOf(model, stored);
+        if (stored is not null)
+            ProfileStoreLimits.CheckRoomFor(await _therapyRepo.GetStoreIndexAsync(ct), model, stored);
         model.DocumentDefaultProfile = stored?.DocumentDefaultProfile;
         var move = stored is null ? null : await _moves.BeforeWriteAsync(stored, model.Timestamp, ct);
         TherapySettings updated;
@@ -958,7 +969,6 @@ public class ProfileController : ControllerBase, IWriteScopedController
     /// </summary>
     [HttpGet("sensitivity/by-id/{id:guid}")]
     [RequireScope(Scope.TherapyRead)]
-    [RemoteQuery]
     [ProducesResponseType(typeof(SensitivitySchedule), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult<SensitivitySchedule>> GetSensitivityScheduleById(
@@ -997,7 +1007,6 @@ public class ProfileController : ControllerBase, IWriteScopedController
     /// </summary>
     [HttpPut("sensitivity/{id:guid}")]
     [RequireDeclaredWriteScope]
-    [RemoteCommand(Invalidates = ["GetProfileSummary", "GetSensitivityScheduleById", "GetRawMmolSchedules"])]
     [ProducesResponseType(typeof(SensitivitySchedule), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -1008,7 +1017,7 @@ public class ProfileController : ControllerBase, IWriteScopedController
         CancellationToken ct = default
     )
     {
-        await RefusePersonsEditUnlessRawMmolAsync(id, model, await _sensitivityRepo.GetByIdAsync(id, ct), ct);
+        RefusePersonsEditOf(model, await _sensitivityRepo.GetByIdAsync(id, ct));
         try
         {
             var updated = await _sensitivityRepo.UpdateAsync(id, model, WriteOrigin.Live, ct);
@@ -1069,7 +1078,6 @@ public class ProfileController : ControllerBase, IWriteScopedController
     /// </summary>
     [HttpGet("target-range/by-id/{id:guid}")]
     [RequireScope(Scope.TherapyRead)]
-    [RemoteQuery]
     [ProducesResponseType(typeof(TargetRangeSchedule), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult<TargetRangeSchedule>> GetTargetRangeScheduleById(
@@ -1108,7 +1116,6 @@ public class ProfileController : ControllerBase, IWriteScopedController
     /// </summary>
     [HttpPut("target-range/{id:guid}")]
     [RequireDeclaredWriteScope]
-    [RemoteCommand(Invalidates = ["GetProfileSummary", "GetTargetRangeScheduleById", "GetRawMmolSchedules"])]
     [ProducesResponseType(typeof(TargetRangeSchedule), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -1119,7 +1126,7 @@ public class ProfileController : ControllerBase, IWriteScopedController
         CancellationToken ct = default
     )
     {
-        await RefusePersonsEditUnlessRawMmolAsync(id, model, await _targetRangeRepo.GetByIdAsync(id, ct), ct);
+        RefusePersonsEditOf(model, await _targetRangeRepo.GetByIdAsync(id, ct));
         try
         {
             var updated = await _targetRangeRepo.UpdateAsync(id, model, WriteOrigin.Live, ct);
@@ -1183,6 +1190,36 @@ public class ProfileController : ControllerBase, IWriteScopedController
             ChangeCount = inRange.Count,
         };
     }
+}
+
+/// <summary>That the values of a schedule are right.</summary>
+public record ConfirmRawMmolRequest
+{
+    /// <summary>The revision of the values that were shown.</summary>
+    [JsonRequired]
+    public string Revision { get; init; } = "";
+}
+
+/// <summary>The right values of a schedule: all of its sensitivities or all of its targets.</summary>
+public record CorrectRawMmolRequest
+{
+    /// <summary>The revision of the values that were shown.</summary>
+    [JsonRequired]
+    public string Revision { get; init; } = "";
+
+    /// <summary>"mg/dl" or "mmol": the units of the values.</summary>
+    [JsonRequired]
+    [RegularExpression("^(mg/dl|mmol)$")]
+    public string GlucoseUnits { get; init; } = "";
+
+    public List<TherapyEntryInput>? Sensitivity { get; init; }
+
+    public List<TargetEntryInput>? TargetRange { get; init; }
+
+    /// <summary>
+    /// Whether the sensitivities left as they were are right. Without it a correction that leaves one in doubt is a 400.
+    /// </summary>
+    public bool OthersAreRight { get; init; }
 }
 
 /// <summary>A change of a hand-entered profile. A value left out stays as it is.</summary>

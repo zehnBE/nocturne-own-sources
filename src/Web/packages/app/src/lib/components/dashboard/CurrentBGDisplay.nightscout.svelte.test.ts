@@ -18,8 +18,7 @@ const {
     store: {
       currentBG: 160,
       currentReadingLoaded: true,
-      currentEntry: { mills: now, sgv: 160 },
-      lastUpdated: now - 2 * 60 * 1000,
+      currentEntry: { mills: now - 2 * 60 * 1000, sgv: 160 },
       now,
       isConnected: true,
       connectionUnavailable: false,
@@ -28,7 +27,7 @@ const {
       demoMode: false,
       currentReservoir: 45.5 as number | null,
       currentLinkBatteryVoltage: null,
-      pumpValuesMills: Date.now() as number | null,
+      reservoirMills: Date.now() as number | null,
       trackerInstances: [] as unknown[],
       trackerDefinitions: [] as unknown[],
       legacyFallbacks: [] as unknown[],
@@ -36,6 +35,7 @@ const {
       noteTreatmentWrite: () => {},
       readFailed: () => false,
       readRefused: () => false,
+      awaitsFirstRead: () => false,
       refreshTrackers: () => {},
     },
     pills: {
@@ -49,7 +49,7 @@ const {
         loopName: "Loop",
         eventualBG: 101,
       },
-      noInsulinActionTime: false,
+      iobMissingSettings: [],
       cobMissingSettings: [],
     },
     settings: { features: { trackerPills: { enabled: false } } },
@@ -94,16 +94,21 @@ const pills = () =>
     value: pill.querySelector("[data-pill-value]")?.textContent?.trim(),
   }));
 
+/** Shows the reading as taken `minutes` ago, with what the server says of it. */
+function readAt(minutes: number, status = GlucoseStatus.InRange, delta?: number) {
+  store.currentEntry = { mills: now - minutes * 60 * 1000, sgv: 160 };
+  summary.current = { ...store.currentEntry, status, delta };
+}
+
 describe("CurrentBGDisplay layout=nightscout", () => {
   beforeEach(() => {
     glucoseChartLookback.current = 4;
-    summary.current = { mills: now, sgv: 160, status: GlucoseStatus.InRange, delta: -4 };
+    readAt(2, GlucoseStatus.InRange, -4);
   });
 
   afterEach(() => {
-    store.lastUpdated = now - 2 * 60 * 1000;
     store.currentReservoir = 45.5;
-    store.pumpValuesMills = Date.now();
+    store.reservoirMills = Date.now();
   });
 
   it("lays out the clock, reading, trend arrow and Hours row", async () => {
@@ -123,7 +128,7 @@ describe("CurrentBGDisplay layout=nightscout", () => {
   });
 
   it("colours the reading by its status and names no range", async () => {
-    summary.current = { mills: now, sgv: 160, status: GlucoseStatus.High };
+    readAt(2, GlucoseStatus.High);
     await render(CurrentBGDisplay, { layout: "nightscout" });
 
     await expect.element(header()).toBeInTheDocument();
@@ -131,6 +136,14 @@ describe("CurrentBGDisplay layout=nightscout", () => {
       expect(document.querySelector(".ns-bg-button")?.classList).toContain("text-glucose-high-text")
     );
     expect(page.getByText("High", { exact: true }).elements()).toHaveLength(0);
+  });
+
+  it("gives a stale reading no range color", async () => {
+    readAt(13, GlucoseStatus.High);
+    await render(CurrentBGDisplay, { layout: "nightscout" });
+
+    await expect.element(page.getByText("13 min ago")).toBeInTheDocument();
+    expect(document.querySelector(".ns-bg-button")?.className).not.toMatch(/text-glucose-/);
   });
 
   it("shows the Nightscout pills, the delta value first and the age as one text", async () => {
@@ -154,7 +167,7 @@ describe("CurrentBGDisplay layout=nightscout", () => {
   });
 
   it("leaves out the delta pill when the server has no change", async () => {
-    summary.current = { mills: now, sgv: 160, status: GlucoseStatus.InRange };
+    readAt(2);
     await render(CurrentBGDisplay, { layout: "nightscout" });
 
     await expect.element(header()).toBeInTheDocument();
@@ -173,7 +186,7 @@ describe("CurrentBGDisplay layout=nightscout", () => {
   });
 
   it("dates the pump pill when the pump went silent", async () => {
-    store.pumpValuesMills = Date.now() - 3 * 60 * 60 * 1000;
+    store.reservoirMills = Date.now() - 3 * 60 * 60 * 1000;
     await render(CurrentBGDisplay, { layout: "nightscout" });
 
     await vi.waitFor(() =>
@@ -190,14 +203,14 @@ describe("CurrentBGDisplay layout=nightscout", () => {
   });
 
   it("shows no arrow and no change for a stale reading", async () => {
-    summary.current = { mills: now, sgv: 160, status: GlucoseStatus.InRange, delta: 5 };
+    readAt(2, GlucoseStatus.InRange, 5);
     const current = await render(CurrentBGDisplay, { layout: "nightscout" });
     const arrow = () => document.querySelector(".ns-direction")?.textContent;
     await vi.waitFor(() => expect(pills().map((p) => p.label)).toContain("mg/dL"));
     expect(arrow()).not.toBe("");
     current.unmount();
 
-    store.lastUpdated = now - 60 * 60 * 1000;
+    readAt(60, GlucoseStatus.InRange, 5);
     await render(CurrentBGDisplay, { layout: "nightscout" });
 
     await vi.waitFor(() => expect(pills().map((p) => p.label)).toContain("IOB"));
@@ -220,7 +233,7 @@ describe("CurrentBGDisplay layout=nightscout", () => {
   });
 
   it("strikes through a stale reading and marks its age urgent", async () => {
-    store.lastUpdated = now - 60 * 60 * 1000;
+    readAt(60);
     await render(CurrentBGDisplay, { layout: "nightscout" });
 
     await expect.element(header()).toBeInTheDocument();

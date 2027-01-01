@@ -20,7 +20,6 @@ const provider = {
   clientId: "client",
   isEnabled: true,
   scopes: ["openid"],
-  defaultRoles: ["readable"],
   displayOrder: 0,
 };
 
@@ -35,10 +34,6 @@ vi.mock("#lib/api/generated/oidcProviderAdmins.generated.remote.js", () => ({
   disable: (arg: unknown) => remoteCommand(mocks.disable)(arg),
   enable: (arg: unknown) => remoteCommand(mocks.enable)(arg),
   remove: (arg: unknown) => remoteCommand(mocks.remove)(arg),
-}));
-
-vi.mock("#lib/api/generated/roles.generated.remote.js", () => ({
-  getRoles: () => remoteQuery(() => []),
 }));
 
 vi.mock("#lib/api/generated/platformSettings.generated.remote.js", () => ({
@@ -99,7 +94,7 @@ describe("administration page: editing an identity provider", () => {
       })
       .mockResolvedValueOnce(provider);
     await switchOffAndSave();
-    await answer("Continue");
+    await answer("Disable");
 
     await vi.waitFor(() => expect(mocks.update).toHaveBeenCalledTimes(2));
     expect(mocks.update).toHaveBeenNthCalledWith(2, {
@@ -220,7 +215,7 @@ describe("administration page: an identity provider action that does not go thro
     await page.getByRole("button", { name: "Delete" }).click();
     await expect.element(page.getByText('Delete provider "Google"?')).toBeVisible();
     refuse(lockedOut);
-    await expect.element(page.getByText("Continue anyway?")).toBeVisible();
+    await expect.element(page.getByText('Disable "Google"?')).toBeVisible();
     await page.getByRole("button", { name: "Cancel" }).last().click();
 
     await answer("Delete");
@@ -235,7 +230,7 @@ describe("administration page: an identity provider action that does not go thro
     await page.getByRole("button", { name: "Delete" }).click();
     await answer("Delete");
     await page
-      .getByRole("alertdialog", { name: "Continue anyway?" })
+      .getByRole("alertdialog", { name: 'Delete "Google"?' })
       .getByRole("button", { name: "Cancel" })
       .click();
 

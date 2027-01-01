@@ -45,14 +45,24 @@ public class RemoteSessionRefusalTests
         "a body that asks RequireInteractiveSessionAttribute.Refuses decides what a remote person's session may do there",
         new Dictionary<string, string>
         {
+            [Api + "Controllers/Authentication/OAuthController.cs: OAuthController.ApprovedScopesAsync"] =
+                "is not told what it approved for an app: it may not approve one",
+            [Api + "Controllers/Authentication/OAuthController.cs: OAuthController.Authorize"] =
+                "is asked before an app is given access, as a person who has not approved it yet is",
             [Api + "Controllers/Authentication/PendingIdentityLinkController.cs: PendingIdentityLinkController.Get"] =
                 "reads the provider's name only: it is no account of this server, so there is nothing it may be asked",
             [Api + "Controllers/V4/Analytics/GoalsController.cs: GoalsController.CredentialActsAsOwner"] =
                 "only proposes a goal: it never holds full access, which is what lets a refused credential act as the owner",
+            [Api + "Controllers/V4/ClientDevices/ClientDevicesController.cs: ClientDevicesController.Revoke"] =
+                "may not end the access of an alert screen, which only an account holder pairs",
             [Api + "Controllers/V4/Connectors/ConfigurationController.cs: ConfigurationController.IsGuarded"] =
                 "held by the delegated configuration guard, as a member who may set up data sources but not run the site is",
             [Api + "Controllers/V4/Connectors/ConfigurationController.cs: ConfigurationController.SaveSecrets"] =
                 "may not adopt another member's stored secrets",
+            [Api + "Controllers/V4/TimezoneTimelineController.cs: TimezoneTimelineController.Recorrect"] =
+                "its re-corrections count against the rate limit of a delegated credential's connector syncs",
+            [Api + "Controllers/V4/Platform/SupportController.cs: SupportController.FindReporterAsync"] =
+                "its support report names nobody, since the account it would name is another server's",
             [Api + "Extensions/HttpContextExtensions.cs: HttpContextExtensions.MayKeepDeviceCredentials"] =
                 "may not keep a device credential past its maker's end",
             [Api + "Authorization/RequireInteractiveSessionAttribute.cs: RequireInteractiveSessionAttribute.OnAuthorization"] =
@@ -71,6 +81,7 @@ public class RemoteSessionRefusalTests
     private static readonly IReadOnlyDictionary<string, string> DeniedByName = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         ["MyTenantsController.CreateTenant"] = "makes a site, which only an account holder of this server owns",
+        ["TenantController.Create"] = "makes a site, which only an account holder of this server owns",
         ["MemberInviteController.AcceptInvite"] = "joins by an invite, a membership that would outlast the link to the home server",
         ["MembershipRequestController.CreateRequest"] = "asks to join, for a membership that would outlast the link to the home server",
         ["TenantCreationInviteController.Redeem"] = "makes a site from a creation link, which only an account holder of this server owns",

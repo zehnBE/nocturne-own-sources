@@ -39,7 +39,7 @@ public class MigrationControllerUrlTests
     }
 
     private MigrationController Controller(HttpContext? http = null) =>
-        new(_migrations.Object, _connectors.Object, new SettableTenantAccessor(), TimeProvider.System, NullLogger<MigrationController>.Instance)
+        new(_migrations.Object, _connectors.Object, new SettableTenantAccessor(), NoPrivateOrigins.Instance, TimeProvider.System, NullLogger<MigrationController>.Instance)
         {
             ControllerContext = new ControllerContext { HttpContext = http ?? new DefaultHttpContext() },
         };
@@ -70,6 +70,31 @@ public class MigrationControllerUrlTests
             Times.Never);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_caller_held_to_the_last_24_hours_cannot_start_a_migration(bool byDirectReasonAlone)
+    {
+        ConnectorUrl("https://ns.example");
+        var http = new DefaultHttpContext
+        {
+            RequestServices = Infrastructure.TestRequestServices.Build(clamped: !byDirectReasonAlone),
+        };
+        if (byDirectReasonAlone)
+            http.SetGrantCeiling(new GrantCeiling(new HashSet<string> { Scope.FullAccess }, null, HistoryClamped: true));
+        var controller = Controller(http);
+
+        var started = await controller.StartMigration(
+            new StartMigrationRequest { Mode = MigrationMode.Api, NightscoutUrl = "https://ns.example" }, CancellationToken.None);
+        var fromConnector = await controller.StartFromConnector("nightscout", CancellationToken.None);
+
+        started.Result.Should().BeOfType<ObjectResult>().Which.StatusCode.Should().Be(403);
+        fromConnector.Result.Should().BeOfType<ObjectResult>().Which.StatusCode.Should().Be(403);
+        _migrations.Verify(
+            m => m.StartMigrationAsync(It.IsAny<StartMigrationRequest>(), It.IsAny<TenantContext?>(), It.IsAny<CredentialMaker?>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
     private void ConnectorUrl(string url) =>
         _connectors
             .Setup(c => c.GetConfigurationAsync("nightscout", It.IsAny<CancellationToken>()))
@@ -78,6 +103,21 @@ public class MigrationControllerUrlTests
                 ConnectorName = "nightscout",
                 Configuration = JsonDocument.Parse(JsonSerializer.Serialize(new { url })),
             });
+
+    [Theory]
+    [InlineData("https://ns.example")]
+    [InlineData(null)]
+    public async Task GetHistory_compares_the_runs_with_the_saved_address(string? saved)
+    {
+        if (saved is not null)
+            ConnectorUrl(saved);
+        MigrationJobInfo[] runs = [new() { Id = Guid.CreateVersion7(), Mode = MigrationMode.Api, CreatedAt = DateTime.UtcNow }];
+        _migrations.Setup(m => m.GetHistoryAsync(It.IsAny<Guid>(), saved, It.IsAny<CancellationToken>())).ReturnsAsync(runs);
+
+        var history = await Controller().GetHistory(CancellationToken.None);
+
+        history.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeSameAs(runs);
+    }
 
     [Theory]
     [InlineData(30, true)]

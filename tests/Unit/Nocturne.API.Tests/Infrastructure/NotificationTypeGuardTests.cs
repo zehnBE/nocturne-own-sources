@@ -49,8 +49,13 @@ public class NotificationTypeGuardTests
         "alerts.channelNotSending",
         "alerts.deviceClockAhead",
         "api-key-rotation",
+        "api-key-stored-in-records",
+        "api-key-refused",
         "connector.declaredZoneChanged",
         "connector.deviceClockDeviation",
+        "connector.fingerSticksOnly",
+        "connector.insulin_unread",
+        "connector.sign_in_needed",
         "connector.sourceEnding",
         "data.rejected_uploads",
         "external.app",
@@ -64,6 +69,7 @@ public class NotificationTypeGuardTests
         "passkey.anonymous_login_request",
         "profile.raw_mmol_values",
         "sharing.link_rotated",
+        "system.database_disk_low",
         "system.help_response",
         "system.instance_key_changed",
         "system.instance_key_changed_platform",
@@ -72,6 +78,7 @@ public class NotificationTypeGuardTests
         "system.relay_discord_not_linked",
         "system.relay_ending",
         "system.relay_outage",
+        "system.fallback_failed",
         "system.statistics_summary",
         "system.update_available",
         "team.renamed",
@@ -365,7 +372,7 @@ public class NotificationTypeGuardTests
                 if (excluded.Contains(tree.FilePath))
                     continue;
                 var text = tree.GetText().ToString();
-                ReadProducers(tree, notices, memberNames.Any(name => text.Contains(name, StringComparison.Ordinal)) ? memberNames : []);
+                ReadProducers(tree, notices, SymbolMatching.MayName(text, memberNames) ? memberNames : []);
             }
         }
 

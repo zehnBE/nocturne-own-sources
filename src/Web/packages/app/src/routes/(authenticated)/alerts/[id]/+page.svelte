@@ -2,7 +2,7 @@
   import { unnamedLabel } from "#lib/components/alerts/alert-labels.svelte.js";
   import { formatDayTime } from "#lib/utils/formatting.js";
   import { toDayString } from "#lib/utils/date-range.js";
-  import { dayInReviewHref } from "#lib/components/dashboard/glucose-chart/day-in-review.js";
+  import { chartTimeHref } from "#lib/components/dashboard/glucose-chart/day-in-review.js";
   import { page } from "$app/state";
   import { canChangeAlertRules } from "#lib/authorization/alert-rules.js";
   import { goto } from "$app/navigation";
@@ -14,10 +14,12 @@
     getRules,
     getSettingOptions,
     updateRule,
+    keepChannel,
     deleteRule,
     testFire,
   } from "#lib/api/generated/alertRules.generated.remote.js";
   import { describeSubmitError } from "#lib/forms/submit-error.js";
+  import { ruleRefusalCodes } from "#lib/components/alerts/ruleRefusal.svelte.js";
   import { toast } from "svelte-sonner";
   import {
     conditionIssuesMessage,
@@ -33,7 +35,12 @@
     ruleReviewMessage,
     type RulePart,
   } from "#lib/components/alerts/ruleReview.js";
-  import { holdFactLines, holdSinceText } from "#lib/components/alerts/holdText.svelte.js";
+  import {
+    heldBackText,
+    holdFactLines,
+    holdSinceText,
+  } from "#lib/components/alerts/holdText.svelte.js";
+  import Hand from "@lucide/svelte/icons/hand";
   import Hourglass from "@lucide/svelte/icons/hourglass";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import { getAlertHistory } from "#lib/api/generated/alerts.generated.remote.js";
@@ -69,7 +76,7 @@
   import CalendarDays from "@lucide/svelte/icons/calendar-days";
 
   import { EditorActionBar } from "#lib/components/layout/index.js";
-  import { EmptyState } from "#lib/components/shared/index.js";
+  import { EmptyState, ReadFailed, ReadPending } from "#lib/components/shared/index.js";
   import ConditionNumberInput from "#lib/components/alerts/ConditionNumberInput.svelte";
   import RuleBuilder from "#lib/components/alerts/RuleBuilder.svelte";
   import AutoResolveSection from "#lib/components/alerts/AutoResolveSection.svelte";
@@ -98,6 +105,8 @@
     passesDnd,
     buildBody,
     freshnessIssue,
+    hasUnreadState,
+    markChannelsSaved,
     markSaved,
     renotifyIssue,
     toReplayRule,
@@ -108,9 +117,11 @@
 
   // ---- Page state ------------------------------------------------------
   let ruleId = $derived(page.params.id ?? "");
+  const reviewHref = $derived(chartTimeHref());
   const canChange = $derived(canChangeAlertRules(page.data.effectivePermissions));
 
   let saving = $state(false);
+  let keeping = $state(false);
   let deleting = $state(false);
   let testingSaved = $state(false);
   let testSent = $state(false);
@@ -124,7 +135,11 @@
   // As text, so that no edit in the editor can reach it.
   let savedBody = $state<string | null>(null);
   let savedEnabled = $state(true);
-  const isDirty = $derived(savedBody === null || JSON.stringify(buildBody(editor)) !== savedBody);
+  const isDirty = $derived(
+    savedBody === null ||
+      JSON.stringify(buildBody(editor)) !== savedBody ||
+      hasUnreadState(editor.channels)
+  );
 
   // Queries — fire on the server during SSR, results land in cache for hydration.
   const rulesQuery = getRules();
@@ -148,7 +163,6 @@
     otherRules.map((r) => ({ id: r.id ?? "", name: r.name ?? unnamedLabel() }))
   );
   const history = $derived<HistoryExcursionResponse[]>(historyQuery.current?.items ?? []);
-  const historyLoading = $derived(historyQuery.current === undefined);
 
   // Ready once the rule has seeded the editor, not when `ruleQuery.current` is set: the derived
   // can re-run and hand the template a fresh query that never starts, while the seeding effect
@@ -248,10 +262,12 @@
     // The person can go on editing, or open another alert, until the answer comes.
     const sent = $state.snapshot(editor);
     try {
-      await updateRule({ id, request: buildBody(sent) });
+      const stored = await updateRule({ id, request: buildBody(sent) });
       if (seededId === id) {
         markSaved(editor, sent);
         markSaved(sent, sent);
+        markChannelsSaved(editor, sent, stored?.channels);
+        markChannelsSaved(sent, sent, stored?.channels);
         savedBody = JSON.stringify(buildBody(sent));
         savedEnabled = sent.isEnabled;
         toChange = [];
@@ -260,7 +276,7 @@
     } catch (e) {
       const refusal =
         conditionIssuesMessage(e, settingOptionsQuery.current) ??
-        describeSubmitError(e, "Failed to save the alert rule. Try again.");
+        describeSubmitError(e, "Failed to save the alert rule. Try again.", ruleRefusalCodes(e));
       if (seededId !== id) {
         toast.error(`${sent.name || unnamedLabel()}: ${refusal}`);
         return;
@@ -271,6 +287,15 @@
         sentence === null ? null : { minutes: sent.renotify?.intervalMinutes, sentence };
     } finally {
       saving = false;
+    }
+  }
+
+  async function keepStopped(channelId: string) {
+    keeping = true;
+    try {
+      return (await keepChannel({ ruleId, channelId })).channels;
+    } finally {
+      keeping = false;
     }
   }
 
@@ -410,7 +435,7 @@
         <Button
           type="button"
           onclick={requestSave}
-          disabled={saving || loading || !canSave}
+          disabled={saving || keeping || loading || !canSave}
           aria-describedby={saveBlocked ? "rule-save-blocked" : undefined}
         >
           {#if saving}
@@ -477,6 +502,23 @@
         {#each holdFactLines(hold) as line (line)}
           <p>{line}</p>
         {/each}
+      </div>
+    </div>
+  {/if}
+
+  {#if ruleQuery.current?.heldBackBy?.length}
+    <div
+      class="mb-4 flex items-start gap-2 rounded-md border p-3 text-sm"
+      data-testid="rule-held-back"
+    >
+      <Hand class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+      <div>
+        {#each ruleQuery.current.heldBackBy as holdBack (holdBack.alertRuleId)}
+          <p>{heldBackText(holdBack)}</p>
+        {/each}
+        <p class="text-muted-foreground">
+          The condition of this rule would be true if it did not wait for another alert.
+        </p>
       </div>
     </div>
   {/if}
@@ -631,8 +673,8 @@
               severity={editor.severity}
               condition={editor.condition}
               renotify={editor.renotify}
-              {ruleId}
-              busy={saving}
+              onKeep={keepStopped}
+              busy={saving || keeping}
             />
             <OpenOnlyWarning channels={editor.channels} canEdit={canChange} />
           </CardContent>
@@ -832,10 +874,13 @@
           </CardDescription>
         </CardHeader>
         <CardContent class="space-y-1.5">
-          {#if historyLoading}
-            <div class="flex items-center justify-center py-4 text-muted-foreground">
-              <Loader2 class="h-4 w-4 animate-spin" />
-            </div>
+          {#if historyQuery.current === undefined && historyQuery.error}
+            <ReadFailed
+              compact
+              message="Could not load the past alerts. Reload the page to try again."
+            />
+          {:else if historyQuery.current === undefined}
+            <ReadPending />
           {:else if history.length === 0}
             <EmptyState
               art="clock"
@@ -867,12 +912,12 @@
                         <span class="sr-only">Acknowledged</span>
                       {/if}
                     </Button>
-                    {#if h.startedAt}
+                    {#if h.startedAt && reviewHref}
                       <Button
                         variant="ghost-muted"
                         size="icon-xs"
                         class="shrink-0"
-                        href={dayInReviewHref(new Date(h.startedAt))}
+                        href={reviewHref(new Date(h.startedAt))}
                         title="Open day in review"
                         aria-label="Open day in review"
                       >

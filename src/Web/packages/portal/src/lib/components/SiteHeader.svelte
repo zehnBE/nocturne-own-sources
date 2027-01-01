@@ -30,7 +30,9 @@
   };
 </script>
 
-<header class="sticky top-0 z-50 border-b border-border/40 bg-background/80 backdrop-blur-md">
+<header
+  class="sticky top-0 z-50 border-b border-border/40 bg-background/80 backdrop-blur-md print:hidden"
+>
   <div class="container mx-auto px-4">
     <div class="flex h-16 items-center justify-between">
       <!-- Logo -->
@@ -46,7 +48,7 @@
           <a
             href={link.href}
             class="px-4 py-2 text-sm font-medium rounded-md transition-colors {isActive(link.href)
-              ? 'text-foreground bg-muted'
+              ? 'text-foreground bg-muted system-mark'
               : 'text-muted-foreground hover:text-foreground hover:bg-muted/50'}"
           >
             {link.label}
@@ -86,7 +88,7 @@
             <a
               href={link.href}
               class="px-4 py-3 text-sm font-medium rounded-md transition-colors {isActive(link.href)
-                ? 'text-foreground bg-muted'
+                ? 'text-foreground bg-muted system-mark'
                 : 'text-muted-foreground hover:text-foreground hover:bg-muted/50'}"
               onclick={() => (mobileMenuOpen = false)}
             >

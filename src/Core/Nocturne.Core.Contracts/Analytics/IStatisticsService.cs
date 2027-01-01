@@ -390,17 +390,17 @@ public interface IStatisticsService
     );
 
     /// <summary>
-    /// The share of a report period a CGM was delivering readings, from readings a canonical
-    /// selection has already reduced to one stream per instant. Each reading covers the time from
-    /// it to the next reading of its stream, up to one cadence: its device's catalogue cadence or,
-    /// for a reading no given device claims, the cadence its own stream keeps across all of its
-    /// readings. Covered time is counted once however many readings cover it. Where
-    /// <paramref name="cgmDevices"/> is given the period is the union of their windows clipped to
-    /// the report (sensors worn at once are one stretch of time), and only covered time inside it
-    /// counts. Where no devices are given the period is the report itself, which runs from the
-    /// first reading to the last where <paramref name="reportStart"/> or
-    /// <paramref name="reportEnd"/> is absent. The period ends no later than now: a report that
-    /// has not finished owes no readings yet for the time still to come.
+    /// The share of a report period a CGM was delivering readings, from readings a canonical selection
+    /// has already reduced to one stream per instant. Each reading covers the time from it to the next
+    /// reading of its stream, up to one cadence: its device's catalogue cadence, or the interval its
+    /// source sends at around that time where that is longer, or, for a reading no given device claims,
+    /// the interval its readings show around that time. Covered time is counted once however many
+    /// readings cover it. Where <paramref name="cgmDevices"/> is given the period is the union of their
+    /// windows clipped to the report (sensors worn at once are one stretch of time), and only covered
+    /// time inside it counts. Where no devices are given the period is the report itself, which runs
+    /// from the first reading to the last where <paramref name="reportStart"/> or
+    /// <paramref name="reportEnd"/> is absent. The period ends no later than now: a report that has not finished
+    /// owes no readings yet for the time still to come.
     /// </summary>
     /// <returns><c>null</c> without readings, or without a period to measure them against.</returns>
     double? CalculateCgmActivePercent(
@@ -460,7 +460,8 @@ public interface IStatisticsService
     /// bucketed by <paramref name="userTimeZone"/>'s local hour-of-day (0–23) so the chart shows
     /// rates against the user's wall clock, not UTC. Null leaves them empty, since there is no local
     /// hour to bucket on. Basal injections count as scheduled basal, as in
-    /// <see cref="CalculateHourlyInsulinDelivery"/>.
+    /// <see cref="CalculateHourlyInsulinDelivery"/>. Only the basal part of an extended bolus delivered as a temp basal
+    /// counts, as in <see cref="CalculateInsulinDeliveryStatistics"/>.
     /// </summary>
     /// <param name="suspensions">As for <see cref="CalculateInsulinDeliveryStatistics"/>.</param>
     /// <param name="untilMills">As for <see cref="CalculateInsulinDeliveryStatistics"/>.</param>
@@ -526,7 +527,7 @@ public interface IStatisticsService
     /// <summary>
     /// One standard period of the multi-period report. Every collection is the period's slice, and
     /// <paramref name="tempBasals"/> already holds any profile basal standing in for the pump's.
-    /// A period with too few readings carries only its counts.
+    /// A period with too few readings has its counts, insulin and carbs, and no glucose figure.
     /// </summary>
     /// <param name="suspensions">As for <see cref="CalculateInsulinDeliveryStatistics"/>.</param>
     /// <param name="untilMills">As for <see cref="CalculateInsulinDeliveryStatistics"/>.</param>
@@ -597,8 +598,8 @@ public interface IStatisticsService
 /// <param name="Start">When the device came into use; the report start when absent.</param>
 /// <param name="End">When the device went out of use; the report end when absent.</param>
 /// <param name="CadenceMinutes">
-/// The cadence the catalogue publishes for the device. Its readings each stand for this, not for
-/// the gaps between them.
+/// The cadence the catalogue publishes for the device. Its readings each stand for this, or for the usual
+/// interval of a source that sends fewer of them, not for the gaps between them.
 /// </param>
 public sealed record CgmDeviceWindow(
     Guid DeviceId,

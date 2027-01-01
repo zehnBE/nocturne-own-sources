@@ -339,6 +339,20 @@ describe("a person's row", () => {
 
       await expect.element(row().getByTestId("reading-age")).toMatchTextContent(/20\s*m/);
     } finally {
+      const reset = Date.now();
+      readServerClock(reset, reset);
+    }
+  });
+
+  it("states the age of the pump values by the server's clock on a device that is 15 minutes fast", async () => {
+    const asked = Date.now();
+    readServerClock(asked - 15 * 60_000, asked);
+    try {
+      const devices = { reservoirUnits: 120, reservoirAt: minutesAgo(20) };
+      await renderRoster([makePerson({ devices })], { columns: [PeopleColumn.Reservoir] });
+
+      await expect.element(page.getByTestId("pump-age")).toMatchTextContent(/^\s*5\s*m/);
+    } finally {
       readServerClock(Date.now(), Date.now());
     }
   });
@@ -427,8 +441,11 @@ describe("a person's row", () => {
     expect(row().getByRole("img", { name: "stable" }).elements()).toHaveLength(0);
   });
 
-  it("shows a lock and no badge when the alert count is null", async () => {
-    await renderOne({ activeAlertCount: undefined });
+  it.each([
+    ["null, as the API sends it", null as unknown as undefined],
+    ["absent", undefined],
+  ])("shows a lock and no badge when the alert count is %s", async (_name, activeAlertCount) => {
+    await renderOne({ activeAlertCount });
 
     await expect.element(row().getByTitle(noAccessTitle)).toBeVisible();
     expect(row().getByTestId("alert-badge").elements()).toHaveLength(0);
@@ -620,14 +637,15 @@ describe("PeopleRoster pump values", () => {
     );
   });
 
-  it("shows the age of the pump snapshot with each pump value", async () => {
+  it("shows the age of each pump value beside it", async () => {
     const people = crowd(5);
     people[0] = makePerson({
       slug: "person0",
       devices: {
         reservoirUnits: 120,
         pumpBatteryPercent: 85,
-        snapshotAt: minutesAgo(120),
+        reservoirAt: minutesAgo(120),
+        pumpBatteryAt: minutesAgo(300),
       },
     });
     await renderRoster(people);
@@ -637,14 +655,14 @@ describe("PeopleRoster pump values", () => {
       .toMatchTextContent(/120 U\s*2\s*h/);
     await expect
       .element(rowOf("person0").getByTestId("pump-battery-cell"))
-      .toMatchTextContent(/85%\s*2\s*h/);
+      .toMatchTextContent(/85%\s*5\s*h/);
   });
 
   it("shows the age beside a battery reading that has no reservoir", async () => {
     const people = crowd(5);
     people[0] = makePerson({
       slug: "person0",
-      devices: { pumpBatteryPercent: 40, snapshotAt: minutesAgo(120) },
+      devices: { pumpBatteryPercent: 40, pumpBatteryAt: minutesAgo(120) },
     });
     await renderRoster(people);
 

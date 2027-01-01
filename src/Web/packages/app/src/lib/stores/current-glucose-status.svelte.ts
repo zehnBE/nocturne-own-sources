@@ -1,7 +1,7 @@
 import { untrack } from "svelte";
 import { getSummary } from "#lib/api/generated/summaries.generated.remote.js";
 import { readSummary } from "#lib/api/summary-read.remote.js";
-import type { GlucoseStatus, SensorRangeSide, V4SummaryResponse } from "@nocturne/api-client";
+import { GlucoseStatus, type SensorRangeSide, type V4SummaryResponse } from "@nocturne/api-client";
 import { isReadingStale, staleAfterMs } from "@nocturne/ui/glucose";
 import { refreshOnVisible } from "#lib/utils/refresh-on-return.svelte.js";
 import { singleFlightWithRerun } from "#lib/utils/single-flight.js";
@@ -30,9 +30,8 @@ export const SUMMARY_DEADLINE_MS = 30_000;
 type Reading = ReadingIdentity | null | undefined;
 
 /**
- * The query {@link keepSummaryFresh} holds while it runs. Kit drops a query and its answer once
- * every object `getSummary()` returned for it is garbage collected, and a call made while its
- * request is open then asks again.
+ * The query {@link keepSummaryFresh} holds while it runs, for the reason `held` in
+ * `#lib/api/held-query.svelte.js` gives, also while nothing reads it.
  */
 let heldQuery: ReturnType<typeof getSummary> | undefined;
 
@@ -346,24 +345,26 @@ interface ReadingAgeSource {
     | { readonly mills?: number; readonly served?: ServedReading }
     | null
     | undefined;
-  readonly lastUpdated: number | null;
   /** By this device's clock. */
   readonly now: number;
 }
 
 /**
- * Whether the store's newest reading is too old to show as current, by the server's clock. True for
- * an absent store and for a reading with no time, and false with no reading, since there is none to
- * be old.
+ * Whether the reading {@link displayedGlucose} shows is too old to show as current, by the server's
+ * clock. It can be the one before the newest, so a surface takes its age from `shown.mills` too and
+ * not from the store. True for an absent store and for a reading with no time, and false with no
+ * reading, since there is none to be old.
  */
-export function isCurrentReadingStale(store: ReadingAgeSource | null | undefined): boolean {
-  if (!store) return true;
-  if (store.lastUpdated === null) return !!store.currentEntry;
+export function isShownReadingStale(
+  store: ReadingAgeSource | null | undefined,
+  shown: Pick<DisplayedGlucose, "mills" | "status">
+): boolean {
+  if (!store || shown.status === GlucoseStatus.Stale) return true;
   // With no reading there is nothing the summary could describe, so it is not asked for.
-  const served = store.currentEntry?.mills
-    ? (summaryQuery().current?.staleAfterMills ?? store.currentEntry.served?.staleAfterMills)
-    : undefined;
-  return isReadingStale(store.lastUpdated, serverTime(store.now), served);
+  if (!shown.mills) return !!store.currentEntry;
+  const served =
+    summaryQuery().current?.staleAfterMills ?? store.currentEntry?.served?.staleAfterMills;
+  return isReadingStale(shown.mills, serverTime(store.now), served);
 }
 
 export interface DisplayedGlucose {
@@ -516,7 +517,7 @@ export function displayedGlucose(store: GlucoseSource | null | undefined): Displ
       return held()?.direction ?? store?.direction ?? "";
     },
     get status() {
-      // The server classifies a reading without a value as a value of 0.
+      // The store can hold a reading without a value, which has no status.
       if (this.value === null) return undefined;
       return held()?.status ?? currentGlucoseStatus(store?.currentEntry);
     },

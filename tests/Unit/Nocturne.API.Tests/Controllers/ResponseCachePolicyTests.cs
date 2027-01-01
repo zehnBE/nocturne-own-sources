@@ -1,7 +1,9 @@
 using System.Reflection;
 using Microsoft.AspNetCore.Mvc;
+using Nocturne.API.Controllers.V2;
 using Nocturne.API.Controllers.V4.Analytics;
 using Nocturne.API.Controllers.V4.Glucose;
+using Nocturne.API.Controllers.V4.Platform;
 using Nocturne.API.Controllers.V4.Profiles;
 using Nocturne.API.Controllers.V4.Treatments;
 using V1EntriesController = Nocturne.API.Controllers.V1.EntriesController;
@@ -22,7 +24,9 @@ public class ResponseCachePolicyTests
 {
     private static ResponseCacheAttribute CacheOn(Type controller, string action)
     {
-        var attribute = controller.GetMethod(action)!.GetCustomAttribute<ResponseCacheAttribute>();
+        var attribute = controller.GetMethods()
+            .Single(m => m.Name == action && !m.IsDefined(typeof(NonActionAttribute)))
+            .GetCustomAttribute<ResponseCacheAttribute>();
         attribute.Should().NotBeNull($"{controller.Name}.{action} declares a cache posture");
         return attribute!;
     }
@@ -53,6 +57,8 @@ public class ResponseCachePolicyTests
     [InlineData(typeof(ProfileController), nameof(ProfileController.GetActiveSchedules))]
     [InlineData(typeof(PredictionController), nameof(PredictionController.GetProfileSnapshot))]
     [InlineData(typeof(TreatmentLogController), nameof(TreatmentLogController.GetStats))]
+    [InlineData(typeof(ServicesController), nameof(ServicesController.GetLatestRecords))]
+    [InlineData(typeof(TreatmentLogController), nameof(TreatmentLogController.GetDeleted))]
     public void MutableReads_AreNeverStored(Type controller, string action)
     {
         var cache = CacheOn(controller, action);
@@ -60,6 +66,19 @@ public class ResponseCachePolicyTests
         cache.NoStore.Should().BeTrue();
         cache.Location.Should().Be(ResponseCacheLocation.None);
         cache.Duration.Should().Be(0);
+    }
+
+    /// <summary>
+    /// The list carries working access tokens. The writes that do set the header themselves, which
+    /// <c>NightscoutSubjectTokenIntegrationTests</c> pins.
+    /// </summary>
+    [Fact]
+    public void TheListOfSubjects_IsNeverStored()
+    {
+        var cache = CacheOn(typeof(AuthorizationController), nameof(AuthorizationController.GetAllSubjects));
+
+        cache.NoStore.Should().BeTrue();
+        cache.Location.Should().Be(ResponseCacheLocation.None);
     }
 
     /// <summary>
@@ -92,6 +111,7 @@ public class ResponseCachePolicyTests
     [InlineData(typeof(StatisticsController), nameof(StatisticsController.GetTimeInRangeTrend), 60)]
     [InlineData(typeof(SensorIntegrityController), nameof(SensorIntegrityController.Analyze), 60)]
     [InlineData(typeof(SensorIntegrityController), nameof(SensorIntegrityController.GetTrace), 60)]
+    [InlineData(typeof(GlucoseGapsController), nameof(GlucoseGapsController.GetGlucoseGaps), 60)]
     [InlineData(typeof(CgmComparisonController), nameof(CgmComparisonController.Compare), 60)]
     [InlineData(typeof(ChartDataController), nameof(ChartDataController.GetBasalSeries), 60)]
     public void ClampNarrowedReads_KeepTheirWindowInTheCallersCacheOnly(Type controller, string action, int seconds)

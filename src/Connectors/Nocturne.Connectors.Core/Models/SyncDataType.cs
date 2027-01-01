@@ -25,5 +25,10 @@ public enum SyncDataType
     HeartRate,
     BodyWeight,
     Sleep,
-    Hydration
+    Hydration,
+    PatientInsulins,
+    PatientDevices,
+
+    /// <summary>Names the stored alarms in counts. A sync reads and writes them as <see cref="DeviceEvents"/>.</summary>
+    DeviceAlarms
 }

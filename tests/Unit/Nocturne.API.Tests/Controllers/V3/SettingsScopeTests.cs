@@ -30,6 +30,7 @@ public class SettingsScopeTests
         ["admin"] = Role(RoleSeeds.Admin),
         ["caretaker"] = Role(RoleSeeds.Caretaker),
         ["clinician"] = Role(RoleSeeds.Clinician),
+        ["follower"] = Role(RoleSeeds.Follower),
         ["viewer"] = Role(RoleSeeds.Viewer),
         ["readable token"] = NightscoutToken("readable"),
         ["*:*:read token"] = NightscoutToken("*:*:read"),
@@ -50,7 +51,7 @@ public class SettingsScopeTests
 
     private static readonly string[] Readers =
     [
-        "owner", "admin", "caretaker", "clinician", "readable token", "*:*:read token", "api:*:read token",
+        "owner", "admin", "caretaker", "clinician", "follower", "readable token", "*:*:read token", "api:*:read token",
         "admin token", "* token", "api:settings:* token", "api:settings:read token", "api:settings:create token",
         "therapy.read grant", "therapy.readwrite grant",
     ];
@@ -102,8 +103,11 @@ public class SettingsScopeTests
 
     [Theory]
     [MemberData(nameof(Search))]
-    public void History_needs_settings_admin(string credential, bool allowed) =>
+    public void History_needs_settings_admin(string credential, bool allowed)
+    {
         Decide(nameof(SettingsController.GetSettingsHistory), credential).Should().Be(allowed ? 200 : 403);
+        Decide(nameof(SettingsController.GetSettingsHistorySinceHeader), credential).Should().Be(allowed ? 200 : 403);
+    }
 
     [Theory]
     [MemberData(nameof(ReadById))]

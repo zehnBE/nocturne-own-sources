@@ -1,4 +1,5 @@
 import { Server as SocketIOServerClass } from "socket.io";
+import type { ForwardedSettings } from "./lib/client-address.js";
 
 export interface BridgeConfig {
   signalr: {
@@ -58,6 +59,7 @@ export interface CompleteBridgeConfig {
     transports: ("websocket" | "polling")[];
     pingTimeout: number;
     pingInterval: number;
+    forwarded: ForwardedSettings;
   };
   logging: {
     level: string;
@@ -94,6 +96,14 @@ export type AlarmEvent = "alarm" | "urgent_alarm";
 export interface AlarmData {
   level?: unknown;
   [key: string]: unknown;
+}
+
+/** What the API says of a tenant's v2 alarms. */
+export interface OverlayAlarms {
+  /** Whether an all-clear is the last thing the API sent the web app's overlay; false if unknown. */
+  cleared: boolean;
+  /** The alarms still sounding, the most severe last. */
+  sounding: { event: AlarmEvent; alarm: AlarmData }[];
 }
 
 export interface ServerStats {

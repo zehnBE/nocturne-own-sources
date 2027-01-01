@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -25,10 +26,14 @@ public class MutationAuditInterceptor(IAuditEntityIdKey? entityIds = null) : Sav
     private static readonly ConcurrentDictionary<(Type EntityType, string PropertyName), AuditPropertyBehavior>
         PropertyBehaviorCache = new();
 
+    private static readonly ConcurrentDictionary<(Type EntityType, string PropertyName), bool> UploadedFieldsCache = new();
+
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = false,
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        // A record that holds an infinity can still be corrected or deleted.
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
     };
 
     /// <summary>The <c>entity_type</c> an audit row records for <paramref name="entityType"/>.</summary>
@@ -68,7 +73,11 @@ public class MutationAuditInterceptor(IAuditEntityIdKey? entityIds = null) : Sav
                 if (!wasDeleted && isDeleted)
                     entry.Property(NocturneDbContext.DeletedByUserProperty).CurrentValue = !auditContext.IsSystemMutation();
                 else if (wasDeleted && !isDeleted)
+                {
                     entry.Property(NocturneDbContext.DeletedByUserProperty).CurrentValue = false;
+                    if (PatientRecordRetention.Covers(entry.Metadata.ClrType))
+                        entry.Property(NocturneDbContext.ReleasedDeleteAtProperty).CurrentValue = null;
+                }
             }
 
             if (RowOf(context, entry, entityIds, now) is { } row)
@@ -163,8 +172,8 @@ public class MutationAuditInterceptor(IAuditEntityIdKey? entityIds = null) : Sav
             if (!prop.IsModified)
                 continue;
 
-            var oldValue = Recorded(prop, prop.OriginalValue);
-            var newValue = Recorded(prop, prop.CurrentValue);
+            var oldValue = Recorded(entry, prop, prop.OriginalValue);
+            var newValue = Recorded(entry, prop, prop.CurrentValue);
 
             if (Equals(oldValue, newValue))
                 continue;
@@ -227,11 +236,15 @@ public class MutationAuditInterceptor(IAuditEntityIdKey? entityIds = null) : Sav
             else
                 snapshot[prop.Metadata.Name] = behavior == AuditPropertyBehavior.Redacted
                     ? "[redacted]"
-                    : Recorded(prop, read(prop));
+                    : Recorded(entry, prop, read(prop));
         }
 
         return JsonSerializer.Serialize(snapshot, JsonOptions);
     }
+
+    /// <summary>Whether the audit log records only that the property changed.</summary>
+    internal static bool IsAuditRedacted(Type entityType, string propertyName) =>
+        GetPropertyBehavior(entityType, propertyName) == AuditPropertyBehavior.Redacted;
 
     /// <summary>Whether the property is left out of the audit log and of what counts as a change.</summary>
     internal static bool IsAuditIgnored(Type entityType, string propertyName) =>
@@ -239,12 +252,18 @@ public class MutationAuditInterceptor(IAuditEntityIdKey? entityIds = null) : Sav
 
     /// <summary>
     /// The value as recorded: a stored value its converter could not read is not known, so it is
-    /// recorded as such rather than as what the converter read it as.
+    /// recorded as such rather than as what the converter read it as. A <see cref="HoldsUploadedFieldsAttribute"/>
+    /// one is recorded without the credentials an old upload left in it.
     /// </summary>
-    private static object? Recorded(PropertyEntry prop, object? value) =>
-        prop.Metadata.GetValueConverter() is Converters.IUnreadableValues converter && converter.IsUnreadable(value)
-            ? "[unreadable]"
-            : value;
+    private static object? Recorded(EntityEntry entry, PropertyEntry prop, object? value) =>
+        prop.Metadata.GetValueConverter() is Converters.IUnreadableValues converter && converter.IsUnreadable(value) ? "[unreadable]"
+        : value is string json && HoldsUploadedFields(entry.Entity.GetType(), prop.Metadata.Name) ? HoldsUploadedFieldsAttribute.WithoutCredentials(json)
+        : value;
+
+    private static bool HoldsUploadedFields(Type entityType, string propertyName) =>
+        UploadedFieldsCache.GetOrAdd((entityType, propertyName), key =>
+            key.EntityType.GetProperty(key.PropertyName, BindingFlags.Public | BindingFlags.Instance)?
+                .GetCustomAttribute<HoldsUploadedFieldsAttribute>() is not null);
 
     private static AuditJsonDiffAttribute JsonDiffOf(EntityEntry entry, PropertyEntry prop) =>
         JsonDiffCache.GetOrAdd((entry.Entity.GetType(), prop.Metadata.Name), key =>
@@ -270,7 +289,8 @@ public class MutationAuditInterceptor(IAuditEntityIdKey? entityIds = null) : Sav
             if (property.GetCustomAttribute<AuditIgnoredAttribute>() is not null)
                 return AuditPropertyBehavior.Ignored;
 
-            if (property.GetCustomAttribute<AuditRedactedAttribute>() is not null)
+            if (property.GetCustomAttribute<AuditRedactedAttribute>() is not null
+                || key.EntityType.GetCustomAttribute<AuditRedactedInheritedAttribute>()?.Properties.Contains(key.PropertyName) == true)
                 return AuditPropertyBehavior.Redacted;
 
             if (property.GetCustomAttribute<AuditJsonDiffAttribute>() is not null)

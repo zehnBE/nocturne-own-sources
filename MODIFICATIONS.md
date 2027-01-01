@@ -3,8 +3,8 @@
 This repository is the source code of a modified version of Nocturne
 (<https://github.com/nightscout/nocturne>), licensed under the GNU Affero General Public License v3.0 like the original.
 
-- Based on upstream commit `a2fe53d1cb5d190daa7998a492036bc9a27563f8`.
-- Modified on 2026-12-25.
+- Based on upstream commit `f7a19ab9e4f1843621014d8e4eefca9f521d25d0`.
+- Modified on 2027-01-01.
 
 Files changed from that upstream commit (A added, M modified, D deleted):
 
@@ -31,6 +31,8 @@ Files changed from that upstream commit (A added, M modified, D deleted):
 - M `src/API/Nocturne.API/Services/Entries/EntryService.cs`
 - M `src/API/Nocturne.API/Services/Identity/TenantService.cs`
 - M `src/API/Nocturne.API/Services/Jobs/JobScheduler.cs`
+- M `src/API/Nocturne.API/Services/Telemetry/UsageReportReceiver.cs`
+- M `src/API/Nocturne.API/Services/Telemetry/UsageReportRegistration.cs`
 - M `src/API/Nocturne.API/Services/Treatments/IV4ToLegacyProjectionService.cs`
 - M `src/API/Nocturne.API/Services/Treatments/TreatmentReadService.cs`
 - M `src/API/Nocturne.API/Services/Treatments/V4ToLegacyProjectionService.cs`
@@ -75,5 +77,5 @@ Files changed from that upstream commit (A added, M modified, D deleted):
 
 The CI workflows (`.github/workflows`) are removed: this version runs no CI.
 
-The vendored library `src/Web/vendor/water-ui` carries no licence, so its 773 files are deleted; the package
+The vendored library `src/Web/vendor/water-ui` carries no licence, so its 783 files are deleted; the package
 `src/Web/vendor/water-ui/packages/water-ui` replaces it with own code under the AGPL-3.0.

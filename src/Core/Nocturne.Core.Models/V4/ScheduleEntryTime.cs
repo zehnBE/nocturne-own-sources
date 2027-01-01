@@ -5,6 +5,15 @@ namespace Nocturne.Core.Models.V4;
 /// <summary>When in the day a <see cref="ScheduleEntry"/> or <see cref="TargetRangeEntry"/> starts.</summary>
 public static class ScheduleEntryTime
 {
+    /// <summary>
+    /// The most entries one schedule holds: one for every five minutes of the day. Pumps and apps hold at most
+    /// 48, one for each half hour. A report cuts every day of its range at every entry, so a schedule's length
+    /// multiplies the size of a year.
+    /// </summary>
+    public const int MaxEntries = 288;
+
+    private const int SecondsPerDay = 86_400;
+
     private static readonly string[] Formats = ["H:mm", "H:mm:ss"];
 
     /// <summary>Seconds from midnight: <paramref name="timeAsSeconds"/>, else <paramref name="time"/> parsed, else 0.</summary>
@@ -75,4 +84,41 @@ public static class ScheduleEntryTime
         entry = (anyInForce ? inForce : earliest)!;
         return any;
     }
+
+    /// <summary>
+    /// The day as <see cref="TryEntryAt{T}"/> reads it: one entry per start in order, the first at midnight. Empty when
+    /// <paramref name="entries"/> is.
+    /// </summary>
+    /// <param name="entries">The schedule's entries as written, in any order.</param>
+    /// <param name="secondsOf">The second of the day an entry starts at.</param>
+    /// <param name="startingAt">The entry, starting at another second of the day.</param>
+    public static List<T> DayFromMidnight<T>(
+        IEnumerable<T> entries, Func<T, int> secondsOf, Func<T, int, T> startingAt)
+    {
+        var listed = entries.ToList();
+        return TryEntryAt(listed, 0, secondsOf, out var midnight)
+            ?
+            [
+                startingAt(midnight, 0),
+                .. listed
+                    .GroupBy(secondsOf)
+                    .Where(g => g.Key is > 0 and < SecondsPerDay)
+                    .OrderBy(g => g.Key)
+                    .Select(g => startingAt(g.Last(), g.Key)),
+            ]
+            : [];
+    }
+
+    /// <inheritdoc cref="DayFromMidnight{T}"/>
+    public static List<ScheduleEntry> DayFromMidnight(IEnumerable<ScheduleEntry> entries) =>
+        DayFromMidnight(entries, e => SecondsOf(e.TimeAsSeconds, e.Time), (e, start) => e.StartingAt(start));
+
+    /// <inheritdoc cref="DayFromMidnight{T}"/>
+    public static List<TargetRangeEntry> DayFromMidnight(IEnumerable<TargetRangeEntry> entries) =>
+        DayFromMidnight(entries, e => SecondsOf(e.TimeAsSeconds, e.Time), (e, start) => e.StartingAt(start));
+
+    /// <summary>A second of the day as <see cref="TryParseSeconds"/> reads it back.</summary>
+    internal static string Written(int seconds) =>
+        TimeOnly.FromTimeSpan(TimeSpan.FromSeconds(seconds))
+            .ToString(seconds % 60 == 0 ? "HH:mm" : "HH:mm:ss", CultureInfo.InvariantCulture);
 }

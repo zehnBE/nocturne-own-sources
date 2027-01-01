@@ -108,7 +108,7 @@ public partial class StatisticsControllerTests
             _basalInjectionRepoMock.Object,
             _stateSpanRepoMock.Object,
             _pumpSnapshotRepoMock.Object,
-            _basalSegmentsMock.Object,
+            _basalSegmentsMock.Object, ExtendedBolusSchedules.Of(_basalSegmentsMock.Object),
             statistics,
             readContext,
             clock);
@@ -958,6 +958,7 @@ public partial class StatisticsControllerTests
         };
 
         SetupEmptyTreatments();
+        SetupCarbs(start.AddHours(2));
         _therapySettingsResolverMock
             .Setup(r => r.HasDataAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
@@ -1076,6 +1077,28 @@ public partial class StatisticsControllerTests
         hours.Where(h => h.Hour < firstHourWithheld || h.Hour > lastHourWithheld).Should().OnlyContain(h => h.Basal == 1);
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public async Task GetHourlyInsulinDelivery_CarriesTheProfileRate_OnlyWithTheTherapyScope(bool therapy, double rate)
+    {
+        var start = new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+        SetupEmptyTreatments();
+        SetupCarbs(start.AddHours(2));
+        SetupProfileOf(1.0, start);
+        MockStateSpans.Hold(_stateSpanRepoMock);
+        var controller = CreateController(statisticsService: new StatisticsService(TimeProvider.System));
+        controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+        controller.HttpContext.SetGrantedScopes(Scope.Normalize(
+            [Scope.ReportsRead, .. therapy ? new[] { Scope.TherapyRead } : []]));
+
+        var result = await controller.GetHourlyInsulinDelivery(start, start.AddDays(1));
+
+        result.Result.Should().BeOfType<OkObjectResult>().Subject
+            .Value.Should().BeOfType<HourlyInsulinDeliveryResponse>().Subject
+            .Hours.Should().OnlyContain(h => h.ProfileBasalRate == rate && h.Basal == 1);
+    }
+
     [Fact]
     public async Task GetHourlyInsulinDelivery_WithNoTempBasals_CountsNoScheduledBasalWhileThePumpIsSuspended()
     {
@@ -1099,6 +1122,7 @@ public partial class StatisticsControllerTests
     {
         var start = new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
         SetupEmptyTreatments();
+        SetupCarbs(start.AddHours(2));
         _therapySettingsResolverMock
             .Setup(r => r.HasDataAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
@@ -1814,6 +1838,7 @@ public partial class StatisticsControllerTests
     {
         var start = new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
         SetupEmptyTreatments();
+        SetupCarbs(start.AddHours(2));
         SetupBasalInjectionsReadByWindow([new BasalInjection { Timestamp = start.AddHours(doseHours), Units = 18 }]);
         SetupProfileOf(1.0, start);
 
@@ -1855,7 +1880,7 @@ public partial class StatisticsControllerTests
             .GetBasalAnalysis(DenseDay, DenseDay.AddDays(4), cts.Token);
 
         result.Result.Should().BeOfType<OkObjectResult>();
-        _repositoryTokens.Should().HaveCount(3).And.OnlyContain(t => t == cts.Token);
+        _repositoryTokens.Should().HaveCount(5).And.OnlyContain(t => t == cts.Token);
         _therapySettingsResolverMock.Verify(r => r.GetTimezoneAsync(null, cts.Token), Times.Once);
     }
 
@@ -1864,6 +1889,7 @@ public partial class StatisticsControllerTests
     {
         using var cts = new CancellationTokenSource();
         SetupEmptyTreatments();
+        SetupCarbs(DenseDay.AddHours(2));
         SetupScheduledFallbackFor(cts.Token);
 
         await CreateController(statisticsService: new StatisticsService(TimeProvider.System))
@@ -1883,15 +1909,16 @@ public partial class StatisticsControllerTests
             .GetHourlyInsulinDelivery(DenseDay, DenseDay.AddDays(4), cts.Token);
 
         result.Result.Should().BeOfType<OkObjectResult>();
-        _repositoryTokens.Should().HaveCount(4).And.OnlyContain(t => t == cts.Token);
+        _repositoryTokens.Should().HaveCount(5).And.OnlyContain(t => t == cts.Token);
         _therapySettingsResolverMock.Verify(r => r.GetTimezoneAsync(null, cts.Token), Times.Once);
     }
 
     [Fact]
-    public async Task GetHourlyInsulinDelivery_WithNoRecords_ForwardsTheRequestTokenToTheScheduledFallback()
+    public async Task GetHourlyInsulinDelivery_WithNoBasalRecords_ForwardsTheRequestTokenToTheScheduledFallback()
     {
         using var cts = new CancellationTokenSource();
         SetupEmptyTreatments();
+        SetupCarbs(DenseDay.AddHours(2));
         SetupScheduledFallbackFor(cts.Token);
 
         await CreateController(statisticsService: new StatisticsService(TimeProvider.System))
@@ -1964,6 +1991,7 @@ public partial class StatisticsControllerTests
             EndTimestamp = start.AddHours(6),
             Metadata = new Dictionary<string, object> { ["insulinNeedsScaleFactor"] = 0.5 },
         });
+        SetupCarbs(start.AddHours(2));
 
         var delivery = await MultiPeriodLastDayDelivery();
 
@@ -1984,6 +2012,7 @@ public partial class StatisticsControllerTests
                 new BasalSegment(Mills(start), Mills(start.AddHours(12)), 0.8, 0.8, "Default"),
                 new BasalSegment(Mills(start.AddHours(12)), Mills(start.AddDays(1)), 0, 0, "Default"),
             ]);
+        SetupCarbs(start.AddHours(2));
 
         var delivery = await MultiPeriodLastDayDelivery();
 
@@ -1998,6 +2027,7 @@ public partial class StatisticsControllerTests
         var start = DefaultNow.UtcDateTime.AddDays(-1);
         SetupMultiPeriodWithProfile(
             [new BasalSegment(Mills(start), Mills(start) + 44_117_640, 1.0, 1.0, "Default")]);
+        SetupCarbs(start.AddHours(2));
 
         var delivery = await MultiPeriodLastDayDelivery();
 
@@ -2146,6 +2176,7 @@ public partial class StatisticsControllerTests
     {
         var start = new DateTime(2029, 11, 1, 0, 0, 0, DateTimeKind.Utc);
         SetupEmptyTreatments();
+        SetupCarbs(start.AddHours(2));
         _therapySettingsResolverMock
             .Setup(r => r.HasDataAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
@@ -2236,6 +2267,7 @@ public partial class StatisticsControllerTests
             Rate = 1.5,
             Origin = TempBasalOrigin.Manual,
         });
+        SetupCarbs(start.AddHours(2));
 
         var delivery = await MultiPeriodLastDayDelivery();
 
@@ -2494,6 +2526,15 @@ public partial class StatisticsControllerTests
             .Value.Should().BeOfType<MultiPeriodStatistics>().Subject;
         return payload.LastDay!.InsulinDelivery!;
     }
+
+    private void SetupCarbs(params DateTime[] at) =>
+        _carbIntakeRepoMock
+            .Setup(r => r.GetAsync(
+                It.IsAny<DateTime?>(), It.IsAny<DateTime?>(),
+                It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(),
+                It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(at.Select(time => new CarbIntake { Timestamp = time, Carbs = 20 }).ToList());
 
     private void SetupBoluses(BolusKind kind, IEnumerable<Bolus> boluses) =>
         _bolusRepoMock
@@ -2795,24 +2836,39 @@ public partial class StatisticsControllerTests
     }
 
     [Theory]
-    [InlineData(new[] { Scope.GlucoseRead }, false)]
-    [InlineData(new[] { Scope.ReportsRead }, true)]
-    [InlineData(new[] { Scope.GlucoseRead, Scope.TreatmentsRead }, true)]
-    public async Task GetPunchCardData_ServesInsulinAndCarbAggregatesOnlyToReportsOrTreatmentsRead(string[] granted, bool served)
+    [InlineData(new[] { Scope.GlucoseRead }, false, false, new[] { StatisticsPart.Treatments })]
+    [InlineData(new[] { Scope.ReportsRead }, false, true, new StatisticsPart[0])]
+    [InlineData(new[] { Scope.GlucoseRead, Scope.TreatmentsRead }, false, true, new StatisticsPart[0])]
+    [InlineData(new[] { Scope.GlucoseRead, Scope.ReportsRead }, true, false, new[] { StatisticsPart.Treatments })]
+    [InlineData(new[] { Scope.GlucoseRead, Scope.TreatmentsRead }, true, true, new StatisticsPart[0])]
+    [InlineData(new[] { Scope.ReportsRead, Scope.TreatmentsRead }, true, true, new[] { StatisticsPart.Glucose })]
+    [InlineData(new[] { Scope.ReportsRead }, true, false, new[] { StatisticsPart.Glucose, StatisticsPart.Treatments })]
+    public async Task GetPunchCardData_ServesInsulinAndCarbsOnlyToWhomMaySeeThem_AndNamesWhatItLeavesOut(
+        string[] granted, bool share, bool served, StatisticsPart[] withheld)
     {
         SetupDailyTreatmentsForJune(1, 30, JuneReadings(1, 30));
         var controller = CreateController(statisticsService: new StatisticsService(TimeProvider.System));
         controller.HttpContext.Items[AuthContextKeys.GrantedScopes] =
             (IReadOnlySet<string>)new HashSet<string>(granted);
+        if (share)
+            controller.HttpContext.SetShareAccess();
 
         var result = await controller.GetPunchCardData(new DateOnly(2026, 6, 1), new DateOnly(2026, 6, 30));
 
-        var summary = result.Result.Should().BeOfType<OkObjectResult>().Subject
-            .Value.Should().BeOfType<PunchCardResponse>().Subject
-            .Months.Should().ContainSingle().Subject
-            .Summary!;
-        (summary.Tdd ?? 0).Should().BeApproximately(served ? DailyBolus + DailyBasalInjection : 0, 1e-9);
-        (summary.AvgDailyCarbs ?? 0).Should().BeApproximately(served ? DailyCarbs : 0, 1e-9);
+        var card = result.Result.Should().BeOfType<OkObjectResult>().Subject
+            .Value.Should().BeOfType<PunchCardResponse>().Subject;
+        card.WithheldParts.Should().Equal(withheld);
+        var summary = card.Months.Should().ContainSingle().Subject.Summary!;
+        if (served)
+        {
+            summary.Tdd.Should().BeApproximately(DailyBolus + DailyBasalInjection, 1e-9);
+            summary.AvgDailyCarbs.Should().BeApproximately(DailyCarbs, 1e-9);
+        }
+        else
+        {
+            summary.Tdd.Should().BeNull();
+            summary.AvgDailyCarbs.Should().BeNull();
+        }
     }
 
     [Fact]
@@ -3455,7 +3511,7 @@ public partial class StatisticsControllerTests
     private async Task<(AidSystemMetrics Report, DeviceSegmentInput Segment, CgmDeviceWindow CgmWindow)> ReadDeviceWindows(
         string? zoneId, DateOnly first, DateOnly last)
     {
-        var start = new DateTime(2026, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+        var start = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc);
         _therapySettingsResolverMock
             .Setup(r => r.GetTimezoneAsync(null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(zoneId);
@@ -3506,7 +3562,7 @@ public partial class StatisticsControllerTests
                 It.IsAny<IReadOnlyCollection<CgmDeviceWindow>?>()))
             .Callback((IEnumerable<SensorGlucose> _, DateTime? _, DateTime? _, IReadOnlyCollection<CgmDeviceWindow>? given) => cgmWindows = given);
 
-        var result = await CreateController().GetAidSystemMetrics(start, start.AddDays(60), CancellationToken.None);
+        var result = await CreateController().GetAidSystemMetrics(start, start.AddDays(90), CancellationToken.None);
 
         var report = result.Result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<AidSystemMetrics>().Subject;
         return (report, segments!.Single(), cgmWindows!.Single());
@@ -3633,6 +3689,7 @@ public partial class StatisticsControllerTests
         var start = DefaultNow.UtcDateTime.AddDays(-1);
         SetupMultiPeriodWithProfile(
             [new BasalSegment(Mills(start), Mills(start.AddDays(1)), 1.0, 1.0, "Default")]);
+        SetupCarbs(start.AddHours(2));
         var cache = TestTenantCache.Create();
         var statistics = new StatisticsService(TimeProvider.System);
 

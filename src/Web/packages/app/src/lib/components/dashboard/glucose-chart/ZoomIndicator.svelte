@@ -2,14 +2,17 @@
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import { Button } from "#lib/components/ui/button/index.js";
   import { time } from "#lib/utils/formatting.js";
+  import { getRecordZone } from "#lib/hooks/record-zone.svelte.js";
 
   interface Props {
     isZoomed: boolean;
     brushXDomain: [Date, Date] | null;
     onResetZoom: () => void;
+    resetButton?: HTMLElement | null;
   }
 
-  let { isZoomed, brushXDomain, onResetZoom }: Props = $props();
+  let { isZoomed, brushXDomain, onResetZoom, resetButton = $bindable(null) }: Props = $props();
+  const zone = getRecordZone();
 </script>
 
 {#if isZoomed}
@@ -20,11 +23,14 @@
       <span class="font-medium">Zoomed view</span>
       {#if brushXDomain}
         <span class="text-xs text-muted-foreground">
-          {time(brushXDomain[0])} - {time(brushXDomain[1])}
+          {time(brushXDomain[0], { timeZone: zone.current })} -
+          {time(brushXDomain[1], {
+            timeZone: zone.current,
+          })}
         </span>
       {/if}
     </div>
-    <Button variant="link" size="xs" onclick={onResetZoom}>
+    <Button bind:ref={resetButton} variant="link" size="xs" onclick={onResetZoom}>
       <RotateCcw size={12} />
       Reset zoom
     </Button>

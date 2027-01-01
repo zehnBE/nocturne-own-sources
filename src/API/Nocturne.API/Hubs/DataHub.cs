@@ -25,6 +25,9 @@ public class DataHub : TenantAwareHub
 {
     private readonly ILogger<DataHub> _logger;
     private readonly IHubTokenAuthorizer _tokenAuthorizer;
+    private readonly ClientDeviceConnections _deviceConnections;
+
+    private const string DeviceGrantItemKey = "device_grant_id";
 
     /// <summary>
     /// One uploader's 48 hours at a 5-minute cadence (576 statuses) with slack. The read is newest
@@ -32,10 +35,12 @@ public class DataHub : TenantAwareHub
     /// </summary>
     private const int RetroDeviceStatusLimit = 600;
 
-    public DataHub(ILogger<DataHub> logger, IHubTokenAuthorizer tokenAuthorizer)
+    public DataHub(
+        ILogger<DataHub> logger, IHubTokenAuthorizer tokenAuthorizer, ClientDeviceConnections deviceConnections)
     {
         _logger = logger;
         _tokenAuthorizer = tokenAuthorizer;
+        _deviceConnections = deviceConnections;
     }
 
     /// <summary>
@@ -96,7 +101,7 @@ public class DataHub : TenantAwareHub
             HubAuthorizationState.Grant(Context, authorization);
 
             // The tenant-wide groups carry more than the glucose read this method gates on —
-            // tracker state, device action intents, arbitrary dataUpdate payloads — so only a
+            // device action intents, arbitrary dataUpdate payloads — so only a
             // credential that belongs to the tenant joins them. [HubTenantGroup] declares that
             // requirement; HubAuthorizationFilter cannot enforce it on an authentication entry
             // point, because the credential arrives in this invocation, so the check is here. A
@@ -107,12 +112,34 @@ public class DataHub : TenantAwareHub
                 await Groups.AddToGroupAsync(
                     Context.ConnectionId, TenantGroup(RealtimeGroups.Authorized));
 
+                if (authorization.MayReceiveTrackers)
+                {
+                    await Groups.AddToGroupAsync(
+                        Context.ConnectionId, TenantGroup(RealtimeGroups.Trackers));
+                }
+
+                if (authorization.Source?.GrantId is { } grantId)
+                {
+                    Context.Items[DeviceGrantItemKey] = grantId;
+                    _deviceConnections.Add(authorization.TenantId, grantId, Context.ConnectionId);
+
+                    // A connection can end while this runs, and OnDisconnectedAsync then had nothing to remove.
+                    if (Context.ConnectionAborted.IsCancellationRequested)
+                        _deviceConnections.Remove(authorization.TenantId, grantId, Context.ConnectionId);
+                }
+
                 // Per-subject payloads (in-app notifications, device notification mirrors) go to the
                 // owning subject's group, so one member's notifications never reach another's client.
                 if (authorization.OwnSubjectId is { } subjectId)
                 {
                     await Groups.AddToGroupAsync(
                         Context.ConnectionId, TenantGroup(RealtimeGroups.ForSubject(subjectId)));
+                    foreach (var kind in authorization.NotificationKinds)
+                    {
+                        await Groups.AddToGroupAsync(
+                            Context.ConnectionId,
+                            TenantGroup(RealtimeGroups.ForNotifications(subjectId.ToString(), kind)));
+                    }
                 }
 
                 // The bridge consumes no payload itself; it relays every subject's to its own
@@ -344,6 +371,13 @@ public class DataHub : TenantAwareHub
             "Client {ConnectionId} disconnected from DataHub",
             Context.ConnectionId
         );
+        if (Context.Items.TryGetValue(DeviceGrantItemKey, out var value)
+            && value is Guid grantId
+            && HubAuthorizationState.Granted(Context) is { } authorization)
+        {
+            _deviceConnections.Remove(authorization.TenantId, grantId, Context.ConnectionId);
+        }
+
         await base.OnDisconnectedAsync(exception);
     }
 }

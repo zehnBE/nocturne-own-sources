@@ -198,7 +198,8 @@ public class JwtService : IJwtService
         Guid? tenantId = null,
         TimeSpan? lifetime = null,
         bool platformAccess = false,
-        Guid? grantId = null
+        Guid? grantId = null,
+        string? sessionId = null
     )
     {
         var now = _timeProvider.GetUtcNow();
@@ -262,6 +263,11 @@ public class JwtService : IJwtService
             claims.Add(new Claim("grant_id", grantId.Value.ToString()));
         }
 
+        if (!string.IsNullOrEmpty(sessionId))
+        {
+            claims.Add(new Claim(JwtRegisteredClaimNames.Sid, sessionId));
+        }
+
         // Add OAuth scopes as space-delimited string (RFC 6749 Section 3.3)
         var scopeList = scopes.ToList();
         if (scopeList.Count > 0)
@@ -303,6 +309,27 @@ public class JwtService : IJwtService
 
         var token = _tokenHandler.CreateToken(tokenDescriptor);
         return _tokenHandler.WriteToken(token);
+    }
+
+    /// <inheritdoc />
+    public Guid? GetGrantOfExpiredToken(string token)
+    {
+        if (ValidateAccessToken(token).ErrorCode != JwtValidationError.Expired)
+            return null;
+
+        var parameters = _validationParameters.Clone();
+        parameters.ValidateLifetime = false;
+        try
+        {
+            return Guid.TryParse(
+                _tokenHandler.ValidateToken(token, parameters, out _).FindFirst("grant_id")?.Value, out var grantId)
+                ? grantId
+                : null;
+        }
+        catch (SecurityTokenException)
+        {
+            return null;
+        }
     }
 
     /// <inheritdoc />

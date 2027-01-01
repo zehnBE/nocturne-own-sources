@@ -34,6 +34,7 @@ const GUEST: NavViewer = {
 const OWNER_ONLY = [
   "Food",
   "Meals",
+  "Notes",
   "Tools",
   "Alerts",
   "Trackers",
@@ -62,8 +63,25 @@ describe("buildAppNavigation", () => {
     expect(titles(GLUCOSE_ONLY_SHARE)).toEqual(["Dashboard"]);
   });
 
-  it("adds reports to a public share that grants them", () => {
-    expect(titles(REPORTING_SHARE)).toEqual(["Dashboard", "Reports"]);
+  it("adds the calendar and reports to a public share of glucose and reports", () => {
+    expect(titles(REPORTING_SHARE)).toEqual(["Dashboard", "Calendar", "Reports"]);
+    expect(buildAppNavigation(REPORTING_SHARE)[1]!.href).toBe("/calendar");
+  });
+
+  it("offers a public share no calendar without glucose", () => {
+    const share = { ...REPORTING_SHARE, grantedScopes: ["treatments.read", "reports.read"] };
+
+    expect(titles(share)).toEqual(["Dashboard", "Reports"]);
+  });
+
+  it("offers a public share of the last 24 hours no calendar, and a member or guest theirs", () => {
+    expect(titles({ ...REPORTING_SHARE, limitTo24Hours: true })).toEqual(["Dashboard", "Reports"]);
+    expect(titles({ ...MEMBER, limitTo24Hours: true })).toContain("Calendar");
+    expect(titles({ ...GUEST, limitTo24Hours: true })).toContain("Calendar");
+  });
+
+  it("offers a member the calendar whatever they may read", () => {
+    expect(titles({ ...MEMBER, grantedScopes: ["alerts.read"] })).toContain("Calendar");
   });
 
   it("withholds every owner surface from a public share", () => {
@@ -136,6 +154,14 @@ describe("buildAppNavigation", () => {
     expect(titles({ ...MEMBER, grantedScopes: ["reports.read"] })).toContain("Reports");
   });
 
+  it("offers Notes to a member who reads treatments, and to no share or guest link", () => {
+    const grantedScopes = ["glucose.read", "reports.read", "treatments.read"];
+    expect(titles({ ...MEMBER, grantedScopes })).toContain("Notes");
+    expect(titles({ ...MEMBER, grantedScopes: ["glucose.read"] })).not.toContain("Notes");
+    expect(titles({ ...REPORTING_SHARE, grantedScopes })).not.toContain("Notes");
+    expect(titles({ ...GUEST, grantedScopes })).not.toContain("Notes");
+  });
+
   it("offers Goals, after Reports, to a member holding reports.read, and to no one else", () => {
     const visible = titles(MEMBER);
     expect(visible.indexOf("Goals")).toBe(visible.indexOf("Reports") + 1);
@@ -176,18 +202,25 @@ describe("buildAppNavigation", () => {
     expect(site?.children?.map((child) => child.href)).toEqual(["/settings/connectors"]);
   });
 
-  it("keeps only the pages of the person on a tenantless host", () => {
+  it("keeps only the pages of the person and of the server on a tenantless host", () => {
     const settings = buildAppNavigation({
       ...MEMBER,
       isPlatformAdmin: true,
       tenantless: true,
     }).filter((item) => item.children?.some((child) => child.href.startsWith("/settings")));
 
-    expect(settings.map((item) => item.id)).toEqual(["settings"]);
+    expect(settings.map((item) => item.id)).toEqual(["settings", "platform"]);
     expect(settings[0]!.children!.map((child) => child.href)).toEqual([
       "/settings/account",
       "/settings/appearance",
       "/settings/teams",
+    ]);
+    expect(settings[1]!.children!.map((child) => child.href)).toEqual([
+      "/settings/admin",
+      "/settings/admin/tenants",
+      "/settings/admin/invites",
+      "/settings/access-requests",
+      "/settings/admin/connector-cursors",
     ]);
   });
 
@@ -214,6 +247,10 @@ describe("trackers, community and legacy", () => {
 
   it("puts the notification inbox beside trackers", () => {
     expect(hrefs("trackers")).toEqual(["/trackers", "/notifications"]);
+  });
+
+  it("offers the body sites to a viewer who can read devices", () => {
+    expect(hrefs("body-sites")).toEqual(["/sites"]);
   });
 
   it("offers the community page as its own entry", () => {
@@ -253,6 +290,10 @@ describe("readOnlyNav", () => {
 
   it.each(RETITLINGS)("keeps a public share's entries under %s", (_, title) => {
     expect(ids(readOnlyNav(retitled(title), GLUCOSE_ONLY_SHARE))).toEqual(["dashboard"]);
-    expect(ids(readOnlyNav(retitled(title), REPORTING_SHARE))).toEqual(["dashboard", "reports"]);
+    expect(ids(readOnlyNav(retitled(title), REPORTING_SHARE))).toEqual([
+      "dashboard",
+      "calendar",
+      "reports",
+    ]);
   });
 });

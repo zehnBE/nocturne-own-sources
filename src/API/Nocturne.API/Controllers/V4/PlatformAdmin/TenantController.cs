@@ -2,9 +2,11 @@ using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
+using Nocturne.API.Configuration;
 using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Services.Auth;
 using Nocturne.API.Services.Identity;
@@ -53,9 +55,32 @@ public class TenantController : ControllerBase
 
     [HttpGet]
     [RemoteQuery]
-    [ProducesResponseType(typeof(List<TenantDto>), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(List<ListedTenantDto>), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetAll(CancellationToken ct)
-        => Ok(await _tenantService.GetAllAsync(ct));
+    {
+        var tenants = await _tenantService.GetAllAsync(ct);
+        var managed = await ManagedByCallerAsync(tenants, ct);
+        return Ok(tenants
+            .Select(t => new ListedTenantDto(t.Id, t.Slug, t.DisplayName, t.IsActive, t.SysCreatedAt, managed.Contains(t.Id)))
+            .ToList());
+    }
+
+    /// <summary>Those of <paramref name="tenants"/> that <see cref="IsCallerTenantOwnerAsync"/> lets the caller through for.</summary>
+    private async Task<HashSet<Guid>> ManagedByCallerAsync(List<TenantDto> tenants, CancellationToken ct)
+    {
+        var candidates = HttpContext.GetAuthContext() is { SubjectId: { } subjectId, AuthType: not AuthType.InstanceKey }
+            ? await _tenantService.GetTenantsForSubjectAsync(subjectId, ct)
+            : tenants;
+
+        var managed = new HashSet<Guid>();
+        foreach (var tenant in candidates)
+        {
+            if (await IsCallerTenantOwnerAsync(tenant.Id, ct))
+                managed.Add(tenant.Id);
+        }
+
+        return managed;
+    }
 
     [HttpGet("{id:guid}")]
     [RemoteQuery]
@@ -70,16 +95,42 @@ public class TenantController : ControllerBase
         return tenant == null ? NotFound() : Ok(tenant);
     }
 
+    /// <summary>
+    /// Creates a tenant. A signed-in caller becomes its owner, on the terms of
+    /// <see cref="Identity.MyTenantsController.CreateTenant"/>; the instance key creates one with no owner.
+    /// </summary>
     [HttpPost]
+    [DenyDemoSubject]
+    [DenyRemoteSession]
     [RemoteCommand(Invalidates = ["GetAll"])]
     [ProducesResponseType(typeof(TenantCreatedDto), StatusCodes.Status201Created)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<IActionResult> Create(
-        [FromBody] CreateTenantRequest request, CancellationToken ct)
+        [FromBody] CreateTenantRequest request,
+        [FromServices] IOptions<OperatorConfiguration> operatorConfig,
+        CancellationToken ct)
     {
-        var authContext = HttpContext.GetAuthContext();
-        var tenant = authContext?.SubjectId is { } creatorId
-            ? await _tenantService.CreateAsync(request.Slug, request.DisplayName, creatorId, ct)
-            : await _tenantService.CreateWithoutOwnerAsync(request.Slug, request.DisplayName, ct);
+        if (await HttpContext.IsCallerSubjectInactiveAsync(ct))
+            return Challenge();
+
+        TenantCreatedDto tenant;
+        if (HttpContext.GetAuthContext()?.SubjectId is { } creatorId)
+        {
+            if (!operatorConfig.Value.AllowSelfServiceCreation)
+                return Forbid();
+
+            var validation = await _tenantService.ValidateSlugAsync(request.Slug, ct);
+            if (!validation.IsValid)
+                return this.BadRequestProblem(validation.Message);
+
+            tenant = await _tenantService.CreateAsync(request.Slug, request.DisplayName, creatorId, ct);
+        }
+        else
+        {
+            tenant = await _tenantService.CreateWithoutOwnerAsync(request.Slug, request.DisplayName, ct);
+        }
+
         return CreatedAtAction(nameof(GetById), new { id = tenant.Id }, tenant);
     }
 
@@ -87,19 +138,28 @@ public class TenantController : ControllerBase
     [RemoteCommand(Invalidates = ["GetAll", "GetById"])]
     [ProducesResponseType(typeof(TenantDto), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> Update(
         Guid id, [FromBody] UpdateTenantRequest request, CancellationToken ct)
     {
         if (!await IsCallerTenantOwnerAsync(id, ct))
             return Forbid();
 
-        var tenant = await _tenantService.UpdateAsync(id, request.DisplayName, request.IsActive, request.AllowAccessRequests, ct);
-        return Ok(tenant);
+        try
+        {
+            return Ok(await _tenantService.UpdateAsync(id, request.DisplayName, request.IsActive, request.AllowAccessRequests, ct));
+        }
+        catch (TenantDeletionStartedException)
+        {
+            return this.ProblemWithCode(
+                TenantDeletionStartedException.Code,
+                "The deletion of this site has started, so it cannot be made active again.",
+                StatusCodes.Status409Conflict);
+        }
     }
 
     /// <inheritdoc cref="ITenantService.AddMemberAsync"/>
     [HttpPost("{id:guid}/members")]
-    [RemoteCommand(Invalidates = ["GetById"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
@@ -127,7 +187,6 @@ public class TenantController : ControllerBase
 
     /// <inheritdoc cref="ITenantService.RemoveMemberAsync"/>
     [HttpDelete("{id:guid}/members/{subjectId:guid}")]
-    [RemoteCommand(Invalidates = ["GetById"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -156,8 +215,8 @@ public class TenantController : ControllerBase
             : this.BadRequestProblem(result.ErrorDescription, title: result.ErrorDescription);
     }
 
+    /// <inheritdoc cref="ITenantService.DeleteAsync"/>
     [HttpDelete("{id:guid}")]
-    [RemoteCommand(Invalidates = ["GetAll"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
@@ -182,7 +241,6 @@ public class TenantController : ControllerBase
 
     /// <inheritdoc cref="ITenantService.ProvisionWithOwnerAsync"/>
     [HttpPost("provision")]
-    [RemoteCommand(Invalidates = ["GetAll"])]
     [ProducesResponseType(typeof(ProvisionResult), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
@@ -244,7 +302,6 @@ public class TenantController : ControllerBase
     /// provider or the issuer is not that provider's.
     /// </summary>
     [HttpPost("{id:guid}/members/{subjectId:guid}/credentials/oidc")]
-    [RemoteCommand]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -257,6 +314,9 @@ public class TenantController : ControllerBase
         [FromServices] IOidcProviderService providers,
         CancellationToken ct)
     {
+        if (await HttpContext.IsCallerSubjectInactiveAsync(ct))
+            return Challenge();
+
         if (!await IsCallerTenantOwnerAsync(id, ct))
             return Forbid();
 
@@ -290,7 +350,6 @@ public class TenantController : ControllerBase
 
     /// <summary>Removes a passkey credential from a member subject.</summary>
     [HttpDelete("{id:guid}/members/{subjectId:guid}/credentials/passkey/{credentialId:guid}")]
-    [RemoteCommand]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
@@ -300,6 +359,9 @@ public class TenantController : ControllerBase
         [FromServices] ISubjectService subjectService,
         CancellationToken ct)
     {
+        if (await HttpContext.IsCallerSubjectInactiveAsync(ct))
+            return Challenge();
+
         if (!await IsCallerTenantOwnerAsync(id, ct))
             return Forbid();
 
@@ -309,7 +371,6 @@ public class TenantController : ControllerBase
 
     /// <summary>Removes an OIDC identity from a member subject.</summary>
     [HttpDelete("{id:guid}/members/{subjectId:guid}/credentials/oidc/{identityId:guid}")]
-    [RemoteCommand]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
@@ -319,6 +380,9 @@ public class TenantController : ControllerBase
         [FromServices] ISubjectService subjectService,
         CancellationToken ct)
     {
+        if (await HttpContext.IsCallerSubjectInactiveAsync(ct))
+            return Challenge();
+
         if (!await IsCallerTenantOwnerAsync(id, ct))
             return Forbid();
 
@@ -415,6 +479,9 @@ public class TenantController : ControllerBase
         [FromServices] ITenantMemberService tenantMembers,
         CancellationToken ct)
     {
+        if (await HttpContext.IsCallerSubjectInactiveAsync(ct))
+            return Challenge();
+
         if (!await IsCallerTenantOwnerAsync(id, ct))
             return Forbid();
 
@@ -585,6 +652,13 @@ public class TenantController : ControllerBase
                 held => held.Direct?.EffectivePermissions.Contains(Scope.FullAccess) == true)
             : null;
 }
+
+/// <summary>
+/// A tenant of the server. <c>CanManage</c> says whether the caller may read its members and change it: they own
+/// it, or present the instance key.
+/// </summary>
+public record ListedTenantDto(
+    Guid Id, string Slug, string DisplayName, bool IsActive, DateTime SysCreatedAt, bool CanManage);
 
 public record CreateTenantRequest(string Slug, string DisplayName);
 public record UpdateTenantRequest(string DisplayName, bool IsActive, bool? AllowAccessRequests = null);

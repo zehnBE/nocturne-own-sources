@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Text.Json.Serialization;
 using NJsonSchema.Annotations;
 
@@ -27,8 +28,12 @@ namespace Nocturne.Core.Models.V4;
 /// <seealso cref="ApsSnapshot"/>
 /// <seealso cref="TempBasal"/>
 [JsonSchemaFlatten]
-public class Bolus : V4RecordBase, IDeviceAttributed, IInsulinContextHolder, ISyncIdentified, IPersonEditable
+public class Bolus : V4RecordBase, IDeviceAttributed, IInsulinContextHolder, ISyncIdentified, IPersonEditable, ISiteSource, IStandsForCopies
 {
+    /// <inheritdoc />
+    [JsonIgnore]
+    public InlineSite? InlineSite { get; set; }
+
     /// <inheritdoc />
     [JsonIgnore]
     public string[]? EditedFields { get; set; }
@@ -107,6 +112,17 @@ public class Bolus : V4RecordBase, IDeviceAttributed, IInsulinContextHolder, ISy
     }
 
     /// <summary>
+    /// A shallow copy of a dual bolus that gave <paramref name="extended"/> of its units over <paramref name="minutes"/>
+    /// minutes and the rest at once.
+    /// </summary>
+    public Bolus WithExtendedPart(double extended, double minutes)
+    {
+        var copy = (Bolus)MemberwiseClone();
+        (copy.ImmediateInsulin, copy.Duration) = (Insulin - extended, minutes);
+        return copy;
+    }
+
+    /// <summary>
     /// How long an extended part ran that was programmed to give <paramref name="programmed"/> units in
     /// <paramref name="programmedMinutes"/>. A pump keeps the programmed rate, so one that gave only
     /// <paramref name="given"/> units was stopped, or still runs, after that share of the time.
@@ -133,6 +149,25 @@ public class Bolus : V4RecordBase, IDeviceAttributed, IInsulinContextHolder, ISy
     /// Snapshot of the patient's insulin pharmacokinetic settings at delivery time.
     /// </summary>
     public TreatmentInsulinContext? InsulinContext { get; set; }
+
+    /// <summary>
+    /// Whether a write onto a stored row keeps the <see cref="InsulinContext"/> of the row. Set for a dose sent again by
+    /// a writer who may not see the row, since a copy of the settings on this record would be in the answer. It has no
+    /// effect on a new row, or on one that holds no settings.
+    /// </summary>
+    [JsonIgnore]
+    public bool KeepsStoredInsulin { get; set; }
+
+    /// <summary>
+    /// The <see cref="InsulinType"/> of a bolus that keeps its stored <paramref name="context"/>: what the writer
+    /// <paramref name="sent"/> can change the spelling, or give the name when the stored bolus has none.
+    /// </summary>
+    public static string? KeptInsulinType(string? sent, string? storedType, TreatmentInsulinContext context)
+    {
+        string?[] names = [.. new[] { storedType, context.InsulinName }.Where(TreatmentInsulinContext.IsInsulinName)];
+        sent = sent?.Trim();
+        return names.Length == 0 || names.Contains(sent, StringComparer.OrdinalIgnoreCase) ? sent : names[0];
+    }
 
     /// <summary>
     /// Unabsorbed insulin from previous boluses at time of delivery
@@ -163,4 +198,16 @@ public class Bolus : V4RecordBase, IDeviceAttributed, IInsulinContextHolder, ISy
     /// FK to the <see cref="ApsSnapshot"/> whose algorithm decision triggered this bolus (for SMBs/auto-boluses).
     /// </summary>
     public Guid? ApsSnapshotId { get; set; }
+
+    /// <inheritdoc />
+    [Description("The records hidden behind this one, oldest first. Nocturne took these for the same dose. "
+        + "That is a guess from the time and the amount. Present only when asked for with includeCopies.")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<HiddenCopy>? HiddenCopies { get; set; }
+
+    /// <inheritdoc />
+    [Description("The ID of the bolus listed in place of this one, when this one is a hidden copy. "
+        + "Present only when asked for with includeCopies.")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ShownAsId { get; set; }
 }

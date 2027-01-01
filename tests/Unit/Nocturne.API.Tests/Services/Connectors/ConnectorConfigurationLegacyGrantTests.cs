@@ -1,3 +1,4 @@
+using Nocturne.API.Tests.TestDoubles;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -10,6 +11,7 @@ using Nocturne.API.Services.Realtime;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
@@ -72,7 +74,10 @@ public class ConnectorConfigurationLegacyGrantTests : IDisposable
             _encryptionService.Object,
             broadcastService,
             _auditContext,
+            Mock.Of<ITenantAccessor>(),
             configuration,
+            FixedOnlySite.Yes,
+            NoPrivateOrigins.Instance,
             environment,
             Enumerable.Empty<IConnectorCacheInvalidator>(),
             TimeProvider.System,

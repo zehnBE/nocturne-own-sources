@@ -70,7 +70,7 @@ public class HomeAssistantProviderTests
     }
 
     [Fact]
-    public async Task SendAsync_ToAnInstanceNotConnected_SendsNothingAndSaysSo_WhileAnotherIsConnected()
+    public async Task SendAsync_ToAnInstanceNotConnected_SaysSoAndStillReachesItsListeners_WhileAnotherIsConnected()
     {
         var proxy = new Mock<IClientProxy>();
         var clients = new Mock<IHubClients>();
@@ -82,9 +82,32 @@ public class HomeAssistantProviderTests
         var provider = new HomeAssistantProvider(hub.Object, connections, new ListLogger<HomeAssistantProvider>());
 
         (await provider.SendAsync(Tenant, Instance, Payload(), CancellationToken.None)).Should().BeFalse();
-        clients.Verify(c => c.Group(It.IsAny<string>()), Times.Never);
+        clients.Verify(c => c.Group(TenantAwareHub.FormatTenantGroup(Tenant.ToString(), $"ha:{Instance}")), Times.Once);
+        proxy.Invocations.Clear();
 
         (await provider.SendAsync(Tenant, "another-instance", Payload(), CancellationToken.None)).Should().BeTrue();
         proxy.Verify(p => p.SendCoreAsync("alert_dispatch", It.IsAny<object[]>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SendAsync_LogsNothingOfTheInstanceItSendsTo(bool connected)
+    {
+        const string destination = "s3cret-host.example\ns3cret-topic";
+        var clients = new Mock<IHubClients>();
+        clients.Setup(c => c.Group(It.IsAny<string>())).Returns(Mock.Of<IClientProxy>());
+        var hub = new Mock<IHubContext<HomeAssistantHub>>();
+        hub.SetupGet(h => h.Clients).Returns(clients.Object);
+        var connections = new HomeAssistantConnections();
+        if (connected)
+            connections.Add(Tenant, destination, "connection-1");
+        var logger = new ListLogger<HomeAssistantProvider>();
+        var payload = Payload();
+
+        await new HomeAssistantProvider(hub.Object, connections, logger).SendAsync(Tenant, destination, payload, CancellationToken.None);
+
+        logger.Messages.Should().ContainSingle().Which.Should().Contain(payload.InstanceId.ToString()).And.NotContain("\n");
+        logger.Text.Should().NotContain(text => text.Contains("s3cret"));
     }
 }

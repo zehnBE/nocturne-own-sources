@@ -34,20 +34,58 @@ internal static class StoredRedate
     /// <see cref="Record{T}"/> for a span, with its end. The origin and its evidence follow the record's, to be settled
     /// again for the new start (<see cref="ReportedTempBasals.SettleAsync"/>). With <paramref name="keepLength"/>
     /// the span keeps its stored length, so its end moves by what its start moves, because what ends the
-    /// span lies beyond the events read. A stored span with no end keeps none.
+    /// span lies beyond the events read. A stored span with no end keeps none. A start or a length that a person set stays.
     /// </summary>
     /// <returns>Whether <paramref name="stored"/> moved.</returns>
     public static bool Span(TempBasal stored, TempBasal span, bool keepLength)
     {
-        var end = keepLength ? stored.EndTimestamp + (span.StartTimestamp - stored.StartTimestamp) : span.EndTimestamp;
-        if (stored.StartTimestamp == span.StartTimestamp && stored.EndTimestamp == end && stored.UtcOffset == span.UtcOffset)
+        IPersonEditable edits = stored;
+        var start = edits.HoldsEdit(nameof(IV4Record.Timestamp)) ? stored.StartTimestamp : span.StartTimestamp;
+        var length = keepLength || edits.HoldsEdit(nameof(TempBasal.EndTimestamp))
+            ? stored.EndTimestamp - stored.StartTimestamp
+            : span.EndTimestamp - span.StartTimestamp;
+        var end = start + length;
+        if (stored.StartTimestamp == start && stored.EndTimestamp == end && stored.UtcOffset == span.UtcOffset)
             return false;
 
-        stored.StartTimestamp = span.StartTimestamp;
+        stored.StartTimestamp = start;
         stored.EndTimestamp = end;
         stored.UtcOffset = span.UtcOffset;
         stored.Origin = span.Origin;
         stored.OriginEvidence = span.OriginEvidence;
+        return true;
+    }
+
+    /// <summary>
+    /// Gives a stored span that starts where <paramref name="span"/> does its end, and changes nothing else. An unknown
+    /// end replaces no known one, and an end that a person set stays.
+    /// </summary>
+    /// <returns>Whether <paramref name="stored"/> took another end.</returns>
+    public static bool End(TempBasal stored, TempBasal span)
+    {
+        if (span.EndTimestamp is not { } end || stored.EndTimestamp == end || stored.StartTimestamp != span.StartTimestamp
+            || ((IPersonEditable)stored).HoldsEdit(nameof(TempBasal.EndTimestamp)))
+            return false;
+
+        stored.EndTimestamp = end;
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="Span"/> for a stored span that is still at <paramref name="from"/>. It keeps its length and what a
+    /// person made of it: only an origin that <see cref="ReportedTempBasals.SettleAsync"/> gave is settled again.
+    /// </summary>
+    /// <returns>Whether <paramref name="stored"/> moved.</returns>
+    public static bool SpanFrom(TempBasal stored, TempBasal span, DateTime from)
+    {
+        if (stored.StartTimestamp != from || span.StartTimestamp == from)
+            return false;
+
+        stored.EndTimestamp += span.StartTimestamp - from;
+        stored.StartTimestamp = span.StartTimestamp;
+        stored.UtcOffset = span.UtcOffset;
+        if (stored.Origin == TempBasalOrigin.Algorithm && span.Origin == TempBasalOrigin.Scheduled)
+            stored.Origin = TempBasalOrigin.Scheduled;
         return true;
     }
 
@@ -115,11 +153,12 @@ internal static class StoredRedate
     /// <summary>
     /// Writes <paramref name="rows"/>, moved in place, by id: <paramref name="beforeWrite"/> runs on them
     /// first. It only updates, so a row deleted since it was read stays deleted and is counted skipped. Once
-    /// <paramref name="stop"/> is cancelled, no further row is written.
+    /// <paramref name="stop"/> is cancelled, no further row is written. <paramref name="changed"/> takes each row written,
+    /// also one whose write failed after its commit.
     /// </summary>
     public static async Task<StoredWrite> WriteAsync<T>(
         ILegacyKeyedRepository<T> repository, List<T> rows, Func<List<T>, CancellationToken, Task>? beforeWrite,
-        CancellationToken stop, CancellationToken ct)
+        CancellationToken stop, CancellationToken ct, ICollection<T>? changed = null)
         where T : class, IV4Record
     {
         if (beforeWrite is not null && rows.Count > 0)
@@ -133,8 +172,15 @@ internal static class StoredRedate
                 return new StoredWrite(written, skipped, Stopped: true);
             try
             {
-                await repository.UpdateAsync(row.Id, row, WriteOrigin.Backfill, ct);
+                var stored = await repository.UpdateAsync(row.Id, row, WriteOrigin.Backfill, ct);
+                changed?.Add(stored);
                 written++;
+            }
+            catch (Exception ex) when (CommittedWrite.TryGet<BulkWrite<T>>(ex, out var committed))
+            {
+                foreach (var stored in committed.Updated)
+                    changed?.Add(stored);
+                throw;
             }
             catch (KeyNotFoundException)
             {

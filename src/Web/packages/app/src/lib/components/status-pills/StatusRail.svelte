@@ -159,13 +159,13 @@
     {:else if item === RailItemId.Basal}
       <BasalPill data={pills.basal} />
     {:else if item === RailItemId.Iob}
-      <IOBPill data={pills.iob} noInsulinActionTime={pills.noInsulinActionTime} />
+      <IOBPill data={pills.iob} iobMissingSettings={pills.iobMissingSettings} />
     {:else if item === RailItemId.Loop}
       <LoopPill data={pills.loop} />
     {:else if item === RailItemId.Reservoir && realtimeStore.currentReservoir !== null}
       <ReservoirPill
         reservoir={realtimeStore.currentReservoir}
-        atMills={realtimeStore.pumpValuesMills}
+        atMills={realtimeStore.reservoirMills}
       />
     {:else if item === RailItemId.LinkBattery && realtimeStore.currentLinkBatteryVoltage !== null}
       <LinkBatteryPill
@@ -198,7 +198,7 @@
   >
     <div
       bind:this={pillsEl}
-      class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md outline-none focus:ring-2 focus:ring-ring"
+      class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md focus:outline-hidden focus:ring-2 focus:ring-ring"
       role="group"
       aria-label="Status pills"
       data-pill-rail

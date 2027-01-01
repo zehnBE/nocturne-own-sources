@@ -91,6 +91,7 @@ public class TidepoolV4TreatmentMapperDecompositionBatchTests
         var batchId = batches[0].Id;
         mappedBoluses[0].CorrelationId.Should().Be(batchId);
         mappedCarbs[0].CorrelationId.Should().Be(batchId);
+        mappedCarbs[0].Timestamp.Should().Be(timestamp);
         _mapper.MapTreatments(boluses, foods).Batches[0].Id.Should().Be(batchId, "every sync names the same group");
     }
 
@@ -115,6 +116,22 @@ public class TidepoolV4TreatmentMapperDecompositionBatchTests
         batches.Should().BeEmpty();
         mappedCarbs.Should().HaveCount(1);
         mappedCarbs[0].CorrelationId.Should().BeNull();
+    }
+
+    [Fact]
+    public void MapTreatments_LessThanAGram_IsStillAFood()
+    {
+        var foods = new[]
+        {
+            new TidepoolFood
+            {
+                Id = "f1",
+                Time = new DateTime(2026, 3, 1, 8, 0, 0, DateTimeKind.Utc),
+                Nutrition = new TidepoolNutrition { Carbohydrate = new TidepoolCarbohydrate { Net = 0.5 } }
+            }
+        };
+
+        _mapper.MapTreatments(null, foods).CarbIntakes.Should().ContainSingle().Which.Carbs.Should().Be(0.5);
     }
 
     [Fact]
@@ -238,7 +255,7 @@ public class TidepoolV4TreatmentMapperDecompositionBatchTests
     [Theory]
     [InlineData("b1", "b2")]
     [InlineData("b2", "b1")]
-    public void MapTreatments_FoodAtTimeSharedByEqualBoluses_CorrelatesWithOrdinallyFirstId(
+    public void MapTreatments_FoodAtTimeSharedByEqualBoluses_CorrelatesWithBothAsTheyAreOneDose(
         string firstId, string secondId)
     {
         var timestamp = DateTime.UtcNow;
@@ -258,8 +275,7 @@ public class TidepoolV4TreatmentMapperDecompositionBatchTests
 
         var (mappedBoluses, _, batches) = _mapper.MapTreatments(boluses, foods);
 
-        mappedBoluses.Should().HaveCount(2);
-        mappedBoluses.Single(b => b.CorrelationId == batches.Single().Id).LegacyId.Should().Be("tidepool_b1");
+        mappedBoluses.Should().HaveCount(2).And.OnlyContain(b => b.CorrelationId == batches.Single().Id);
     }
 
     [Fact]
@@ -288,5 +304,30 @@ public class TidepoolV4TreatmentMapperDecompositionBatchTests
 
         mappedBoluses.Should().ContainSingle();
         mappedCarbs.Select(c => c.Carbs).Should().BeEquivalentTo(new[] { 40.0, 15.0 });
+    }
+
+    /// <summary>The same amount eaten again is another food, not a copy.</summary>
+    [Theory]
+    [InlineData(-31, false)]
+    [InlineData(-30, true)]
+    [InlineData(30, true)]
+    [InlineData(31, false)]
+    public void MapTreatments_AFoodBesideTheOneOfABolus_IsInItsGroupOnlyAsACopy(int seconds, bool isCopy)
+    {
+        var timestamp = new DateTime(2026, 3, 1, 12, 0, 0, DateTimeKind.Utc);
+        TidepoolFood Food(string id, DateTime time) => new()
+        {
+            Id = id,
+            Time = time,
+            Nutrition = new TidepoolNutrition { Carbohydrate = new TidepoolCarbohydrate { Net = 40 } }
+        };
+
+        var (mappedBoluses, mappedCarbs, _) = _mapper.MapTreatments(
+            [new TidepoolBolus { Id = "b1", Normal = 2.0, Time = timestamp }],
+            [Food("f1", timestamp), Food("f2", timestamp.AddSeconds(seconds))]);
+
+        var group = mappedBoluses.Should().ContainSingle().Which.CorrelationId;
+        group.Should().NotBeNull();
+        mappedCarbs.Count(c => c.CorrelationId == group).Should().Be(isCopy ? 2 : 1);
     }
 }

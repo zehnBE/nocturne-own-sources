@@ -107,12 +107,11 @@ public sealed class ProvisioningController : ControllerBase
         if (string.IsNullOrWhiteSpace(issuer))
             return StatusCode(StatusCodes.Status500InternalServerError, new { error = "oidc provider not configured" });
         var providerId = OidcProviderService.CreateDeterministicGuid(issuer);
-        var defaultRoles = _config.GetSection("Oidc:Providers:0:DefaultRoles").Get<string[]>() ?? Array.Empty<string>();
 
         // The address comes from the token-authenticated operator, so it counts as verified.
         var subject = await _subjectService.FindOrCreateFromOidcAsync(
             providerId, request.OwnerSub, issuer!, request.OwnerEmail,
-            emailVerified: true, name: request.OwnerName, defaultRoles: defaultRoles);
+            emailVerified: true, name: request.OwnerName);
 
         await _tenantService.EnsureOwnerAsync(tenant.Id, subject.Id, ct);
 

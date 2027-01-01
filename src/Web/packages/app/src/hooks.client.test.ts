@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const build = vi.hoisted(() => ({ version: "build-1" }));
 
@@ -12,7 +12,9 @@ vi.mock("$app/env", () => ({
 }));
 vi.mock("#lib/stores/member-storage.js", () => ({ clearIfSignedOut: vi.fn() }));
 
+import { page } from "$app/state";
 import { handleError, init } from "./hooks.client";
+import { SHOWN_ADDRESS_HEADER } from "#lib/navigation/sign-in-address.js";
 import { authInterceptorState } from "#lib/api/auth-interceptor.js";
 import { lateSignIn } from "#lib/components/auth/late-sign-in.svelte.js";
 import { registerCodesOnScreen } from "#lib/components/auth/unsaved-sign-in.js";
@@ -44,6 +46,56 @@ describe("client init", () => {
     await window.fetch("/_app/remote/abc123/complete", { method: "POST" });
 
     expect(location.href).toBe(`/auth/login?returnUrl=${encodeURIComponent("/trackers?id=7")}`);
+  });
+
+  it("names the address that the browser shows in a request for page data", async () => {
+    const origin = "https://rhys.nocturne.run";
+    const before = page.url;
+    page.url = new URL(`${origin}/settings/account?linked=success`);
+    onTestFinished(() => {
+      page.url = before;
+    });
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({})
+    );
+    const location = new URL(`${origin}/settings/account`);
+    const window = { location, fetch, addEventListener: vi.fn() };
+    vi.stubGlobal("window", window);
+
+    await init();
+    await window.fetch(`${origin}/settings/account/__data.json?linked=success`, {});
+
+    expect(new Headers(fetch.mock.calls[0]![1]?.headers).get(SHOWN_ADDRESS_HEADER)).toBe(
+      "/settings/account"
+    );
+  });
+});
+
+describe("the plan of a setup guide link", () => {
+  it("is out of the address before the app starts, so no return address holds it", async () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+    });
+    const location = {
+      pathname: "/setup",
+      search: "?step=path",
+      hash: "#plan=dexcom",
+    };
+    const history = {
+      state: null,
+      replaceState: vi.fn((_state: unknown, _title: string, address: string) => {
+        location.hash = new URL(address, "https://x.test").hash;
+      }),
+    };
+    vi.stubGlobal("window", { location, history, fetch: vi.fn(), addEventListener: vi.fn() });
+
+    await init();
+
+    expect(history.replaceState).toHaveBeenCalledWith(null, "", "/setup?step=path");
+    expect(location.hash).toBe("");
+    expect([...stored.values()].join()).toContain("dexcom");
   });
 });
 

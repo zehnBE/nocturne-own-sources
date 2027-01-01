@@ -229,8 +229,8 @@ public class MetadataController : ControllerBase
     }
 
     /// <summary>
-    /// Get the body the API posts to the web app's chat dispatch route. Exists so the generated client
-    /// carries <see cref="ChatAlertDispatch"/>, which the chat bot parses.
+    /// Get the bodies the API posts to the web app's chat routes. Exists so the generated client
+    /// carries <see cref="ChatAlertDispatch"/> and <see cref="ChatRelayNoticeDispatch"/>, which the chat bot parses.
     /// </summary>
     [HttpGet("chat-alert-dispatch")]
     [ApiExplorerSettings(IgnoreApi = false)]
@@ -297,8 +297,8 @@ public class MetadataController : ControllerBase
     /// <summary>
     /// Get the notification label keys, in-app notification types and built-in action ids
     /// This endpoint ensures NSwag generates TypeScript enums for NotificationLabel,
-    /// InAppNotificationType and NotificationActionId, which the web app's label map and notification
-    /// components are checked against
+    /// InAppNotificationType, NotificationActionId and RefusedKeyKind, which the web app's label map and
+    /// notification components are checked against
     /// </summary>
     /// <returns>Notification labels metadata</returns>
     [HttpGet("notification-labels")]
@@ -312,6 +312,7 @@ public class MetadataController : ControllerBase
                 AvailableLabels = Enum.GetValues<NotificationLabel>(),
                 Types = Enum.GetValues<InAppNotificationType>(),
                 ActionIds = Enum.GetValues<NotificationActionId>(),
+                RefusedKeyKinds = Enum.GetValues<RefusedKeyKind>(),
                 Description = "Keys the backend files as a notification's title, subtitle or action label, the type of every in-app notification, and the id of every built-in action",
             }
         );
@@ -448,10 +449,12 @@ public class HomeAssistantHubMessagesMetadata
     public string Description { get; set; } = string.Empty;
 }
 
-/// <summary>The body of a chat alert dispatch. The property is null in the response; it exists for its type.</summary>
+/// <summary>The bodies of an alert and a relay notice to the chat bot. Both are null in the response; they exist for their types.</summary>
 public class ChatAlertDispatchMetadata
 {
     public ChatAlertDispatch? Dispatch { get; set; }
+
+    public ChatRelayNoticeDispatch? RelayNotice { get; set; }
 }
 
 /// <summary>
@@ -495,6 +498,11 @@ public class NotificationLabelsMetadata
     /// Array of every key the backend files as a notification's title, subtitle or action label
     /// </summary>
     public NotificationLabel[] AvailableLabels { get; set; } = [];
+
+    /// <summary>
+    /// Every kind of key a notice of refused keys can name
+    /// </summary>
+    public RefusedKeyKind[] RefusedKeyKinds { get; set; } = [];
 
     /// <summary>
     /// Every in-app notification type

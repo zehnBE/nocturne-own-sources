@@ -49,8 +49,8 @@ export const CONNECTORS: Connector[] = [
   { file: "tidepool.jpg", name: "Tidepool", kind: "Cloud" },
   { file: "gluroo.png", name: "Gluroo", kind: "Cloud", aliases: ["Global Connect"] },
   { file: "nightscout.png", name: "Nightscout", kind: "Cloud", aliases: ["NS"] },
-  // Omnipod data arrives through Glooko, twiist, or a looping app; there is no
-  // Insulet account to sign in to.
+  // Omnipod data arrives through Glooko, a looping app or, except for Omnipod 5,
+  // Tidepool; there is no Insulet account to sign in to.
   { file: "omnipod.png", name: "Omnipod", kind: "Pump", aliases: ["Insulet", "DASH", "5"] },
   { file: "myfitnesspal.jpg", name: "MyFitnessPal", kind: "Food", aliases: ["MFP"] },
   { file: "home-assistant.png", name: "Home Assistant", kind: "Smart Home", aliases: ["HA"] },
@@ -61,6 +61,7 @@ export const CONNECTORS: Connector[] = [
   { file: "trio.jpg", name: "Trio", kind: "Looping", aliases: ["iAPS"] },
   { file: "aaps.png", name: "AndroidAPS", kind: "Looping", aliases: ["AAPS", "Android"] },
   { file: "xdrip.jpg", name: "xDrip+", kind: "App", aliases: ["xDrip", "Android"] },
+  { file: "zukka.jpg", name: "Zukka", kind: "App", aliases: ["xDrip4iOS", "iOS"] },
   { file: "spike.png", name: "Spike", kind: "App", aliases: ["iOS"] },
   { file: "juggluco.png", name: "Juggluco", kind: "App" },
   { file: "glucotracker.png", name: "GlucoTracker", kind: "App" },

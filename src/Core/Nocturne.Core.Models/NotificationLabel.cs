@@ -39,6 +39,12 @@ public enum NotificationLabel
     [EnumMember(Value = "key_ring_unencrypted_subtitle"), JsonStringEnumMemberName("key_ring_unencrypted_subtitle")]
     KeyRingUnencryptedSubtitle,
 
+    [EnumMember(Value = "database_disk_low"), JsonStringEnumMemberName("database_disk_low")]
+    DatabaseDiskLow,
+
+    [EnumMember(Value = "database_disk_low_subtitle"), JsonStringEnumMemberName("database_disk_low_subtitle")]
+    DatabaseDiskLowSubtitle,
+
     [EnumMember(Value = "relay_ending"), JsonStringEnumMemberName("relay_ending")]
     RelayEnding,
 
@@ -47,6 +53,9 @@ public enum NotificationLabel
 
     [EnumMember(Value = "relay_restored"), JsonStringEnumMemberName("relay_restored")]
     RelayRestored,
+
+    [EnumMember(Value = "fallback_failed"), JsonStringEnumMemberName("fallback_failed")]
+    FallbackFailed,
 
     [EnumMember(Value = "relay_discord_not_linked"), JsonStringEnumMemberName("relay_discord_not_linked")]
     RelayDiscordNotLinked,
@@ -62,6 +71,12 @@ public enum NotificationLabel
 
     [EnumMember(Value = "mylife_cloud_ending_subtitle"), JsonStringEnumMemberName("mylife_cloud_ending_subtitle")]
     MyLifeCloudEndingSubtitle,
+
+    [EnumMember(Value = "finger_sticks_only"), JsonStringEnumMemberName("finger_sticks_only")]
+    FingerSticksOnly,
+
+    [EnumMember(Value = "finger_sticks_only_subtitle"), JsonStringEnumMemberName("finger_sticks_only_subtitle")]
+    FingerSticksOnlySubtitle,
 
     [EnumMember(Value = "open_alerts"), JsonStringEnumMemberName("open_alerts")]
     OpenAlerts,
@@ -169,11 +184,40 @@ public enum NotificationLabel
     [EnumMember(Value = "rejected_uploads_subtitle"), JsonStringEnumMemberName("rejected_uploads_subtitle")]
     RejectedUploadsSubtitle,
 
+    [EnumMember(Value = "connector_sign_in_needed"), JsonStringEnumMemberName("connector_sign_in_needed")]
+    ConnectorSignInNeeded,
+
+    [EnumMember(Value = "connector_sign_in_needed_subtitle"), JsonStringEnumMemberName("connector_sign_in_needed_subtitle")]
+    ConnectorSignInNeededSubtitle,
+
+    [EnumMember(Value = "doses_unread"), JsonStringEnumMemberName("doses_unread")]
+    DosesUnread,
+
+    [EnumMember(Value = "doses_unread_subtitle"), JsonStringEnumMemberName("doses_unread_subtitle")]
+    DosesUnreadSubtitle,
+
+    [EnumMember(Value = "basal_program_unread"), JsonStringEnumMemberName("basal_program_unread")]
+    BasalProgramUnread,
+
+    [EnumMember(Value = "basal_program_unread_subtitle"), JsonStringEnumMemberName("basal_program_unread_subtitle")]
+    BasalProgramUnreadSubtitle,
+
     [EnumMember(Value = "raw_mmol_profile_values"), JsonStringEnumMemberName("raw_mmol_profile_values")]
     RawMmolProfileValues,
 
     [EnumMember(Value = "raw_mmol_profile_values_subtitle"), JsonStringEnumMemberName("raw_mmol_profile_values_subtitle")]
     RawMmolProfileValuesSubtitle,
+
+    [EnumMember(Value = "key_refused"), JsonStringEnumMemberName("key_refused")]
+    KeyRefused,
+
+    /// <summary>
+    /// The subtitle of the notice of refused keys, which the web app words with
+    /// <see cref="NotificationParameters.RefusedCount"/>, <see cref="NotificationParameters.RefusedKeys"/>,
+    /// <see cref="NotificationParameters.RefusedPausedMember"/> and <see cref="NotificationParameters.RefusedOnlyPausedMembers"/>.
+    /// </summary>
+    [EnumMember(Value = "key_refused_subtitle"), JsonStringEnumMemberName("key_refused_subtitle")]
+    KeyRefusedSubtitle,
 
     [EnumMember(Value = "dismiss"), JsonStringEnumMemberName("dismiss")]
     Dismiss,
@@ -191,6 +235,34 @@ public enum NotificationLabel
 
     [EnumMember(Value = "manage_keys"), JsonStringEnumMemberName("manage_keys")]
     ManageKeys,
+
+    [EnumMember(Value = "api_key_in_records"), JsonStringEnumMemberName("api_key_in_records")]
+    ApiKeyInRecords,
+
+    /// <summary>For an owner who can replace the key, which the web app words with its name.</summary>
+    [EnumMember(Value = "api_key_in_records_subtitle"), JsonStringEnumMemberName("api_key_in_records_subtitle")]
+    ApiKeyInRecordsSubtitle,
+
+    /// <summary>For the key of another member, who alone can replace it. It does not name them: see <see cref="NotificationSubjectNaming"/>.</summary>
+    [EnumMember(Value = "api_key_in_records_member_subtitle"), JsonStringEnumMemberName("api_key_in_records_member_subtitle")]
+    ApiKeyInRecordsMemberSubtitle,
+
+    /// <summary>
+    /// <see cref="ApiKeyInRecordsSubtitle"/> for a key with full access. Only such a key can make API tokens and
+    /// read those of the site, which outlive it, whether an app sends the key as an API secret or as a token.
+    /// </summary>
+    [EnumMember(Value = "api_key_in_records_full_access_subtitle"), JsonStringEnumMemberName("api_key_in_records_full_access_subtitle")]
+    ApiKeyInRecordsFullAccessSubtitle,
+
+    /// <summary><see cref="ApiKeyInRecordsMemberSubtitle"/> for a key with full access.</summary>
+    [EnumMember(Value = "api_key_in_records_member_full_access_subtitle"), JsonStringEnumMemberName("api_key_in_records_member_full_access_subtitle")]
+    ApiKeyInRecordsMemberFullAccessSubtitle,
+
+    [EnumMember(Value = "rotate_api_key"), JsonStringEnumMemberName("rotate_api_key")]
+    RotateApiKey,
+
+    [EnumMember(Value = "rotate_api_key_subtitle"), JsonStringEnumMemberName("rotate_api_key_subtitle")]
+    RotateApiKeySubtitle,
 
     [EnumMember(Value = "membership_approved"), JsonStringEnumMemberName("membership_approved")]
     MembershipApproved,

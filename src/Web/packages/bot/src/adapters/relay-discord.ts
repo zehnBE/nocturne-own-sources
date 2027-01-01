@@ -3,6 +3,7 @@ import type { RelayDiscordSendRequest, RelayDiscordSendResult } from "@nocturne/
 import type {
   AdapterPostableMessage,
   EphemeralMessage,
+  Logger,
   PostEphemeralOptions,
   UserInfo,
   WebhookOptions,
@@ -127,14 +128,20 @@ function sentResponse(result: RelayDiscordSendResult): Response {
 export class RelayDiscordAdapter extends DiscordAdapter {
   private readonly send: RelayDiscordTransport;
 
-  constructor(connection: RelayChatConnection) {
+  constructor(connection: RelayChatConnection & { logger?: Logger }) {
     super({
+      logger: connection.logger,
       // Never sent anywhere: discordFetch below goes to the relay. The base adapter requires one.
       botToken: "relay",
       applicationId: connection.applicationId,
       webhookVerifier: () => false,
     });
     this.send = connection.send;
+  }
+
+  /** The relay alone hears Discord, so no request here is Discord's. */
+  override async handleWebhook(_request: Request, _options?: WebhookOptions): Promise<Response> {
+    return new Response("Discord is received through Nocturne Relay", { status: 401 });
   }
 
   /** Whether `channelId` is a person's direct messages as this adapter names them. */

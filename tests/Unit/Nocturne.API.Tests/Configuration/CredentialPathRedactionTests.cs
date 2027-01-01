@@ -61,8 +61,40 @@ public partial class CredentialPathRedactionTests
     {
         _factory.Services.GetServices<ILoggerProvider>().Should().NotContain(p => p is OpenTelemetryLoggerProvider);
         _factory.Services.GetServices<ILoggerProvider>()
-            .Should().Contain(p => p.GetType().Name == "RequestPathRedactingLoggerProvider");
+            .Should().Contain(p => p.GetType().Name == "CleaningLoggerProvider");
         _otlpFactory.Services.GetServices<ILoggerProvider>().Should().ContainSingle(p => p is OpenTelemetryLoggerProvider);
+    }
+
+    [Fact]
+    public void A_credential_with_a_line_break_in_it_is_redacted_whole_and_stays_on_one_line()
+    {
+        foreach (var (sink, factory) in Sinks)
+        {
+            var guid = Guid.NewGuid().ToString("N");
+            var logger = factory.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Nocturne.Tests.BrokenCredential");
+
+            logger.LogWarning("Broken credential {Path} of {Name}", $"/api/v1/entries?token=a\u0001{guid}", "a\nb");
+
+            var log = factory.Logs.Single(l => l.Message.StartsWith("Broken credential"));
+            log.Message.Should().Be("Broken credential /api/v1/entries?token={token} of a b", "the {0} sink is clean", sink);
+            log.AllText.Should().NotContain(text => text.Contains(guid) || text.Contains('\n'));
+        }
+    }
+
+    [Fact]
+    public void A_share_host_that_the_length_limit_breaks_leaves_no_token()
+    {
+        foreach (var (sink, factory) in Sinks)
+        {
+            var guid = Guid.NewGuid().ToString("N");
+            var start = guid[..8];
+            var logger = factory.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Nocturne.Tests.BrokenHost");
+
+            for (var at = 7940; at < 8000; at += 7)
+                logger.LogWarning("Broken host {Value}", $"/clock/{new string('a', at - 8)} https://{guid}.share.example.com/{new string('b', 9000)}");
+
+            factory.Logs.SelectMany(l => l.AllText).Should().NotContain(text => text.Contains(start), "the {0} sink is redacted", sink);
+        }
     }
 
     [Theory]
@@ -210,7 +242,10 @@ public partial class CredentialPathRedactionTests
     [InlineData("Bad ?find=''&secret=a\"-{0}' sent", "Bad ?find=''&secret={secret}' sent")]
     [InlineData("No answer from https://{0}.share.example.com/api/v1/status: timeout", "No answer from https://{token}.share.example.com/api/v1/status: timeout")]
     [InlineData("Refused '/auth/login?returnUrl=%2Fguest%2F{0}'.", "Refused '/auth/login?returnUrl=%2Fguest%2F%7Bcode%7D'.")]
-    [InlineData("Unknown query ?access_token={0}\nsecond line", "Unknown query ?access_token={access_token}\nsecond line")]
+    [InlineData("[\"?a=1\",true,\"/api/v4/alert-invites/{0}\"]", "[\"?a=1\",true,\"/api/v4/alert-invites/{token}\"]")]
+    [InlineData("[\"?a=1\",7,\"?token={0}\"]", "[\"?a=1\",7,\"?token={token}\"]")]
+    [InlineData("{\"url\":\"/api/v1/entries?a=1\\u0026token={0}\\u0026b=2\"}", "{\"url\":\"/api/v1/entries?a=1\\u0026token={token}\\u0026b=2\"}")]
+    [InlineData("Unknown query ?access_token={0}\nsecond line", "Unknown query ?access_token={access_token} second line")]
     public void ExceptionText_HasItsCredentialsRedacted(string format, string expected)
     {
         foreach (var (sink, factory) in Sinks)
@@ -272,6 +307,75 @@ public partial class CredentialPathRedactionTests
 
         redacted.Should().Be(expected is not null);
         result.Should().Be(expected);
+    }
+
+    /// <summary>
+    /// A query found in a text can run on into the text after it, and a serializer can escape its separators.
+    /// </summary>
+    [Theory]
+    [InlineData("?a=1\\u0026token=secret-1\\u0026b=2", "?a=1\\u0026token={token}\\u0026b=2")]
+    [InlineData("?a=1&amp;token=secret-1&amp;b=2", "?a=1&amp;token={token}&amp;b=2")]
+    [InlineData("?token=secret\\u002B1\\u0026b=2", "?token={token}\\u0026b=2")]
+    [InlineData("?a=1\",true,\"/api/v4/alert-invites/secret-1\"", "?a=1\",true,\"/api/v4/alert-invites/{token}\"")]
+    [InlineData("?a=1\",true,\"/guest/secret-1?token=secret-1\"", "?a=1\",true,\"/guest/{code}?token={token}")]
+    [InlineData("?flag\",true,\"/guest/secret-1\"", "?flag\",true,\"/guest/{code}\"")]
+    [InlineData("?flag?token=secret-1", "?flag?token={token}")]
+    [InlineData("?a=/x\",1,\"https://nightscout.example/guest/secret-1\"", "?a=/x\",1,\"https://nightscout.example/guest/{code}\"")]
+    [InlineData("?a=/guest/secret-1&b=/guest/secret-1", "?a=/guest/{code}&b=/guest/{code}")]
+    [InlineData("?next=/x\",true,\"/guest/secret-1\"", "?next=/x\",true,\"/guest/{code}\"")]
+    [InlineData("?next=/guest/secret-1\",true,\"/guest/secret-1\"", "?next=%2Fguest%2F%7Bcode%7D\",true,\"/guest/{code}\"")]
+    [InlineData("?next=/guest/secret-1\\u0022,\\u0022/guest/secret-1\\u0022", "?next=%2Fguest%2F%7Bcode%7D\\u0022,\\u0022/guest/{code}\\u0022")]
+    [InlineData("?token=secret-1\"secret-2&b=2", "?token={token}&b=2")]
+    [InlineData("?token=secret-1?secret-2&b=2", "?token={token}&b=2")]
+    [InlineData("?a=1?b=/dashboard&c=3/4", null)]
+    [InlineData("?next=x,/guest/secret-1&b=2", "?next=x,/guest/{code}&b=2")]
+    [InlineData("?next=%22?next=%22?token=secret-1", "?next=%22%3Fnext%3D%22%3Ftoken%3D%7Btoken%7D")]
+    [InlineData("?a=https://guest/x", null)]
+    public void A_query_is_searched_past_its_own_end(string query, string? expected)
+    {
+        _factory.Services.GetRequiredService<CredentialPathRedactor>().TryRedact("/api/v1/entries" + query, out var redacted)
+            .Should().Be(expected is not null);
+        redacted.Should().Be(expected is null ? null : "/api/v1/entries" + expected);
+    }
+
+    /// <summary>
+    /// A file path in a text reads as a page path. It stays redacted, as nothing tells it from an address
+    /// behind a host of one word.
+    /// </summary>
+    [Fact]
+    public void A_page_path_after_a_single_word_is_redacted()
+    {
+        foreach (var (sink, factory) in Sinks)
+        {
+            var guid = Guid.NewGuid().ToString("N");
+            var logger = factory.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Nocturne.Tests.WordHost");
+
+            logger.LogWarning("Word host probe: no answer from nocturne-web/clock/" + guid);
+
+            factory.Logs.Single(l => l.Message.StartsWith("Word host probe")).AllText
+                .Should().NotContain(text => text.Contains(guid), "the {0} sink is redacted", sink);
+        }
+    }
+
+    [Theory]
+    [InlineData("&")]
+    [InlineData("?")]
+    [InlineData("?a=")]
+    [InlineData("?next=")]
+    [InlineData("?next=%22")]
+    [InlineData("?next=%2522")]
+    [InlineData("?next=%5Cu0022")]
+    [InlineData("?next=%26")]
+    [InlineData("?next=/x\"")]
+    [InlineData("\\")]
+    [InlineData("\\u0026a=/x")]
+    [InlineData("://")]
+    [InlineData("/")]
+    public async Task A_long_query_costs_one_pass(string part)
+    {
+        var redactor = _factory.Services.GetRequiredService<CredentialPathRedactor>();
+
+        await RelativeCost.OfOnePassAsync(query => redactor.TryRedact(query, out _), part, length: 200_000, start: "?");
     }
 
     /// <summary>
@@ -463,6 +567,7 @@ public partial class CredentialPathRedactionTests
     [InlineData("?returnUrl=%2F%2Fsecret-1.share.example.com%2Fx", "?returnUrl=%2F%2F%7Btoken%7D.share.example.com%2Fx")]
     [InlineData("?code=secret-1&state=secret-1", "?code={code}&state={state}")]
     [InlineData("?user_code=secret-1&claim=secret-1", "?user_code={user_code}&claim={claim}")]
+    [InlineData("?platform=whatsapp&platformUserId=%2B15550001111", "?platform=whatsapp&platformUserId={platformUserId}")]
     [InlineData("?returnUrl=%2Fdashboard%3Fdays%3D7", null)]
     [InlineData("?returnUrl=", null)]
     [InlineData("?returnUrl=%E0", null)]

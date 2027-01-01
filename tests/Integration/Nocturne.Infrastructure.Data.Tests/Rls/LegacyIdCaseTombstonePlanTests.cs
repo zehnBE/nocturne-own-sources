@@ -11,13 +11,13 @@ namespace Nocturne.Infrastructure.Data.Tests.Rls;
 /// statement by uuid, or by the uuid prefix a served id carries, probes
 /// <c>ix_meter_glucose_tenant_legacy_id_deleted</c> by legacy id in every form of
 /// <see cref="LegacyIdCase.LookupForms(string)"/>. The statement by a hashed id can be answered by no index,
-/// so it walks the tenant's entries of that index rather than every tenant's deleted rows.
+/// so it walks the tenant's entries of that index, or of the smaller one that pages the tenant's deleted rows, rather
+/// than every tenant's deleted rows.
 /// <c>meter_glucose</c> carries no sync identifier, so no other arm of the lookup reaches an index of its own. One row in ten is deleted,
 /// scattered through the table and through time as a tenant's deletions are.
 /// </summary>
 [Trait("Category", "Integration")]
-[Collection("RLS completeness")]
-public class LegacyIdCaseTombstonePlanTests(RlsCompletenessFixture fx)
+public class LegacyIdCaseTombstonePlanTests() : MigratedDatabase("legacy_id_case_plan")
 {
     private const int Rows = 22_000;
     private const int OtherTenants = 4;
@@ -58,7 +58,7 @@ public class LegacyIdCaseTombstonePlanTests(RlsCompletenessFixture fx)
 
     private async Task<QueryPlans.LastReaderCapture> AssertFindsAsync(Guid tenant, string id, Guid rowId)
     {
-        await using var conn = await fx.OpenAppConnectionAsync();
+        await using var conn = await OpenAppConnectionAsync();
         await conn.PinTenantAsync(tenant);
         var capture = new QueryPlans.LastReaderCapture();
         await using var ctx = TestContexts.ContextOver(conn, tenant, capture);
@@ -74,23 +74,25 @@ public class LegacyIdCaseTombstonePlanTests(RlsCompletenessFixture fx)
 
     private async Task AssertReadsDeletedIndexAsync(Guid tenant, Npgsql.NpgsqlCommand command, bool byLegacyId)
     {
-        await using var conn = await fx.OpenAppConnectionAsync();
+        await using var conn = await OpenAppConnectionAsync();
         await conn.PinTenantAsync(tenant);
+        string[] indexes = byLegacyId ? [DeletedIndex] : [DeletedIndex, DeletedPageIndex];
 
         foreach (var plan in new[] { await QueryPlans.ExplainAsync(conn, command), await QueryPlans.ExplainGenericAsync(conn, command) })
         {
             plan.Descendants("Node Type").Should().NotContain("Seq Scan", plan.ToString());
             var conditions = PlanNodes(plan)
-                .Where(n => n.TryGetProperty("Index Name", out var name) && name.GetString() == DeletedIndex)
+                .Where(n => n.TryGetProperty("Index Name", out var name) && indexes.Contains(name.GetString()))
                 .Select(n => n.TryGetProperty("Index Cond", out var condition) ? condition.GetString()! : "")
                 .ToList();
-            conditions.Should().NotBeEmpty($"the tenant's deleted rows are read through {DeletedIndex}; plan: {plan}");
+            conditions.Should().NotBeEmpty($"the tenant's deleted rows are read through {string.Join(" or ", indexes)}; plan: {plan}");
             if (byLegacyId)
                 conditions.Should().OnlyContain(c => c.Contains("legacy_id"), $"each legacy id form is probed, not walked; plan: {plan}");
         }
     }
 
     private const string DeletedIndex = "ix_meter_glucose_tenant_legacy_id_deleted";
+    private const string DeletedPageIndex = "ix_meter_glucose_tenant_deleted_at";
 
     private static IEnumerable<JsonElement> PlanNodes(JsonElement element)
     {
@@ -113,10 +115,10 @@ public class LegacyIdCaseTombstonePlanTests(RlsCompletenessFixture fx)
     private async Task<Guid> SeedAsync()
     {
         for (var i = 0; i < OtherTenants; i++)
-            await PlanTestSupport.SeedAsync(fx, Guid.NewGuid(), "meter_glucose", Columns, Values, Rows);
+            await PlanTestSupport.SeedAsync(this, Guid.NewGuid(), "meter_glucose", Columns, Values, Rows);
 
         var tenant = Guid.NewGuid();
-        await PlanTestSupport.SeedAsync(fx, tenant, "meter_glucose", Columns, Values, Rows);
+        await PlanTestSupport.SeedAsync(this, tenant, "meter_glucose", Columns, Values, Rows);
         return tenant;
     }
 
@@ -124,7 +126,7 @@ public class LegacyIdCaseTombstonePlanTests(RlsCompletenessFixture fx)
     public async Task ALetterlessIdIsNotTakenForALowerCaseOne()
     {
         var tenant = await SeedAsync();
-        await using (var conn = await fx.OpenMigratorConnectionAsync())
+        await using (var conn = await OpenMigratorConnectionAsync())
         {
             await conn.PinTenantAsync(tenant);
             await using var insert = conn.CreateCommand();
@@ -143,7 +145,7 @@ public class LegacyIdCaseTombstonePlanTests(RlsCompletenessFixture fx)
     /// </summary>
     private async Task<List<(Guid RowId, string LegacyId)>> DeletedRowsAsync(Guid tenant)
     {
-        await using var conn = await fx.OpenMigratorConnectionAsync();
+        await using var conn = await OpenMigratorConnectionAsync();
         await conn.PinTenantAsync(tenant);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """

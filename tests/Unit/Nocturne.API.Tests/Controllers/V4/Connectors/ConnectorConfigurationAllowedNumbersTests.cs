@@ -1,3 +1,4 @@
+using Nocturne.API.Tests.TestDoubles;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -15,6 +16,7 @@ using Nocturne.Connectors.Dexcom.Configurations;
 using Nocturne.Connectors.Nightscout.Configurations;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
@@ -61,7 +63,10 @@ public class ConnectorConfigurationAllowedNumbersTests : IDisposable
             Mock.Of<ISecretEncryptionService>(),
             Mock.Of<ISignalRBroadcastService>(),
             new TestAuditActor(),
+            Mock.Of<ITenantAccessor>(),
             new ConfigurationBuilder().Build(),
+            FixedOnlySite.Yes,
+            NoPrivateOrigins.Instance,
             Mock.Of<IHostEnvironment>(),
             Enumerable.Empty<IConnectorCacheInvalidator>(),
             TimeProvider.System,
@@ -133,7 +138,7 @@ public class ConnectorConfigurationAllowedNumbersTests : IDisposable
 
         var unchanged = await _controller.SaveConfiguration(
             Nightscout,
-            JsonDocument.Parse("""{"url":"https://other.example","syncIntervalMinutes":15}"""),
+            JsonDocument.Parse("""{"url":"https://other.example","syncIntervalMinutes":15}"""), approvedOrigins: null,
             CancellationToken.None);
         var changed = await SaveAsync(20);
 
@@ -146,7 +151,7 @@ public class ConnectorConfigurationAllowedNumbersTests : IDisposable
     {
         var save = () => _controller.SaveConfiguration(
             Nightscout,
-            JsonDocument.Parse("""{"url":"https://mysite.example","syncIntervalMinutes":"60"}"""),
+            JsonDocument.Parse("""{"url":"https://mysite.example","syncIntervalMinutes":"60"}"""), approvedOrigins: null,
             CancellationToken.None);
 
         await save.Should().NotThrowAsync();
@@ -161,6 +166,6 @@ public class ConnectorConfigurationAllowedNumbersTests : IDisposable
     private Task<ActionResult<ConnectorConfigurationResponse>> SaveAsync(int minutes) =>
         _controller.SaveConfiguration(
             Nightscout,
-            JsonDocument.Parse($$"""{"url":"https://mysite.example","syncIntervalMinutes":{{minutes}}}"""),
+            JsonDocument.Parse($$"""{"url":"https://mysite.example","syncIntervalMinutes":{{minutes}}}"""), approvedOrigins: null,
             CancellationToken.None);
 }

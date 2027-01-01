@@ -9,11 +9,6 @@ internal sealed class AlertRuleEntityConfiguration : IEntityTypeConfiguration<Al
     public void Configure(EntityTypeBuilder<AlertRuleEntity> entity)
     {
         entity
-            .HasIndex(r => r.ManagedBy)
-            .HasDatabaseName("ix_alert_rules_managed_by")
-            .HasFilter("managed_by IS NOT NULL");
-
-        entity
             .Property(r => r.StarterKind)
             .HasConversion<string>();
 
@@ -125,6 +120,29 @@ internal sealed class AlertExcursionEntityConfiguration : IEntityTypeConfigurati
     }
 }
 
+internal sealed class AlertHoldBackEntityConfiguration : IEntityTypeConfiguration<AlertHoldBackEntity>
+{
+    public void Configure(EntityTypeBuilder<AlertHoldBackEntity> entity)
+    {
+        entity.HasOne(e => e.AlertRule)
+            .WithMany()
+            .HasForeignKey(e => e.AlertRuleId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        entity.HasIndex(e => new { e.TenantId, e.StartedAt })
+            .HasDatabaseName("ix_alert_hold_backs_tenant_started_at");
+        entity.HasIndex(e => new { e.AlertRuleId, e.StartedAt })
+            .HasDatabaseName("ix_alert_hold_backs_rule_started_at");
+        entity.HasIndex(e => new { e.AlertRuleId, e.HeldBackById })
+            .IsUnique()
+            .HasFilter("ended_at IS NULL")
+            .HasDatabaseName("ux_alert_hold_backs_open");
+        entity.HasIndex(e => e.TenantId)
+            .HasFilter("ended_at IS NULL")
+            .HasDatabaseName("ix_alert_hold_backs_tenant_open");
+    }
+}
+
 internal sealed class AlertExcursionMuteEntityConfiguration : IEntityTypeConfiguration<AlertExcursionMuteEntity>
 {
     public void Configure(EntityTypeBuilder<AlertExcursionMuteEntity> entity)
@@ -195,6 +213,22 @@ internal sealed class AlertExcursionReceiptEntityConfiguration : IEntityTypeConf
     }
 }
 
+internal sealed class AlertShowingEntityConfiguration : IEntityTypeConfiguration<AlertShowingEntity>
+{
+    public void Configure(EntityTypeBuilder<AlertShowingEntity> entity)
+    {
+        entity.HasOne(e => e.AlertExcursion)
+            .WithMany()
+            .HasForeignKey(e => e.AlertExcursionId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        // Leads with the excursion so it also serves the cascade from alert_excursions.
+        entity.HasIndex(e => new { e.AlertExcursionId, e.ClientDeviceId })
+            .IsUnique()
+            .HasDatabaseName("ux_alert_showings_excursion_device");
+    }
+}
+
 internal sealed class AlertInstanceEntityConfiguration : IEntityTypeConfiguration<AlertInstanceEntity>
 {
     public void Configure(EntityTypeBuilder<AlertInstanceEntity> entity)
@@ -213,10 +247,16 @@ internal sealed class AlertDeliveryEntityConfiguration : IEntityTypeConfiguratio
 {
     public void Configure(EntityTypeBuilder<AlertDeliveryEntity> entity)
     {
-        // Pending delivery sweep
+        // Each alert sweep asks for the pending deliveries and for the recent failed ones.
         entity
-            .HasIndex(e => new { e.Status, e.CreatedAt })
-            .HasDatabaseName("ix_alert_deliveries_status_created_at");
+            .HasIndex(e => new { e.TenantId, e.Status, e.CreatedAt })
+            .HasDatabaseName("ix_alert_deliveries_tenant_status_created_at");
+
+        // Due retries, which every sweep of a tenant asks for
+        entity
+            .HasIndex(e => new { e.TenantId, e.RetryAt })
+            .HasDatabaseName("ix_alert_deliveries_tenant_retry_at")
+            .HasFilter("retry_at IS NOT NULL");
 
         entity.ToTable("alert_deliveries");
         entity.Property(e => e.Payload).HasColumnType("jsonb").HasDefaultValue("{}");
@@ -277,6 +317,17 @@ internal sealed class AlertRuleChannelEntityConfiguration : IEntityTypeConfigura
             .WithMany(r => r.Channels)
             .HasForeignKey(e => e.AlertRuleId)
             .OnDelete(DeleteBehavior.Cascade);
+    }
+}
+
+internal sealed class RelayNoticeDeliveryEntityConfiguration : IEntityTypeConfiguration<RelayNoticeDeliveryEntity>
+{
+    public void Configure(EntityTypeBuilder<RelayNoticeDeliveryEntity> entity)
+    {
+        entity.HasIndex(e => e.TenantId).HasDatabaseName("ix_relay_notice_deliveries_tenant_id");
+        entity.Property(e => e.Status).HasDefaultValue("pending");
+        entity.Property(e => e.Kind).HasConversion(new Converters.EnumMemberValueConverter<Core.Models.Alerts.RelayNoticeKind>());
+        entity.Property(e => e.ChannelType).HasConversion(new Converters.EnumMemberValueConverter<Core.Models.Alerts.ChannelType>());
     }
 }
 

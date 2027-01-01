@@ -15,7 +15,7 @@ namespace Nocturne.API.Tests.Integration;
 /// others are their writer's, whatever is done to the bolus. The bolus here is uploaded by one credential, and the
 /// carbs are stored in its group by the writer each test names.
 /// </summary>
-[Collection(ApiIntegrationShards.Two)]
+[Collection(ApiIntegrationShards.Nine)]
 [Trait("Category", "Integration")]
 public class MealCarbsOwnerIntegrationTests(ApiIntegrationTestFixture fixture, ITestOutputHelper output)
     : ApiIntegrationTestBase(fixture, output)
@@ -500,6 +500,34 @@ public class MealCarbsOwnerIntegrationTests(ApiIntegrationTestFixture fixture, I
         await PostAsync(client, "/api/v1/treatments", Bolus(bolus));
 
         (await GroupCarbsAsync(bolus)).Should().HaveCount(left);
+    }
+
+    /// <summary>Its sender wrote the carbs too, so only the time they are stored at keeps them.</summary>
+    [Theory]
+    [InlineData("v1 post", false)]
+    [InlineData("v1 post", true)]
+    [InlineData("v1 put", false)]
+    [InlineData("v3 post", false)]
+    [InlineData("v3 post", true)]
+    public async Task A_bolus_sent_again_without_an_id_leaves_the_carbs_of_its_meal_at_another_time(string route, bool keyed)
+    {
+        var bolus = await UploadBolusAsync(AuthenticatedClient);
+        await StoreCarbsAsync(bolus, Sender, keyed ? bolus : null);
+        await ExecuteAsync(
+            """UPDATE carb_intakes SET "timestamp" = "timestamp" + interval '10 minutes' WHERE tenant_id = @key""", Fixture.TenantId);
+        var carbs = await ShownCarbsAsync();
+        var again = Bolus(bolus);
+        again.Remove("_id");
+
+        await (route switch
+        {
+            "v1 post" => PostAsync(AuthenticatedClient, "/api/v1/treatments", again),
+            "v1 put" => SendAsync(AuthenticatedClient, HttpMethod.Put, "/api/v1/treatments", again),
+            _ => SendAsync(AuthenticatedClient, HttpMethod.Post, "/api/v3/treatments", again),
+        });
+
+        (await ShownCarbsAsync()).Select(c => (c.Id, c.Carbs, c.Timestamp)).Should().Equal(carbs.Select(c => (c.Id, c.Carbs, c.Timestamp)));
+        (await InsulinAsync()).Should().Equal(2);
     }
 
     [Theory]

@@ -122,8 +122,11 @@ public sealed class ClockFaceDataService(
     public async Task<ClockFaceChart> ReadChartAsync(
         ClockFaceConfig config, IReadOnlySet<string> held, CancellationToken ct)
     {
-        var chartConfigs = Served(config, held).Where(e => e.Type == "chart")
-            .Select(e => (Hours: Offered(e.Hours, ClockElement.OfferedHours, ClockElement.DefaultHours), Config: e.ChartConfig ?? new ClockChartConfig()))
+        var chartConfigs = config.Rows.SelectMany(r => r.Elements).Where(e => e.Type == "chart")
+            .Select(e => (
+                Hours: Offered(e.Hours, ClockElement.OfferedHours, ClockElement.DefaultHours),
+                Config: ClockFaceReadScopes.ServedChart(e.ChartConfig ?? new ClockChartConfig(), held)!))
+            .Where(c => c.Config is not null)
             .ToList();
         if (chartConfigs.Count == 0)
             return new ClockFaceChart();
@@ -262,7 +265,7 @@ public sealed class ClockFaceDataService(
 
         if (any(c => c.ShowBasal))
         {
-            drawn.BasalSeries = read.BasalSeries;
+            drawn.BasalSeries = [.. read.BasalSeries.Select(BasalPointAsDrawn)];
             drawn.DefaultBasalRate = read.DefaultBasalRate;
             drawn.MaxBasalRate = read.MaxBasalRate;
             drawn.LastPumpSyncMills = read.LastPumpSyncMills;
@@ -295,6 +298,27 @@ public sealed class ClockFaceDataService(
 
         return drawn;
     }
+
+    /// <summary>The point without the record of the bolus, which a clock that shows no bolus must not serve.</summary>
+    private static BasalPoint BasalPointAsDrawn(BasalPoint point) => point.Drawn is not { } drawn ? point : new()
+    {
+        Timestamp = point.Timestamp,
+        Rate = point.Rate,
+        ScheduledRate = point.ScheduledRate,
+        ExtendedBolusRate = point.ExtendedBolusRate,
+        IsMomentary = point.IsMomentary,
+        Origin = point.Origin,
+        FillColor = point.FillColor,
+        StrokeColor = point.StrokeColor,
+        Drawn = new()
+        {
+            Rate = drawn.Rate,
+            ExtendedBolusRate = drawn.ExtendedBolusRate,
+            Origin = drawn.Origin,
+            FillColor = drawn.FillColor,
+            StrokeColor = drawn.StrokeColor,
+        },
+    };
 
     /// <summary>The metadata keys the basal track reads a temp basal's rate from.</summary>
     private static readonly string[] TempBasalRateKeys = ["rate", "absolute", "percent"];
@@ -358,7 +382,7 @@ public sealed class ClockFaceDataService(
 
         try
         {
-            var forecast = await predictions.GetPredictionsAsync(profileId: null, asOf: null, ct);
+            var forecast = await predictions.GetPredictionsAsync(cancellationToken: ct);
             await predictions.MarkEstimateAsync(forecast, ct);
             return forecast;
         }

@@ -85,13 +85,14 @@ internal static class UpstreamIdentityJson
     /// </summary>
     public static IReadOnlyList<string> TreatmentWireForms(Treatment treatment)
     {
-        IEnumerable<string?> withoutLegacyId = [treatment.RecordId?.ToString() ?? treatment.Id];
+        var row = treatment.IsNotUnderItsRow ? null : treatment.RecordId;
+        IEnumerable<string?> withoutLegacyId = [row?.ToString() ?? treatment.Id];
         string?[] forms =
         [
             TreatmentWireKey(treatment),
-            treatment.RecordId is { } recordId ? MongoObjectId.FromGuid(recordId) : null,
+            row is { } recordId ? MongoObjectId.FromGuid(recordId) : null,
             .. treatment.LegacyId is { } legacyId ? LegacyIdCase.UpstreamForms(legacyId) : withoutLegacyId,
-            treatment.RecordId?.ToString(),
+            row?.ToString(),
         ];
         return forms.OfType<string>().Where(f => f.Length > 0).Distinct(StringComparer.Ordinal).ToList();
     }
@@ -124,13 +125,14 @@ internal static class UpstreamIdentityJson
     /// read into <see cref="ProcessableDocumentBase.UpstreamIdentifier"/>, where the models would
     /// otherwise drop it as a read-only alias of their id, and one that is not text read as none, since it
     /// names no record. A treatment's insulin is read as
-    /// <see cref="TreatmentWriteBackJson.ReadInsulinAsSent"/> reads it.
+    /// <see cref="TreatmentWriteBackJson.ReadInsulinAsSent"/> reads it, and a food's amounts as
+    /// <see cref="FoodAmounts.ReadUnreadableAsUnstated"/> does.
     /// </summary>
     public static JsonSerializerOptions ReadOptions { get; } = new(JsonDefaults.CaseInsensitive)
     {
         TypeInfoResolver = new DefaultJsonTypeInfoResolver
         {
-            Modifiers = { IgnoredBasePropertyModifier.RemoveIgnoredBaseProperties, ReadIdentifier, TreatmentWriteBackJson.ReadInsulinAsSent },
+            Modifiers = { IgnoredBasePropertyModifier.RemoveIgnoredBaseProperties, ReadIdentifier, TreatmentWriteBackJson.ReadInsulinAsSent, FoodAmounts.ReadUnreadableAsUnstated },
         },
     };
 

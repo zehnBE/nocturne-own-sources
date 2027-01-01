@@ -32,7 +32,9 @@
 </script>
 
 <script lang="ts">
+  import { getRecordZone } from "#lib/hooks/record-zone.svelte.js";
   import { PrintMode } from "#lib/components/charts/print/print-mode.svelte.js";
+  import { notAvailableText } from "#lib/utils/access-text.svelte.js";
   import { cn } from "#lib/utils/index.js";
   import { distinct } from "#lib/utils/collections.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
@@ -50,6 +52,7 @@
     bgLabel,
     bgText,
   } from "#lib/utils/formatting.js";
+  import { measuredMgdl } from "#lib/utils/shown-glucose.svelte.js";
   import { LOG_CATEGORIES } from "#lib/constants/entry-categories.js";
   import DataTableToolbar from "./DataTableToolbar.svelte";
   import DataTablePagination from "./DataTablePagination.svelte";
@@ -58,13 +61,17 @@
 
   interface Props {
     rows: LogRecord[];
+    /** The viewer's access leaves out the records asked for. */
+    withheld?: boolean;
     onDelete?: (row: LogRecord) => void;
     onBulkDelete?: (rows: LogRecord[]) => void;
     /** Opens an entry; an override or a temporary target has no editor. */
     onRowClick?: (row: EntryRecord) => void;
   }
 
-  let { rows, onDelete, onBulkDelete, onRowClick }: Props = $props();
+  let { rows, withheld = false, onDelete, onBulkDelete, onRowClick }: Props = $props();
+
+  const zone = getRecordZone();
 
   // Table state
   let sorting = $state<SortingState>([{ id: "time", desc: true }]);
@@ -131,7 +138,7 @@
 
   function formatMills(mills: number | undefined): string {
     if (!mills) return "\u2014";
-    return formatDateTimeCompact(new Date(mills).toISOString());
+    return formatDateTimeCompact(mills, zone.current);
   }
 
   /** Get the primary value column content for an entry record */
@@ -141,8 +148,10 @@
         return formatUnits(record.data.insulin);
       case "carbs":
         return formatNumber(record.data.carbs, "g");
-      case "bgCheck":
-        return record.data.mgdl != null ? `${bgText(record.data.mgdl)} ${bgLabel()}` : "\u2014";
+      case "bgCheck": {
+        const mgdl = measuredMgdl(record.data.mgdl);
+        return mgdl !== null ? `${bgText(mgdl)} ${bgLabel()}` : "\u2014";
+      }
       case "note":
         return record.data.text
           ? record.data.text.length > 40
@@ -337,12 +346,21 @@
     },
   ];
 
+  // The table memoizes on this array's identity, so it is made once per change of the handlers.
+  const offeredColumns = $derived(
+    columns.filter(
+      (column) => (onBulkDelete || column.id !== "select") && (onDelete || column.id !== "actions")
+    )
+  );
+
   // Create the table
   const table = createSvelteTable({
     get data() {
       return rows;
     },
-    columns,
+    get columns() {
+      return offeredColumns;
+    },
     getRowId: (row) => row.data.id ?? "",
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
@@ -691,7 +709,7 @@
         {:else}
           <Table.Row>
             <Table.Cell variant="muted" colspan={columns.length} class="h-24 text-center">
-              No records found.
+              {withheld ? notAvailableText() : "No records found."}
             </Table.Cell>
           </Table.Row>
         {/each}

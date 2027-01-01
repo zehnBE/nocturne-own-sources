@@ -4,6 +4,7 @@ import { page as browserPage } from "vitest/browser";
 import { error } from "@sveltejs/kit";
 import { page } from "$app/state";
 import { remoteCommand, remoteQuery } from "#lib/test-stubs/remote-resource.js";
+import { markedBy } from "#lib/test-utils/forced-colors.js";
 
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn(),
@@ -220,6 +221,10 @@ describe("invite start page", () => {
     await expect
       .element(browserPage.getByRole("img", { name: "QR code of your site address" }))
       .toBeVisible();
+    // The link of a plan was for the address before this one.
+    await expect
+      .element(browserPage.getByText("open its link again from the guide", { exact: false }))
+      .toBeVisible();
   });
 
   it("makes the account with a passkey, then shows the recovery codes, then the address", async () => {
@@ -429,5 +434,26 @@ describe("invite start page", () => {
 
     await expect.element(browserPage.getByRole("alert").first()).toBeVisible();
     expect(mocks.tenantInviteComplete).not.toHaveBeenCalled();
+  });
+
+  it("marks the current step where the step names are hidden, with forced colors", async () => {
+    const original = [window.innerWidth, window.innerHeight] as const;
+    await browserPage.viewport(414, 1800);
+    try {
+      await render(StartPage);
+      const start = browserPage.getByRole("button", { name: "Start" });
+      await expect.element(start).toBeVisible();
+      const second = document.querySelectorAll<HTMLElement>("ol > li")[1];
+      await expect.element(second).not.toHaveAttribute("aria-current");
+
+      const marked = await markedBy(second.querySelector("span")!, async () => {
+        await start.click();
+        await expect.element(second).toHaveAttribute("aria-current", "step");
+      });
+
+      expect(marked).toBeGreaterThan(0.2);
+    } finally {
+      await browserPage.viewport(...original);
+    }
   });
 });

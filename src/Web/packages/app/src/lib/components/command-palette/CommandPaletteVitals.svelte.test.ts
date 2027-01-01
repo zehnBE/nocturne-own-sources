@@ -7,11 +7,13 @@ const store = vi.hoisted(() => {
   const now = Date.now();
   return {
     currentBG: 123,
-    currentEntry: { mills: now, sgv: 123 },
+    currentEntry: { mills: now, sgv: 123 } as {
+      mills: number;
+      sgv: number;
+      outsideSensorRange?: string;
+    },
     direction: "Flat",
-    lastUpdated: now,
     now,
-    timeSinceReading: "2m ago",
     connectionUnavailable: false,
     glucoseFailed: false,
     glucosePending: false,
@@ -35,7 +37,9 @@ vi.mock("#lib/stores/realtime-store.svelte.js", () => ({
 
 vi.mock("#lib/api/generated/summaries.generated.remote.js", () => ({
   getSummary: () =>
-    remoteQuery(() => ({ current: { mills: store.now, sgv: 123, status: "InRange", delta: 5 } })),
+    remoteQuery(() => ({
+      current: { mills: store.currentEntry.mills, sgv: 123, status: "InRange", delta: 5 },
+    })),
 }));
 
 import CommandPaletteVitals from "./CommandPaletteVitals.svelte";
@@ -43,6 +47,7 @@ import CommandPaletteVitals from "./CommandPaletteVitals.svelte";
 describe("CommandPaletteVitals", () => {
   beforeEach(() => {
     store.currentBG = 123;
+    store.currentEntry = { mills: store.now, sgv: 123 };
     store.connectionUnavailable = false;
     store.glucoseFailed = false;
     store.glucosePending = false;
@@ -50,10 +55,40 @@ describe("CommandPaletteVitals", () => {
   });
 
   it("shows the time since the last reading while connected", async () => {
+    store.currentEntry.mills = store.now - 2 * 60_000;
     await render(CommandPaletteVitals);
 
     await expect.element(page.getByText("123")).toBeVisible();
     await expect.element(page.getByText("2m ago")).toBeVisible();
+  });
+
+  it.each([
+    ["Below", 39, "LOW"],
+    ["Above", 401, "HIGH"],
+  ])(
+    "shows a reading %s the range of the sensor as the word, not the number",
+    async (outsideSensorRange, sgv, word) => {
+      store.currentBG = sgv;
+      store.currentEntry = { mills: store.now, sgv, outsideSensorRange };
+
+      await render(CommandPaletteVitals);
+
+      await expect.element(page.getByText(word, { exact: true })).toBeVisible();
+      expect(page.getByText(String(sgv)).elements()).toHaveLength(0);
+    }
+  );
+
+  it.each([
+    [12, "1"],
+    [13, "0.5"],
+  ])("shows a reading %i minutes old at opacity %s", async (minutes, opacity) => {
+    store.currentEntry.mills = store.now - minutes * 60_000;
+
+    await render(CommandPaletteVitals);
+
+    const value = page.getByText("123");
+    await expect.element(value).toBeVisible();
+    expect(getComputedStyle(value.element().parentElement!).opacity).toBe(opacity);
   });
 
   it.each([
@@ -62,16 +97,12 @@ describe("CommandPaletteVitals", () => {
   ])(
     "shows the arrow and the change of a %s reading only while it is current",
     async (_name, minutes, shown) => {
-      store.lastUpdated = store.now - minutes * 60_000;
-      try {
-        const { container } = await render(CommandPaletteVitals);
+      store.currentEntry.mills = store.now - minutes * 60_000;
+      const { container } = await render(CommandPaletteVitals);
 
-        await expect.element(page.getByText("123")).toBeVisible();
-        expect(container.querySelectorAll("svg")).toHaveLength(shown);
-        expect(page.getByText("+5").elements()).toHaveLength(shown);
-      } finally {
-        store.lastUpdated = store.now;
-      }
+      await expect.element(page.getByText("123")).toBeVisible();
+      expect(container.querySelectorAll("svg")).toHaveLength(shown);
+      expect(page.getByText("+5").elements()).toHaveLength(shown);
     }
   );
 

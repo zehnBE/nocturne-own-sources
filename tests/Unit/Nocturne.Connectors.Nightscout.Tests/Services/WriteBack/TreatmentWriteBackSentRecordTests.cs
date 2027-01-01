@@ -8,6 +8,7 @@ using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Nightscout.Configurations;
 using Nocturne.Connectors.Nightscout.Services.WriteBack;
 using Nocturne.Connectors.Nightscout.Tests.TestSupport;
+using Nocturne.Core.Contracts.Events;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Models;
@@ -34,7 +35,8 @@ public class TreatmentWriteBackSentRecordTests
 
     private int _requests;
 
-    private NightscoutTreatmentWriteBackSink Sink(HttpMessageHandler upstream, string? pulledCopy = null)
+    private NightscoutTreatmentWriteBackSink Sink(
+        HttpMessageHandler upstream, string? pulledCopy = null, Action<Mock<IWriteBackSentRecords>>? configure = null)
     {
         var loader = new Mock<IConnectorConfigurationLoader<NightscoutConnectorConfiguration>>();
         loader.Setup(l => l.LoadForTenantAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new NightscoutConnectorConfiguration
@@ -44,7 +46,7 @@ public class TreatmentWriteBackSentRecordTests
             WriteBackEnabled = true,
             WriteBackBatchSize = 50,
         });
-        var records = new Mock<IWriteBackSentRecords>();
+        var records = SentRecords.Of<IWriteBackSentRecords>();
         records.Setup(r => r.RecordSentAsync(It.IsAny<IReadOnlyList<WriteBackSentRecord>>(), It.IsAny<CancellationToken>()))
             .Callback((IReadOnlyList<WriteBackSentRecord> sent, CancellationToken _) => _recorded.AddRange(sent))
             .Returns(Task.CompletedTask);
@@ -52,7 +54,8 @@ public class TreatmentWriteBackSentRecordTests
             .Callback((IReadOnlyList<WriteBackSentRecord> sending, CancellationToken _) =>
                 _sending.AddRange(sending.Select(r => (r, _requests))))
             .Returns(Task.CompletedTask);
-        records.Setup(r => r.GetPulledCopyLegacyIdAsync(RecordId, It.IsAny<CancellationToken>())).ReturnsAsync(pulledCopy);
+        records.Setup(r => r.GetHeldCopyKeyAsync(RecordId, It.IsAny<CancellationToken>())).ReturnsAsync(pulledCopy);
+        configure?.Invoke(records);
         return new NightscoutTreatmentWriteBackSink(
             new HttpClient(new Counting(this) { InnerHandler = upstream }), loader.Object, new NightscoutCircuitBreaker(TimeProvider.System), Mock.Of<ITenantAccessor>(), records.Object,
             NullLogger<NightscoutTreatmentWriteBackSink>.Instance);
@@ -84,6 +87,139 @@ public class TreatmentWriteBackSentRecordTests
 
         _recorded.Should().ContainSingle().Which.Should().BeEquivalentTo(
             new WriteBackSentRecord(Key, RecordId, [FingerprintOf(upstream.Documents.Single())]));
+    }
+
+    /// <summary>
+    /// Another app's document of the carbs keeps them. One that only stayed after its app took it back is removed by this
+    /// write, so its carbs go with the meal.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CarbsAnotherDocumentHolds_CountOnce(bool stayed)
+    {
+        const string held = "6a1f00000000000000000002";
+        var upstream = new PreBolusSplittingNightscout();
+        upstream.Post(JsonNode.Parse($$"""[{"_id":"{{held}}","eventType":"Carb Correction","created_at":"2026-09-30T10:00:07.000Z","carbs":30}]""")!.AsArray());
+        var meal = Meal(preBolus: null);
+        var carbs = Guid.NewGuid();
+        meal.CarbsRecordId = carbs;
+
+        await Sink(upstream, configure: records =>
+        {
+            records.Setup(r => r.GetHeldCopyKeyAsync(carbs, It.IsAny<CancellationToken>())).ReturnsAsync(held);
+            if (stayed)
+                records.Setup(r => r.GetStayedDocumentsAsync(It.Is<IReadOnlyCollection<Guid>>(rows => rows.Contains(carbs)), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync(new Dictionary<Guid, IReadOnlyList<SentDocument>> { [carbs] = [new SentDocument(held, IsNocturnes: false)] });
+        }).OnUpdatedAsync(meal);
+
+        upstream.Documents.Should().HaveCount(stayed ? 1 : 2);
+        upstream.Documents.Sum(d => (double?)d["carbs"] ?? 0).Should().Be(30);
+        upstream.Documents.Sum(d => (double?)d["insulin"] ?? 0).Should().Be(2);
+    }
+
+    private const string OthersKey = "6a1f00000000000000000002";
+
+    private static PreBolusSplittingNightscout HoldingOthers(string fields)
+    {
+        var upstream = new PreBolusSplittingNightscout();
+        upstream.Post(JsonNode.Parse($$"""[{"_id":"{{OthersKey}}","eventType":"Meal Bolus","created_at":"2026-09-30T10:00:07.000Z",{{fields}}}]""")!.AsArray());
+        return upstream;
+    }
+
+    private static void HasACopy(Mock<IWriteBackSentRecords> records) =>
+        records.Setup(r => r.GetRowsWithLiveCopiesAsync(It.IsAny<IReadOnlyCollection<Guid>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new HashSet<Guid> { RecordId });
+
+    /// <summary>What the document holds of a new meal of 2 U, 30 g and a note, and what goes with it.</summary>
+    [Theory]
+    [InlineData("\"insulin\":2,\"carbs\":30,\"notes\":\"theirs\"", 0, 2, 30)]
+    [InlineData("\"insulin\":2.05,\"carbs\":31,\"notes\":\"theirs\"", 0, 2.05, 31)]
+    [InlineData("\"insulin\":2,\"carbs\":30", 1, 2, 30)]
+    [InlineData("\"insulin\":2", 1, 2, 30)]
+    [InlineData("\"insulin\":1,\"notes\":\"theirs\"", 1, 3, 30)]
+    public async Task ANewMealBesideAPulledCopy_BringsWhatItsDocumentLacks(string there, int sends, double insulin, double carbs)
+    {
+        var upstream = HoldingOthers(there);
+
+        await Sink(upstream, pulledCopy: OthersKey, configure: HasACopy).OnCreatedAsync([Meal(preBolus: null)]);
+
+        _recorded.Should().HaveCount(sends);
+        upstream.Documents.Sum(d => (double?)d["insulin"] ?? 0).Should().Be(insulin);
+        upstream.Documents.Sum(d => (double?)d["carbs"] ?? 0).Should().Be(carbs);
+    }
+
+    /// <summary>The bolus is a copy of the document's, and the carbs are others of the same amount, unless the row is the document's own.</summary>
+    [Theory]
+    [InlineData(false, 60)]
+    [InlineData(true, 30)]
+    public async Task EqualCarbsThatAreNoCopy_GoBesideTheDocumentOfTheBolus(bool isTheDocumentsOwn, double carbs)
+    {
+        var upstream = HoldingOthers("\"insulin\":2,\"carbs\":30,\"notes\":\"theirs\"");
+        var meal = Meal(preBolus: null);
+        var row = Guid.NewGuid();
+        meal.CarbsRecordId = row;
+
+        await Sink(upstream, pulledCopy: OthersKey, configure: records =>
+        {
+            HasACopy(records);
+            if (isTheDocumentsOwn)
+                records.Setup(r => r.GetLiveRowsUnderAsync(OthersKey, It.IsAny<CancellationToken>()))
+                    .ReturnsAsync(new Dictionary<Guid, Type> { [row] = typeof(Nocturne.Core.Models.V4.CarbIntake) });
+        }).OnCreatedAsync([meal]);
+
+        upstream.Documents.Sum(d => (double?)d["carbs"] ?? 0).Should().Be(carbs);
+        upstream.Documents.Sum(d => (double?)d["insulin"] ?? 0).Should().Be(2);
+    }
+
+    /// <summary>Nightscout answers no read of that document, so nothing says that it holds the meal.</summary>
+    [Fact]
+    public async Task ANewMealWhoseDocumentCannotBeRead_IsSent()
+    {
+        var upstream = HoldingOthers("\"insulin\":2,\"carbs\":30");
+
+        await Sink(new FailingReadsOf(OthersKey) { InnerHandler = upstream }, pulledCopy: OthersKey, configure: HasACopy)
+            .OnCreatedAsync([Meal(preBolus: null)]);
+
+        upstream.Documents.Should().HaveCount(2);
+        _recorded.Should().ContainSingle().Which.LegacyId.Should().Be(Key);
+    }
+
+    /// <summary>The carbs have a copy that upstream does not hold, or not as many.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(OthersKey)]
+    public async Task NewCarbsNoDocumentHolds_AreSent(string? pulledCopy)
+    {
+        var upstream = HoldingOthers("\"carbs\":12");
+        var carbs = Meal(preBolus: null);
+        (carbs.Insulin, carbs.EventType) = (null, "Carb Correction");
+
+        await Sink(upstream, pulledCopy, HasACopy).OnCreatedAsync([carbs]);
+
+        upstream.Documents.Sum(d => (double?)d["carbs"] ?? 0).Should().Be(42);
+    }
+
+    /// <summary>A dose without a copy beside one whose document cannot be read, often enough to open the breaker.</summary>
+    [Fact]
+    public async Task DosesWithoutACopy_AreSentBeforeTheLookups()
+    {
+        var upstream = HoldingOthers("\"insulin\":2,\"carbs\":30");
+        var other = Meal(preBolus: null);
+        (other.RecordId, other.LegacyId, other.CreatedAt) = (Guid.NewGuid(), "6a1f00000000000000000003", "2026-09-30T12:00:00.000Z");
+
+        await Sink(new FailingReadsOf(OthersKey) { InnerHandler = upstream }, OthersKey, HasACopy)
+            .OnCreatedAsync([.. Enumerable.Repeat(0, 6).Select(_ => Meal(preBolus: null)), other]);
+
+        upstream.Documents.Should().Contain(d => (string?)d["_id"] == other.LegacyId || (string?)d["identifier"] == other.LegacyId);
+    }
+
+    private sealed class FailingReadsOf(string key) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            request.Method == HttpMethod.Get && request.RequestUri!.Query.Contains(key)
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway))
+                : base.SendAsync(request, cancellationToken);
     }
 
     [Fact]
@@ -167,19 +303,22 @@ public class TreatmentWriteBackSentRecordTests
         _recorded.Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task AnEditOfARecordWhoseGroupHoldsAPulledCopy_IsSentAndKeptUnderThatCopysLegacyId()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnEditOfARecordWhoseGroupHoldsAPulledCopy_IsKeptUnderThatCopysLegacyId_WhileUpstreamHoldsIt(bool isThere)
     {
-        const string pulled = "5f00000000000000000000a1";
-        var upstream = new PreBolusSplittingNightscout();
+        var upstream = isThere ? HoldingOthers("\"insulin\":2") : new PreBolusSplittingNightscout();
         var edited = Meal(preBolus: null);
 
-        await Sink(upstream, pulled).OnUpdatedAsync(edited);
+        await Sink(upstream, OthersKey).OnUpdatedAsync(edited);
 
-        _sending.Should().ContainSingle().Which.Record.LegacyId.Should().Be(pulled);
-        _recorded.Should().ContainSingle().Which.LegacyId.Should().Be(pulled, "the edit went onto the document upstream holds for the group");
+        var key = isThere ? OthersKey : Key;
+        _sending.Should().AllSatisfy(sending => sending.Record.LegacyId.Should().Be(key));
+        _recorded.Should().ContainSingle().Which.LegacyId.Should().Be(key);
         _recorded.Single().RecordId.Should().Be(RecordId);
         edited.LegacyId.Should().Be(Key, "the announced treatment is not changed");
+        upstream.Documents.Should().ContainSingle();
     }
 
     private static string FingerprintOfServed(PreBolusSplittingNightscout upstream) =>

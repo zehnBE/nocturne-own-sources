@@ -18,20 +18,23 @@
   import { indexBy } from "#lib/utils/collections.js";
   import { time } from "#lib/utils/formatting.js";
   import type { ChartDataView } from "@nocturne/charts";
+  import { alertSpans, isEnd, isSilent } from "./replaySpans";
   import { severityVar } from "./severity";
   import { severityLabel } from "./severityLabel.svelte";
   import ReplayChartPlot from "./ReplayChartPlot.svelte";
   import PlaybackStrip from "./PlaybackStrip.svelte";
   import RuleSidebar from "./RuleSidebar.svelte";
-  import { LeafTransitionLog, assignLeafIds } from "./leafEval";
+  import { TruthLog, assignNodeIds } from "./replayTruth";
   import { FactSnapshotLog } from "./factSnapshot";
   import { legendForRules } from "./replaySeries";
-  import { nodeFromApi, ensureCompositeRoot, type ConditionNode } from "./types";
+  import { conditionBody, nodeFromApi, type ConditionNode } from "./types";
 
   interface Props {
     result: AlertReplayResult;
-    /** The rules the replay ran, for the sidebar. */
+    /** The rules the replay ran or left out by a switch, for the sidebar. */
     rules: AlertRuleResponse[];
+    /** Every rule that a condition of `rules` can name, when there are more than `rules`. */
+    namedRules?: AlertRuleResponse[];
     /** Pinned to the top of the sidebar with an "(editing)" marker. */
     editingRuleId?: string;
     /** Stands in for the saved tree of `editingRuleId`, so unsaved rows show in the sidebar. */
@@ -49,6 +52,8 @@
     seriesFromRules?: boolean;
     /** Every rule starts expanded, with no switch to leave it out. */
     fixedRules?: boolean;
+    /** The rules switched off in the sidebar. The replay has to run again without them. */
+    disabledRuleIds?: Set<string>;
     /** The address the chart's time label links to. */
     timeHref?: (time: Date | undefined) => string;
   }
@@ -56,12 +61,14 @@
   let {
     result,
     rules,
+    namedRules = rules,
     editingRuleId,
     editingTree,
     chartEngine,
     onSelectionChange,
     seriesFromRules = false,
     fixedRules = false,
+    disabledRuleIds = $bindable(new Set()),
     timeHref,
   }: Props = $props();
 
@@ -69,11 +76,11 @@
   // the editor rather than the saved version.
   const parsedTrees = $derived(
     rules.flatMap((r) => {
-      const parsed =
-        editingRuleId && r.id === editingRuleId && editingTree
-          ? editingTree
-          : nodeFromApi(r.conditionType, r.conditionParams);
-      return r.id && parsed ? [{ id: r.id, tree: ensureCompositeRoot(parsed) }] : [];
+      const { conditionType, conditionParams } =
+        editingRuleId && r.id === editingRuleId && editingTree ? conditionBody(editingTree) : r;
+      // A copy: nodeFromApi writes into the tree, which can be the editor's own state.
+      const tree = nodeFromApi(conditionType, $state.snapshot(conditionParams));
+      return r.id && tree ? [{ id: r.id, tree }] : [];
     })
   );
   const treeByRule = $derived(
@@ -83,19 +90,18 @@
       (t) => t.tree
     )
   );
-  const leafIdsByRule = $derived(
+  const nodeIdsByRule = $derived(
     indexBy(
       parsedTrees,
       (t) => t.id,
-      (t) => assignLeafIds(t.tree)
+      (t) => assignNodeIds(t.tree)
     )
   );
-  const leafLog = $derived(new LeafTransitionLog(result.leafTransitionsByRule ?? {}));
+  const truthLog = $derived(new TruthLog(result.truthsByRule ?? {}));
   const factLog = $derived(new FactSnapshotLog(result.factTimelines ?? {}));
   const legend = $derived(
     seriesFromRules ? legendForRules(parsedTrees.map((t) => t.tree)) : undefined
   );
-  let disabledRuleIds = $state<Set<string>>(new Set());
 
   const xDomain = $derived.by<[Date, Date] | undefined>(() => {
     if (!result.windowStart || !result.windowEnd) return undefined;
@@ -110,6 +116,8 @@
     switch (ev.kind) {
       case AlertReplayEventKind.AutoResolved:
         return "Resolved";
+      case AlertReplayEventKind.Closed:
+        return "Ended";
       case AlertReplayEventKind.SuppressedByDnd:
         return "DND";
       case AlertReplayEventKind.Superseded:
@@ -231,6 +239,10 @@
     currentTimeMs != null ? markers.filter((m) => m.tMs <= currentTimeMs) : []
   );
 
+  const events = $derived(markers.map((m) => m.ev));
+  const reachedSpans = $derived(currentTimeMs != null ? alertSpans(events, currentTimeMs) : []);
+  const windowSpans = $derived(xDomain ? alertSpans(events, xDomain[1].getTime()) : []);
+
   // The list grows as the playhead passes each event. Once it is taller than its space it
   // follows the newest one, so the event that just happened is always in view.
   let eventList = $state<HTMLDivElement>();
@@ -287,7 +299,12 @@
             }}
             {legend}
             {onSelectionChange}
-            overlay={{ firedMarkers, currentDate, highlightRuleId: editingRuleId }}
+            overlay={{
+              firedMarkers,
+              spans: reachedSpans,
+              currentDate,
+              highlightRuleId: editingRuleId,
+            }}
             tooltip={{ tooltipExtras: replayTooltipExtras, timeHref }}
           />
         {/key}
@@ -306,6 +323,7 @@
           ruleId: m.ev.ruleId ?? undefined,
           kind: m.ev.kind,
         }))}
+        spans={windowSpans}
         windowStartMs={xDomain[0].getTime()}
         windowEndMs={xDomain[1].getTime()}
         onPlayPause={togglePlayback}
@@ -333,14 +351,12 @@
         >
           {#each firedMarkers as m, i (`${m.ev.ruleId ?? "x"}:${m.tMs}:${m.ev.kind ?? ""}:${i}`)}
             {@const dimmed = currentTimeMs != null && m.tMs > currentTimeMs}
-            {@const isResolved = m.ev.kind === AlertReplayEventKind.AutoResolved}
-            {@const isSuppressed =
-              m.ev.kind === AlertReplayEventKind.SuppressedByDnd ||
-              m.ev.kind === AlertReplayEventKind.Superseded}
+            {@const isResolved = isEnd(m.ev.kind)}
+            {@const isSuppressed = isSilent(m.ev.kind)}
             {@const isEditing = !!editingRuleId && m.ev.ruleId === editingRuleId}
             <div
               class="flex items-center gap-3 px-3 py-2 text-sm transition-opacity duration-150 {isEditing
-                ? 'bg-primary/5 font-medium'
+                ? 'bg-primary/5 font-medium system-mark'
                 : ''}"
               class:opacity-40={dimmed}
               class:text-muted-foreground={isSuppressed}
@@ -387,14 +403,14 @@
           {rules}
           {editingRuleId}
           {treeByRule}
-          {leafIdsByRule}
-          {leafLog}
+          {nodeIdsByRule}
+          {truthLog}
           {factLog}
           {currentTimeMs}
           expanded={fixedRules}
           toggleable={!fixedRules}
           bind:disabledRuleIds
-          availableRules={rules
+          availableRules={namedRules
             .filter((r): r is AlertRuleResponse & { id: string } => !!r.id)
             .map((r) => ({ id: r.id, name: r.name ?? "" }))}
         />

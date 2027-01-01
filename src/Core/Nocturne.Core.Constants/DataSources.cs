@@ -107,6 +107,11 @@ public static class DataSources
     public const string XDrip4iOS = "xdrip4ios";
 
     /// <summary>
+    /// Data from Zukka, the App Store build of xDrip4iOS.
+    /// </summary>
+    public const string Zukka = "zukka";
+
+    /// <summary>
     /// Data from Juggluco Android app.
     /// </summary>
     public const string Juggluco = "juggluco";
@@ -158,7 +163,7 @@ public static class DataSources
     public const string NocturneRemoteConnector = "nocturne-remote-connector";
 
     /// <summary>
-    /// Data fetched from Twiist Insight follower API (Omnipod 5 / Tidepool Loop).
+    /// Data of a twiist pump, fetched from the Twiist Insight follower API.
     /// </summary>
     public const string TwiistConnector = "twiist-connector";
 
@@ -273,6 +278,9 @@ public static class DataSources
     // Helper Methods
     // ============================================================================
 
+    /// <summary>The sources <see cref="IsEphemeral"/> names, for a query that cannot call it.</summary>
+    public static readonly IReadOnlyList<string> EphemeralSources = [DemoService, Testing];
+
     /// <summary>
     /// Returns <see langword="true"/> if the data source represents demo/test data that can be safely deleted.
     /// Matches <see cref="DemoService"/> and <see cref="Testing"/>.
@@ -281,7 +289,7 @@ public static class DataSources
     /// <returns><see langword="true"/> if <paramref name="dataSource"/> is ephemeral; otherwise <see langword="false"/>.</returns>
     public static bool IsEphemeral(string? dataSource)
     {
-        return dataSource is DemoService or Testing;
+        return dataSource is not null && EphemeralSources.Contains(dataSource);
     }
 
     /// <summary>
@@ -329,6 +337,13 @@ public static class DataSources
 
     /// <summary>Whether a record with <paramref name="dataSource"/> was pulled from an upstream Nightscout site by the Nightscout connector. Compared with case, unlike <see cref="IsRelay"/>.</summary>
     public static bool IsNightscoutConnector(string? dataSource) => dataSource == NightscoutConnector;
+
+    /// <summary>
+    /// Whether a Nightscout site held a record with <paramref name="dataSource"/> before Nocturne did, because the
+    /// Nightscout connector pulled it or a migration imported it.
+    /// </summary>
+    public static bool IsOfANightscoutSite(string? dataSource) =>
+        IsNightscoutConnector(dataSource) || (dataSource is not null && NamesNoSingleUploader.Contains(dataSource));
 
     /// <summary>Whether <paramref name="dataSource"/> is a relay connector (<see cref="RelayConnectors"/>).</summary>
     public static bool IsRelay(string? dataSource) => dataSource is not null && RelayConnectors.Contains(dataSource);

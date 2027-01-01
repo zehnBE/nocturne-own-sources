@@ -1,3 +1,4 @@
+using Nocturne.API.Tests.TestDoubles;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Moq;
@@ -21,6 +22,7 @@ using Nocturne.Core.Models.Connectors;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data.Services;
+using BolusType = Nocturne.Core.Models.V4.BolusType;
 
 namespace Nocturne.API.Tests.Services.Wrapped;
 
@@ -71,7 +73,7 @@ public class WrappedDataReaderTests
         {
             insulin ??= new InsulinDeliveryReader(
                 Boluses.Object, Mock.Of<ICarbIntakeRepository>(), Mock.Of<ITempBasalRepository>(), Injections.Object,
-                StateSpans.Object, Mock.Of<IPumpSnapshotRepository>(), Profile.Object, Mock.Of<IStatisticsService>(), new CategoryReadContext(),
+                StateSpans.Object, Mock.Of<IPumpSnapshotRepository>(), Profile.Object, ExtendedBolusSchedules.Of(Profile.Object, StateSpans.Object), Mock.Of<IStatisticsService>(), new CategoryReadContext(),
                 new FakeTimeProvider(new DateTimeOffset(To.AddDays(1))));
             return new WrappedDataReader(
                 Glucose.Object, insulin, DeviceEvents.Object, Steps.Object, HeartRate.Object, Sleep.Object,
@@ -277,6 +279,29 @@ public class WrappedDataReaderTests
     }
 
     [Fact]
+    public async Task ABolusStillExtendingAtTheStartOfTheWindowIsRead()
+    {
+        var harness = new Harness();
+        var stillRunning = new Bolus
+        {
+            Timestamp = From - Bolus.MaxExtendedDuration + TimeSpan.FromHours(1),
+            Insulin = 6,
+            Kind = BolusKind.Manual,
+            BolusType = BolusType.Square,
+            Duration = Bolus.MaxExtendedDuration.TotalMinutes,
+        };
+        harness.Boluses.Setup(r => r.GetAsync(
+                It.Is<DateTime?>(from => from <= stillRunning.Timestamp), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), BolusKind.Manual,
+                It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([stillRunning]);
+
+        var sources = await harness.ReadAsync(Scopes(Scope.GlucoseRead, Scope.TreatmentsRead));
+
+        sources.Insulin!.Insulin.ManualBoluses.Should().Equal(stillRunning);
+    }
+
+    [Fact]
     public async Task ALoopStartedDuringTheWindowLeavesTheBasalUnknown()
     {
         var harness = new Harness();
@@ -356,9 +381,7 @@ public class WrappedDataReaderTests
     {
         var harness = new Harness();
         var first = new DateTime(2023, 5, 6, 7, 8, 0, DateTimeKind.Utc);
-        harness.Glucose.Setup(g => g.GetTrustedAsync(
-                null, null, 1, 0, false, It.IsAny<CancellationToken>(), null, GlucoseStreams.Canonical))
-            .ReturnsAsync([new SensorGlucose { Timestamp = first, Mgdl = 100 }]);
+        harness.Glucose.Setup(g => g.GetFirstUsableTimeAsync(It.IsAny<CancellationToken>())).ReturnsAsync(first);
 
         var sources = await harness.ReadAsync(Scopes(Scope.GlucoseRead));
 

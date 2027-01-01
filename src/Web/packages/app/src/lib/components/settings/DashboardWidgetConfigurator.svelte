@@ -18,6 +18,7 @@
     knownTopWidgets,
     type TopWidgetId,
   } from "#lib/components/dashboard/widget-registry.js";
+  import { endsWithCurrentGlucose } from "#lib/components/dashboard/top-widget-ids.js";
   import { WIDGET_ICONS } from "#lib/types/dashboard-widgets.js";
   import GripVertical from "@lucide/svelte/icons/grip-vertical";
   import LayoutGrid from "@lucide/svelte/icons/layout-grid";
@@ -58,6 +59,7 @@
 
   const selectedWidgets = $derived(knownTopWidgets(value));
   const availableWidgets = $derived(offered.filter((w) => !selectedWidgets.includes(w.id)));
+  const joinsChart = $derived(endsWithCurrentGlucose(selectedWidgets));
   const canAddMore = $derived(selectedWidgets.length < maxWidgets);
 
   const drag = new DragReorder<TopWidgetId>(
@@ -106,9 +108,12 @@
         <div class="space-y-2">
           {#each selectedWidgets as widgetId, index (widgetId)}
             {@const Icon = WIDGET_ICONS[widgetId]}
+            {@const name = widgetNames.get(widgetId) ?? widgetId}
             <div
               class="flex items-center gap-2 p-3 rounded-lg border bg-card transition-all
-              {drag.dragOverIndex === index ? 'border-primary bg-accent' : 'border-border'}
+              {drag.dragOverIndex === index
+                ? 'border-primary bg-accent drop-mark'
+                : 'border-border'}
               {drag.draggedIndex === index ? 'opacity-50' : ''}"
               draggable="true"
               ondragstart={(e) => drag.start(e, index)}
@@ -125,10 +130,15 @@
               <Icon class="h-4 w-4 text-muted-foreground" />
               <div class="flex-1 min-w-0">
                 <div class="font-medium text-sm">
-                  {widgetNames.get(widgetId) ?? widgetId}
+                  {name}
                 </div>
               </div>
-              <Button variant="ghost-muted" size="icon-sm" onclick={() => removeWidget(index)}>
+              <Button
+                variant="ghost-muted"
+                size="icon-sm"
+                aria-label="Remove {name}"
+                onclick={() => removeWidget(index)}
+              >
                 <X class="h-4 w-4" />
               </Button>
             </div>
@@ -141,6 +151,11 @@
             </div>
           {/if}
         </div>
+        {#if joinsChart}
+          <p class="text-xs text-muted-foreground">
+            In the last place, Current glucose joins the chart.
+          </p>
+        {/if}
       </div>
 
       <!-- Available widgets to add -->

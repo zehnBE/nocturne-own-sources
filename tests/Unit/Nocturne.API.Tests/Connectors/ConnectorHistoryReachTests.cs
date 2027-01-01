@@ -1,3 +1,5 @@
+using Nocturne.API.Tests.TestDoubles;
+using Nocturne.API.Services;
 using System.Reflection;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
@@ -13,6 +15,7 @@ using Nocturne.Connectors.Core.Extensions;
 using Nocturne.Connectors.Core.Services;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models.Services;
 using Nocturne.Infrastructure.Data;
@@ -126,7 +129,7 @@ public class ConnectorHistoryReachTests
             .DistinctBy(r => r.ConnectorName)];
 
     internal static ConnectorConfigurationService ConfigurationService(
-        NocturneDbContext context, ConnectorConfigurationRepository repository, IConfiguration instance) =>
+        NocturneDbContext context, ConnectorConfigurationRepository repository, IConfiguration instance, bool onlySite = true) =>
         new(
             repository,
             new SubjectRepository(context.AsFactory(), AccountLinkRoutes.Off, time: TimeProvider.System),
@@ -134,27 +137,35 @@ public class ConnectorHistoryReachTests
             Mock.Of<ISecretEncryptionService>(),
             Mock.Of<ISignalRBroadcastService>(),
             new TestAuditActor(),
+            Mock.Of<ITenantAccessor>(),
             instance,
+            new FixedOnlySite(onlySite),
+            NoPrivateOrigins.Instance,
             Mock.Of<IHostEnvironment>(),
             Enumerable.Empty<IConnectorCacheInvalidator>(),
             TimeProvider.System,
             NullLogger<ConnectorConfigurationService>.Instance);
 
-    private static DataSourceService CreateService(
-        NocturneDbContext context, IConnectorConfigurationService? configurations = null) => new(
+    internal static DataSourceService CreateService(
+        NocturneDbContext context, IConnectorConfigurationService? configurations = null,
+        ITherapySettingsRepository? therapySettings = null) => new(
         Mock.Of<ISourceOwnedDataReader>(),
         Mock.Of<ISourceOwnedDataPurge>(),
         Mock.Of<IDemoDataPurge>(),
+        PurgingTreatments.Service,
         Mock.Of<IConnectorConfigurationRepository>(),
         Mock.Of<ISensorGlucoseRepository>(),
         Mock.Of<IMeterGlucoseRepository>(),
         Mock.Of<ICalibrationRepository>(),
+        therapySettings ?? Mock.Of<ITherapySettingsRepository>(),
         Mock.Of<IRemoteControlRegistrationPurge>(),
         new TestAuditActor(),
         configurations ?? Mock.Of<IConnectorConfigurationService>(),
         Nocturne.API.Tests.Infrastructure.ProfileActivationTestDeps.Writer(context),
         [],
         [],
+        new TenantRunGuard(),
+        SettableTenantAccessor.Resolved(),
         TimeProvider.System,
         NullLogger<DataSourceService>.Instance);
 }

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { error } from "@sveltejs/kit";
 import config from "@nocturne/web-test-sources/remote-codegen-config";
-import { parseCode, parseErrorBody } from "#lib/api/error-body.js";
+import { parseCode, parseErrorBody, parseScopes } from "#lib/api/error-body.js";
 import { compileArm } from "#lib/test-utils/compile-arm.js";
 import {
   CODED_READ_SURFACE,
@@ -10,6 +10,7 @@ import {
   describeSubmitError,
   errorIssues,
   errorMessage,
+  errorScopes,
   isSignInRequired,
   PERMISSION_GATED_MUTATION,
   permissionGatedMutationError,
@@ -40,17 +41,18 @@ type ForbidArm = (
   err: unknown,
   error: typeof import("@sveltejs/kit").error,
   parseErrorBody: typeof import("#lib/api/error-body.js").parseErrorBody,
-  parseCode: typeof import("#lib/api/error-body.js").parseCode
+  parseCode: typeof import("#lib/api/error-body.js").parseCode,
+  parseScopes: typeof import("#lib/api/error-body.js").parseScopes
 ) => never;
 
 const forbid = await compileArm<ForbidArm>(
-  "err, error, parseErrorBody, parseCode",
+  "err, error, parseErrorBody, parseCode, parseScopes",
   config.errorHandling.on403
 );
 
 async function crossThe403Arm(thrown: unknown): Promise<unknown> {
   try {
-    forbid(thrown, error, parseErrorBody, parseCode);
+    forbid(thrown, error, parseErrorBody, parseCode, parseScopes);
   } catch (crossed) {
     return crossed;
   }
@@ -142,6 +144,10 @@ describe("errorIssues", () => {
 
 describe("describeSubmitError", () => {
   it.each([
+    [400, "Bad Request"],
+    [400, "Request rejected"],
+    [409, "Conflict"],
+    [409, "Request rejected"],
     [405, "Method Not Allowed"],
     [408, "Request Timeout"],
     [410, "Gone"],
@@ -151,8 +157,13 @@ describe("describeSubmitError", () => {
     [422, "Unprocessable Entity"],
     [410, "Request failed (410)"],
   ])("answers a %i that says only %j with the caller's sentence", (status, message) => {
-    expect(describeSubmitError(httpError(status, message), "The clock face is not saved.")).toBe(
+    const rejection = httpError(status, message);
+
+    expect(describeSubmitError(rejection, "The clock face is not saved.")).toBe(
       "The clock face is not saved."
+    );
+    expect(remoteErrorMessage(rejection, "The clock face did not load.")).toBe(
+      "The clock face did not load."
     );
   });
 
@@ -160,6 +171,9 @@ describe("describeSubmitError", () => {
     "Gone: this share link has ended.",
     "This share link is gone",
     "Glooko: request failed (410)",
+    "Bad request: the end is before the start.",
+    "This name is in conflict with another role.",
+    "Request rejected: the upload is too old.",
   ])("shows %j, a reason the server wrote around a status phrase", (reason) => {
     expect(describeSubmitError(httpError(410, reason), "The link is not saved.")).toBe(reason);
   });
@@ -374,6 +388,10 @@ describe("a missing_scope refusal", () => {
     expect(shown).not.toContain("tenant.settings");
   });
 
+  it("carries the scopes to the page, which can name the permission by its label", async () => {
+    expect(errorScopes(await crossThe403Arm(scopeRefusal))).toEqual(["tenant.settings"]);
+  });
+
   it("reads the same when the refusal reached NSwag unparsed", async () => {
     const crossed = await crossThe403Arm(
       nswagApiException(403, UNDECLARED_STATUS_MESSAGE, JSON.stringify(scopeRefusal))
@@ -559,6 +577,18 @@ describe("a mutation whose fallback names the permission its page is gated on", 
     expect(describe_({ status: 500, body: { message: "npgsql: connection reset" } })).not.toContain(
       "npgsql"
     );
+  });
+
+  it.each([
+    [400, "Bad Request"],
+    [409, "Conflict"],
+    [410, "Request failed (410)"],
+  ])("does not blame the permission for a %i that says only %j", (status, message) => {
+    expect(describe_({ status, body: { message } })).toBe(genericSubmitError());
+  });
+
+  it("names the permission for a caller who is not signed in", () => {
+    expect(describe_({ status: 401, body: { message: "Unauthorized" } })).toBe(NEEDS_ALERTS);
   });
 
   it("does not blame the permission for a request that never got an answer", () => {

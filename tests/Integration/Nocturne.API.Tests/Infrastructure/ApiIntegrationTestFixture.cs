@@ -1,7 +1,6 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.Sockets;
-using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -14,6 +13,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Nocturne.API.Controllers.V4.DevOnly;
 using Nocturne.API.Multitenancy;
+using Nocturne.API.Services.AppPush;
 using Nocturne.API.Services.Auth;
 using Nocturne.API.Services.Caching;
 using Nocturne.API.Services.BackgroundServices;
@@ -76,6 +76,26 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         public bool IsConfigured => Configured ?? Delivery?.IsConfigured ?? false;
     }
 
+    /// <summary>The push sender the API runs with. It keeps what it is given, and is off unless a test turns it on.</summary>
+    public sealed class ControllableAppPushSender : IAppPushSender
+    {
+        public bool CanSend { get; set; }
+
+        public DateTimeOffset? HeldUntil(string environment) => null;
+
+        public ConcurrentQueue<AppPush> Sent { get; } = new();
+
+        /// <summary>What each push waits for, or null for none.</summary>
+        public Task? Answering { get; set; }
+
+        public async Task<AppPushResult> SendAsync(AppPush push, CancellationToken ct)
+        {
+            Sent.Enqueue(push);
+            await (Answering ?? Task.CompletedTask).WaitAsync(ct);
+            return new AppPushResult(AppPushOutcome.Sent);
+        }
+    }
+
     /// <summary>The instance key the API runs with.</summary>
     public const string InstanceKey = "test-secret-for-integration-tests";
 
@@ -90,10 +110,13 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
 
     private WebApplicationFactory<Nocturne.API.Program>? _factory;
     private TestDatabase? _database;
+    private LoopbackPort? _port;
 
     public ControllableDemoModeService DemoModeService { get; } = new();
 
     public ControllableAccountLinkRoute LinkRoute { get; } = new();
+
+    public ControllableAppPushSender PushSender { get; } = new();
 
     /// <summary>
     /// The clock the API issues and validates JWTs on, and nothing else. A test shifts it to age a
@@ -145,7 +168,7 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
             handler = new SecureCookieHandler(cookies.CookieContainer, CookieOrigin) { InnerHandler = cookies };
         }
 
-        var client = new HttpClient(handler) { BaseAddress = new Uri(ApiBaseUrl) };
+        var client = new HttpClient(AwaitingSends(handler)) { BaseAddress = new Uri(ApiBaseUrl) };
         client.DefaultRequestHeaders.Host = TenantHost;
         PresentNewClientAddress(client);
         return client;
@@ -190,10 +213,12 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
             throw new ArgumentException($"Only {ServiceNames.NocturneApi} runs in this fixture, not {resourceName}.", nameof(resourceName));
         }
 
-        var client = new HttpClient { BaseAddress = new Uri(ApiBaseUrl) };
+        var client = new HttpClient(AwaitingSends(new HttpClientHandler())) { BaseAddress = new Uri(ApiBaseUrl) };
         PresentNewClientAddress(client);
         return client;
     }
+
+    private UpstreamSendsHandler AwaitingSends(HttpMessageHandler handler) => new(() => TenantId) { InnerHandler = handler };
 
     private int _clientAddressCount;
 
@@ -214,9 +239,6 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         client.DefaultRequestHeaders.Add(ServiceNames.Headers.ClientIpSignature, ClientAddressSignature.Of(address, InstanceKey));
     }
 
-    /// <summary>How many ports <see cref="InitializeAsync"/> tries before it gives up.</summary>
-    private const int StartAttempts = 5;
-
     /// <summary>
     /// The app pool's ceiling per host. Every API and parity shard runs a host against the one
     /// <see cref="SharedPostgres"/> server, whose <c>max_connections</c> the default of 100 per host
@@ -229,26 +251,12 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         _database = await SharedPostgres.CreateMigratedDatabaseAsync("api_integration");
 
         // The port is chosen before the host is built, since BASE_DOMAIN and the CORS origins the API
-        // reads at startup carry it, so Kestrel cannot bind port 0. The probe releases the port before
-        // Kestrel binds it, and another host or a container can take it in between.
-        for (var attempt = 1; _factory is null; attempt++)
-        {
-            var port = FreeLoopbackPort();
-            var factory = CreateFactory(_database, port);
-            try
-            {
-                factory.StartServer();
-            }
-            catch (IOException ex) when (ex.InnerException is AddressInUseException && attempt < StartAttempts)
-            {
-                await factory.DisposeAsync();
-                continue;
-            }
-
-            _factory = factory;
-            ApiBaseUrl = $"http://localhost:{port}";
-            TenantHost = $"{TenantSlug}.localhost:{port}";
-        }
+        // reads at startup carry it, so Kestrel cannot bind port 0.
+        _port = LoopbackPort.Reserve();
+        _factory = CreateFactory(_database, _port);
+        _factory.StartServer();
+        ApiBaseUrl = $"http://localhost:{_port.Number}";
+        TenantHost = $"{TenantSlug}.localhost:{_port.Number}";
 
         using var apex = CreateApexClient();
         using var probe = await apex.GetAsync("/alive");
@@ -295,6 +303,8 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         {
             await _factory.DisposeAsync();
         }
+
+        _port?.Dispose();
     }
 
     /// <summary>
@@ -325,7 +335,7 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
     }
 
     /// <summary>
-    /// Truncates the data tables and removes every tenant but the seeded one, for a clean slate
+    /// Empties the data tables and removes every tenant but the seeded one, for a clean slate
     /// between tests, then restores the <see cref="ApiSecret"/> grant.
     /// </summary>
     public async Task CleanupDatabaseAsync()
@@ -339,28 +349,7 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         await using var conn = new NpgsqlConnection(database.SuperuserConnectionString);
         await conn.OpenAsync();
 
-        // Refuse a stale list outright: a table dropped from the schema otherwise fails every
-        // test with the same error, far from its cause.
-        await using (var check = conn.CreateCommand())
-        {
-            check.CommandText = "SELECT t FROM unnest(@tables) AS t WHERE to_regclass('public.' || t) IS NULL";
-            check.Parameters.AddWithValue("tables", DataTables);
-            var missing = new List<string>();
-            await using (var reader = await check.ExecuteReaderAsync())
-            {
-                while (await reader.ReadAsync())
-                    missing.Add(reader.GetString(0));
-            }
-
-            if (missing.Count > 0)
-                throw new InvalidOperationException($"{nameof(DataTables)} names tables the schema no longer has: {string.Join(", ", missing)}");
-        }
-
-        await using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = $"TRUNCATE TABLE {string.Join(", ", DataTables)} CASCADE";
-            await cmd.ExecuteNonQueryAsync();
-        }
+        await TableCleanup.EmptyAsync(conn, DataTables);
 
         await conn.ExecuteAsync("DELETE FROM tenants WHERE id <> @id", ("id", TenantId));
 
@@ -421,10 +410,12 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         "alert_condition_timers",
         "alert_condition_not_true",
         "alert_tracker_state",
+        "alert_hold_backs",
         "alert_evaluated_readings",
         "alert_rules",
         "dnd_windows",
         "tenant_alert_settings",
+        "relay_notice_deliveries",
         "tracker_instances",
         "tracker_presets",
         "tracker_definitions",
@@ -434,6 +425,7 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         "ui_settings",
         "myfitnesspal_matching_settings",
         "exercise_adjustment_settings",
+        "site_rotation_settings",
         "glucose_processing_settings",
         "sample_data_timelines",
         "foods",
@@ -451,10 +443,12 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         "aid_configurations",
         "notes",
         "rejected_uploads",
+        "connector_unread_records",
         "report_specs",
         "goal_events",
         "goals",
         "device_events",
+        "system_events",
         "state_spans",
         "profile_activations",
         "linked_records",
@@ -478,6 +472,7 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         // The insulins a test sets give a later test's insulin on board an action time it never set.
         "patient_insulins",
         "patient_records",
+        "timezone_timeline",
         // The records the legacy activity endpoint decomposes into, besides state_spans.
         "heart_rates",
         "step_counts",
@@ -509,7 +504,7 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
         "auth_audit_log",
     ];
 
-    private WebApplicationFactory<Nocturne.API.Program> CreateFactory(TestDatabase database, int port)
+    private WebApplicationFactory<Nocturne.API.Program> CreateFactory(TestDatabase database, LoopbackPort port)
     {
         var factory = new ApiFactory().WithWebHostBuilder(builder =>
         {
@@ -518,11 +513,13 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
             builder.UseSetting($"ConnectionStrings:{ServiceNames.PostgreSql}-migrator", database.MigratorConnectionString);
             builder.UseSetting($"{PostgreSqlConfiguration.SectionName}:{nameof(PostgreSqlConfiguration.MaxPoolSize)}", MaxPoolSize.ToString());
             builder.UseSetting("INSTANCE_KEY", InstanceKey);
-            builder.UseSetting("BASE_DOMAIN", $"localhost:{port}");
+            builder.UseSetting("BASE_DOMAIN", $"localhost:{port.Number}");
             builder.UseSetting("DemoService:Enabled", "false");
             builder.ConfigureTestServices(services =>
             {
+                port.HandOver(services);
                 services.AddSingleton<IDemoModeService>(DemoModeService);
+                services.AddSingleton<IAppPushSender>(PushSender);
                 services.Replace(ServiceDescriptor.Singleton<IAccountLinkRoute>(sp =>
                 {
                     LinkRoute.Delivery = sp.GetRequiredService<IAccountLinkDelivery>();
@@ -541,27 +538,20 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
                 AlertEvaluations.Install(services);
             });
         });
-        factory.UseKestrel(options => options.ListenLocalhost(port));
+        factory.UseKestrel(port.ListenOn);
         return factory;
     }
 
     /// <summary>
-    /// Takes <see cref="JobScheduler"/> out of a test host. A test that needs a job runs it itself.
+    /// Takes <see cref="JobScheduler"/> out of a test host, whose alert sweep would write into whichever test
+    /// runs. A test that needs a job runs it itself.
     /// </summary>
-    /// <remarks>
-    /// The cleanup's TRUNCATE takes its locks one table at a time while the scheduler's alert sweep
-    /// writes, and no order of the table list is safe from both of the sweep's orders. Its transition
-    /// (<see cref="Nocturne.API.Services.Alerts.ExcursionTransitionWriter"/>) reads a rule, then its
-    /// tracker state, then its timers and excursion: parent before child. Its lone insert of an alert
-    /// instance or delivery locks the child, then the parent in the foreign key check.
-    /// </remarks>
     internal static void RemoveJobScheduler(IServiceCollection services) =>
         services.Remove(services.Single(d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(JobScheduler)));
 
     /// <summary>
     /// Takes <see cref="SampleDataLiveFeedService"/> out of a test host. Once a minute it writes the record tables for
-    /// every seeded demo person, so its writes would race the cleanup's TRUNCATE as the scheduler's did
-    /// (<see cref="RemoveJobScheduler"/>). No integration test needs it.
+    /// every seeded demo person, whichever test runs. No integration test needs it.
     /// </summary>
     internal static void RemoveSampleDataLiveFeed(IServiceCollection services) =>
         services.Remove(services.Single(d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(SampleDataLiveFeedService)));
@@ -572,11 +562,4 @@ public class ApiIntegrationTestFixture : IAsyncLifetime
     /// </summary>
     internal static void RemoveConnectorRealtime(IServiceCollection services) =>
         services.Remove(services.Single(d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(ConnectorRealtimeSupervisor)));
-
-    private static int FreeLoopbackPort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 }

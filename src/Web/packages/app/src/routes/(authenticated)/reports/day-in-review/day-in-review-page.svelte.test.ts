@@ -4,16 +4,24 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page as pageState } from "$app/state";
 import { remoteCommand, remoteQuery } from "#lib/test-stubs/remote-resource.js";
 
-const asked = vi.hoisted(() => ({ days: [] as string[], excluded: [] as object[] }));
+const asked = vi.hoisted(() => ({
+  days: [] as string[],
+  excluded: [] as object[],
+  delivery: undefined as object | undefined,
+  boluses: [] as object[],
+  snapshots: [] as object[],
+}));
 vi.mock("./data.remote", () => ({
   getDayInReviewData: (date: string) => {
     asked.days.push(date);
     return remoteQuery(() => ({
       date,
+      timeZone: "Pacific/Kiritimati",
       entries: [],
-      boluses: [{ id: "b1", mills: Date.UTC(2026, 2, 15, 10, 15), insulin: 4 }],
+      boluses: asked.boluses,
       carbIntakes: [],
-      apsSnapshots: [],
+      apsSnapshots: asked.snapshots,
+      insulinDelivery: asked.delivery,
     }));
   },
 }));
@@ -26,21 +34,30 @@ vi.mock("#lib/api/generated/statistics.generated.remote.js", () => ({
 vi.mock("#lib/api/chart-data.remote.js", () => ({ getChartData: () => remoteQuery(() => null) }));
 vi.mock("#lib/components/dashboard/glucose-chart/index.js", () => ({ GlucoseChartCard: () => {} }));
 vi.mock("#lib/components/reports/RetrospectiveTimeScrubber.svelte", () => ({ default: () => {} }));
-const dialog = vi.hoisted(() => ({ props: undefined as Record<string, unknown> | undefined }));
-vi.mock("#lib/components/treatments/TreatmentEditDialog.svelte", () => ({
-  default: (_anchor: unknown, props: Record<string, unknown>) => {
-    dialog.props = props;
-  },
+const dialog = vi.hoisted(() => ({
+  props: undefined as Record<string, unknown> | undefined,
+  zone: undefined as { readonly current: string | undefined } | undefined,
 }));
+vi.mock("#lib/components/treatments/TreatmentEditDialog.svelte", async () => {
+  const { getRecordZone } = await import("#lib/hooks/record-zone.svelte.js");
+  return {
+    default: (_anchor: unknown, props: Record<string, unknown>) => {
+      dialog.props = props;
+      dialog.zone = getRecordZone();
+    },
+  };
+});
 const updateEntry = vi.hoisted(() => vi.fn());
 vi.mock("../treatments/data.remote", () => ({
   updateEntry: remoteCommand((input: unknown) => updateEntry(input)),
   createEntry: remoteCommand(vi.fn()),
 }));
+const goto = vi.hoisted(() => vi.fn(async (_url: string, _options?: unknown) => {}));
 const refreshAll = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("$app/navigation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("$app/navigation")>()),
   refreshAll,
+  goto,
 }));
 const toasts = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock("svelte-sonner", () => ({ toast: toasts }));
@@ -48,6 +65,8 @@ vi.mock("svelte-sonner", () => ({ toast: toasts }));
 import DayInReview from "./+page.svelte";
 
 beforeEach(() => {
+  asked.delivery = undefined;
+  asked.boluses = [{ id: "b1", mills: Date.UTC(2026, 2, 15, 10, 15), insulin: 4 }];
   vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 2, 15, 10, 30) });
   pageState.url = new URL("http://localhost/reports/day-in-review") as typeof pageState.url;
   pageState.data = {
@@ -57,6 +76,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  asked.snapshots = [];
   pageState.data = {};
 });
 
@@ -68,6 +88,37 @@ it("opens on the patient's day and says what its figures leave out", async () =>
   expect(asked.excluded).toEqual([
     { startDate: "2026-03-15T10:00:00.000Z", endDate: "2026-03-16T10:00:00.000Z" },
   ]);
+});
+
+it("names the buttons that change the day", async () => {
+  await render(DayInReview, {});
+
+  await page.getByRole("button", { name: "Previous day" }).click();
+  expect(goto.mock.lastCall?.[0]).toBe("/reports/day-in-review?date=2026-03-15");
+  await page.getByRole("button", { name: "Next day" }).click();
+  expect(goto.mock.lastCall?.[0]).toBe("/reports/day-in-review?date=2026-03-17");
+});
+
+it("says that nothing was recorded on a day with no insulin and no carbs, not 0", async () => {
+  asked.delivery = { totalInsulin: 0, manualBolusCount: 0, nothingRecorded: true };
+  await render(DayInReview, {});
+
+  await expect
+    .element(page.getByText("No insulin and no carbs were recorded on this day."))
+    .toBeVisible();
+  await expect.element(page.getByText("Total carbs")).not.toBeInTheDocument();
+});
+
+it("shows the times of the treatments and of the loop's decision on the patient's clock", async () => {
+  asked.boluses = [{ id: "b1", mills: Date.UTC(2026, 2, 15, 10, 30), insulin: 2 }];
+  asked.snapshots = [{ mills: Date.UTC(2026, 2, 15, 10, 45) }];
+  await render(DayInReview, {});
+
+  const row = page.getByRole("row").filter({ hasText: "2.00U" });
+  await expect.element(row.getByRole("cell").first()).toMatchTextContent(/^\s*(0?0|12):30/);
+  await expect.element(page.getByText(/decision at (0?0|12):45/)).toBeVisible();
+  await row.getByRole("button", { name: "Edit treatment" }).click();
+  await expect.poll(() => dialog.zone?.current).toBe("Pacific/Kiritimati");
 });
 
 it("stores a change made in the dialog, and keeps the dialog open when that fails", async () => {

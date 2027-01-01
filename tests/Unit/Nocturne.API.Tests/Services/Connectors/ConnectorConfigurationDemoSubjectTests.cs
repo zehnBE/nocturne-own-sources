@@ -1,3 +1,4 @@
+using Nocturne.API.Tests.TestDoubles;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -10,6 +11,7 @@ using Nocturne.API.Services.Realtime;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -68,7 +70,10 @@ public class ConnectorConfigurationDemoSubjectTests : IDisposable
             encryption.Object,
             Mock.Of<ISignalRBroadcastService>(),
             _auditContext,
+            Mock.Of<ITenantAccessor>(),
             new ConfigurationBuilder().Build(),
+            FixedOnlySite.Yes,
+            NoPrivateOrigins.Instance,
             Mock.Of<IHostEnvironment>(),
             Enumerable.Empty<IConnectorCacheInvalidator>(),
             TimeProvider.System,
@@ -149,21 +154,29 @@ public class ConnectorConfigurationDemoSubjectTests : IDisposable
         {
             (nameof(IConnectorConfigurationService.SaveConfigurationAsync),
                 () => _service.SaveConfigurationAsync(ConnectorName, CareLinkAccount("a@b.c", "AU"))),
+            (nameof(IConnectorConfigurationService.SaveConfigurationUnchangedAsync),
+                () => _service.SaveConfigurationUnchangedAsync(ConnectorName, CareLinkAccount("a@b.c", "AU"), read: null, modifiedBy: null, carried: null, approvedOrigins: null, default)),
+            (nameof(IConnectorConfigurationService.SaveConfigurationWithSecretsAsync),
+                () => _service.SaveConfigurationWithSecretsAsync(ConnectorName, CareLinkAccount("a@b.c", "AU"),
+                    new Dictionary<string, string> { ["T"] = "v" }, modifiedBy: null)),
             (nameof(IConnectorConfigurationService.SaveSecretsAsync),
                 async () => await _service.SaveSecretsAsync(ConnectorName, new Dictionary<string, string> { ["T"] = "v" }, modifiedBy: null, saver: null)),
             (nameof(IConnectorConfigurationService.SaveRuntimeSecretsAsync),
-                () => _service.SaveRuntimeSecretsAsync(ConnectorName, new Dictionary<string, string> { ["T"] = "v" })),
+                () => _service.SaveRuntimeSecretsAsync(ConnectorName, new Dictionary<string, string>(), new Dictionary<string, string> { ["T"] = "v" })),
             (nameof(IConnectorConfigurationService.SetActiveAsync),
                 () => _service.SetActiveAsync(ConnectorName, true)),
             (nameof(IConnectorConfigurationService.DeleteConfigurationAsync),
                 () => _service.DeleteConfigurationAsync(ConnectorName)),
+            (nameof(IConnectorConfigurationService.AcceptOtherPersonAsync),
+                () => _service.AcceptOtherPersonAsync(ConnectorName, "patient-2")),
         };
 
         var writeMethodCount = typeof(IConnectorConfigurationService)
             .GetMethods()
             .Count(m => m.Name.StartsWith("Save", StringComparison.Ordinal)
                         || m.Name.StartsWith("Set", StringComparison.Ordinal)
-                        || m.Name.StartsWith("Delete", StringComparison.Ordinal));
+                        || m.Name.StartsWith("Delete", StringComparison.Ordinal)
+                        || m.Name.StartsWith("Accept", StringComparison.Ordinal));
 
         writes.Should().HaveCount(writeMethodCount,
             "a write method was added to IConnectorConfigurationService without being guarded here");

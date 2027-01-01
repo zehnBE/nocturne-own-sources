@@ -147,7 +147,7 @@ public class PreBolusWriteBackPullBackTests : IDisposable
             loader.Object,
             new NightscoutCircuitBreaker(new FakeTimeProvider()),
             Mock.Of<ITenantAccessor>(),
-            Mock.Of<IWriteBackSentRecords>(),
+            new NothingSentRecords(),
             NullLogger<NightscoutTreatmentWriteBackSink>.Instance);
 
         if (edited)

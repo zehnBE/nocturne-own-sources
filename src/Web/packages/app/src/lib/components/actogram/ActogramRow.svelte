@@ -13,6 +13,7 @@
     withRunBreaks,
     type ChartThresholds,
   } from "@nocturne/charts/core";
+  import { reportTimeZone } from "#lib/reports/report-day.js";
   import { time } from "#lib/utils/formatting.js";
   import { shownGlucoseWithUnit } from "#lib/utils/shown-glucose.svelte.js";
   import { dashClass } from "@nocturne/charts/core";
@@ -32,6 +33,7 @@
     resolveTargetRange,
     formatActogramDay,
   } from "./actogram";
+  import { plural } from "#lib/utils/plural.js";
 
   interface Props {
     day: ActogramDay;
@@ -73,7 +75,7 @@
 
 <div class="h-(--row-h)" style:--row-h="{height}px">
   <ChartSummary
-    text={`${formatActogramDay(day)}: ${data.length} marks and ${bgData.length} glucose readings.`}
+    text={`${formatActogramDay(day)}: ${plural(data.length, ["# mark", "# marks"])} and ${plural(bgData.length, ["# glucose reading", "# glucose readings"])}.`}
   />
   <Chart
     data={bgChartData}
@@ -216,7 +218,7 @@
           {#if d}
             <div class="space-y-1 text-xs">
               <div class="font-medium tabular-nums">
-                {time(resolveTooltipTime(d))}
+                {time(resolveTooltipTime(d), { timeZone: reportTimeZone() })}
               </div>
               {#if d.bgPoint}
                 <div class="flex items-center gap-1.5">

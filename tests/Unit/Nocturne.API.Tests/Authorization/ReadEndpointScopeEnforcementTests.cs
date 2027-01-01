@@ -53,10 +53,10 @@ public class ReadEndpointScopeEnforcementTests
     private static readonly IReadOnlyDictionary<string, string> ExemptReadActions =
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            // NotificationV1Service.GetAdminNotifiesAsync checks *:*:admin itself and returns the
-            // notification bodies only to an admin, otherwise just notifyCount. A scope gate would
+            // The action asks for full access itself and returns the notification bodies only to a
+            // credential that has it, otherwise just notifyCount. A scope gate would
             // turn that documented degradation into a 403, and site notices are not a data category.
-            ["NotificationsController.GetAdminNotifies"] = "service authorizes internally and degrades",
+            ["NotificationsController.GetAdminNotifies"] = "action authorizes internally and degrades",
 
             // Every caller with a credential may ask; the answer lists only the collections its
             // scopes read, through LegacyStorageReadScopes in StatusService.
@@ -134,7 +134,6 @@ public class ReadEndpointScopeEnforcementTests
             ["MyTenantsController.GetGroups"] = V4Reason.OwnData,
             ["OverviewAdmissionController.GetOverviewAdmission"] = V4Reason.ActionChecksAccess,
             ["PlatformController.GetTenants"] = V4Reason.OwnData,
-            ["FoodsController.GetFavorites"] = V4Reason.OwnData,
             ["NotificationsController.GetNotifications"] = V4Reason.OwnData,
             ["NotificationsController.GetBellSettings"] = V4Reason.OwnData,
             ["TrackersController.GetPresets"] = V4Reason.TenantTrackers,
@@ -166,11 +165,13 @@ public class ReadEndpointScopeEnforcementTests
             ["ServicesController.GetUploaderSetup"] = V4Reason.StaticReference,
             ["ServicesController.GetApiInfo"] = V4Reason.StaticReference,
             ["SupportController.GetFallbackUrl"] = V4Reason.StaticReference,
+            ["SupportController.GetSupportReporter"] = V4Reason.OwnData,
 
             ["DatabaseCapacityController.Get"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["JobLedgerController.List"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["PageCountsAdminController.GetPageCounts"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["PageCountsAdminController.GetPageRoutes"] = V4ScopeGuardExemptions.PlatformAdminRole,
+            ["UsageReportAdminController.GetUsageReport"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["TenantCreationInviteAdminController.GetOverview"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["PlatformPolicyController.GetPolicy"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["PeerAdminController.GetPeers"] = V4ScopeGuardExemptions.PlatformAdminRole,

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getRecordZone } from "#lib/hooks/record-zone.svelte.js";
   import { DEFAULT_CHART_COLOR_MODE } from "#lib/stores/chart-defaults.js";
   import {
     Chart,
@@ -23,13 +24,16 @@
     formatWeekdayDate,
     hourLabel,
   } from "#lib/utils/formatting.js";
+  import { isToday } from "#lib/utils/timezone.js";
   import {
+    clockTicks,
     distinctRangeStops,
     dotScale,
     getGlucoseColor,
     glucoseColoring,
     isDrawn,
     loneRunPoints,
+    startsDay,
     withRunBreaks,
     type ForecastLinePoint,
     type GlucoseThresholds,
@@ -67,10 +71,12 @@
     /** The forecast's lines, as `drawnForecast` gives them. */
     forecast?: readonly ForecastLinePoint[][];
     /**
-     * Whether the main chart is zoomed by a brush. Governs the reset button; when omitted, any
-     * selection narrower than the full domain counts.
+     * Whether the main chart is zoomed by a brush. Governs the reset button, if there is one; when
+     * omitted, any selection narrower than the full domain counts.
      */
     isZoomed?: boolean;
+    /** Leave the reset button out, where one beside it does the same. */
+    withoutReset?: boolean;
     /**
      * Plot gutters. Keep `left`/`right` equal to the main chart's so the brush lines up with it.
      * `top` must hold the range label: 18px plus a gap.
@@ -100,6 +106,7 @@
     onSelectionChange,
     forecast = [],
     isZoomed,
+    withoutReset = false,
     padding = { left: 48, right: 48, top: 20, bottom: 20 },
     thresholds,
     lineColorMode = DEFAULT_CHART_COLOR_MODE,
@@ -108,6 +115,8 @@
     areaOpacity = 0.5,
     variant = "default",
   }: Props = $props();
+
+  const zone = getRecordZone();
 
   // The server draws nothing here without a width, so the strip can wait until the page is live.
   let drawn = $state(isHydrated());
@@ -154,7 +163,9 @@
   // Past midnight a tick names the day, as Nightscout's context axis does.
   function nightscoutTickLabel(v: unknown): string {
     if (!(v instanceof Date)) return String(v);
-    return v.getHours() === 0 && v.getMinutes() === 0 ? formatWeekdayDate(v) : hourLabel(v);
+    return startsDay(v, zone.current)
+      ? formatWeekdayDate(v, zone.current)
+      : hourLabel(v, zone.current);
   }
 
   /** The radius, in pixels, of a reading in a run too short for a line. */
@@ -171,16 +182,14 @@
   );
   // The dashboard always hands us a selection (its viewing window), so left to
   // hasSelection the reset button would never go away.
-  const showReset = $derived(isZoomed ?? hasSelection);
+  const showReset = $derived(!withoutReset && (isZoomed ?? hasSelection));
 
   // Format date for longer displays
   function formatDateTime(date: Date): string {
-    const now = new Date();
-    const isToday = date.toDateString() === now.toDateString();
-    if (isToday) {
-      return time(date);
-    }
-    return formatDateTimeCompact(date);
+    const timeZone = zone.current;
+    return isToday(date, timeZone)
+      ? time(date, { timeZone })
+      : formatDateTimeCompact(date, timeZone);
   }
 
   // layerchart 2.x brush events carry the BrushState; its x domain holds the
@@ -358,9 +367,15 @@
               <!-- X axis -->
               <Axis
                 placement="bottom"
-                ticks={nightscout ? 6 : 4}
+                ticks={(scale: Parameters<typeof clockTicks>[0]) =>
+                  clockTicks(scale, nightscout ? 6 : 4, zone.current)
+                }
                 format={(v) =>
-                  nightscout ? nightscoutTickLabel(v) : v instanceof Date ? time(v) : String(v)
+                  nightscout
+                    ? nightscoutTickLabel(v)
+                    : v instanceof Date
+                      ? time(v, { timeZone: zone.current })
+                      : String(v)
                 }
                 tickOcclusion={nightscout}
                 tickLabelProps={

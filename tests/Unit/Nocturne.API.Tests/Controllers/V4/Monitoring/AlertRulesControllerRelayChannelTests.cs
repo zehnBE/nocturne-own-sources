@@ -15,6 +15,7 @@ using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Alerts;
+using Nocturne.Core.Models.ClientDevices;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Repositories;
@@ -59,11 +60,11 @@ public class AlertRulesControllerRelayChannelTests
             Mock.Of<ISecretEncryptionService>(),
             Rearms.Unannounced(),
             new AlertRuleRetirement(Mock.Of<IExcursionTracker>(), Mock.Of<IExcursionResolutionHandler>(), Mock.Of<IUnevaluableRuleNotice>(), Mock.Of<IAlertSupersessionCheck>()),
-            Mock.Of<ILogger<AlertRulesController>>(), TimeProvider.System);
+            Mock.Of<ILogger<AlertRulesController>>(), TimeProvider.System).AsOwner();
 
         var http = new DefaultHttpContext();
         http.Items["AuthContext"] = new AuthContext { IsAuthenticated = true, SubjectId = Guid.NewGuid(), TenantId = Tenant };
-        http.Items[AuthContextKeys.GrantedScopes] = new HashSet<string> { Scope.AlertsReadWrite };
+        http.Items[AuthContextKeys.GrantedScopes] = new HashSet<string> { Scope.AlertsReadWrite, Scope.GlucoseRead };
         controller.ControllerContext = new ControllerContext { HttpContext = http };
         return controller;
     }
@@ -180,11 +181,23 @@ public class AlertRulesControllerRelayChannelTests
         bool OnRelay(ChannelType type) => type == ChannelType.DiscordChannel;
 
         RelayChannelRequirements.Refuses(
-                RelayChannelRequirement.NonRelayFirst, [(ChannelType.DiscordChannel, 0), (ChannelType.Webhook, 2)], OnRelay)
+                RelayChannelRequirement.NonRelayFirst, [(ChannelType.DiscordChannel, "", 0), (ChannelType.Webhook, "", 2)], OnRelay)
             .Should().BeTrue();
         RelayChannelRequirements.Refuses(
-                RelayChannelRequirement.NonRelayFirst, [(ChannelType.DiscordChannel, 0), (ChannelType.Webhook, 0)], OnRelay)
+                RelayChannelRequirement.NonRelayFirst, [(ChannelType.DiscordChannel, "", 0), (ChannelType.Webhook, "", 0)], OnRelay)
             .Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(DeviceKinds.Tv, true)]
+    [InlineData(DeviceKinds.Companion, false)]
+    public void A_tv_does_not_stand_in_for_a_channel_off_the_relay(string kind, bool refused)
+    {
+        RelayChannelRequirements.Refuses(
+                RelayChannelRequirement.NonRelayFirst,
+                [(ChannelType.DiscordChannel, "", 1), (ChannelType.DeviceAction, kind, 0)],
+                type => type == ChannelType.DiscordChannel)
+            .Should().Be(refused);
     }
 
     /// <summary>

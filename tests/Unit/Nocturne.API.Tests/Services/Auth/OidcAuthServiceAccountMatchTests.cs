@@ -123,7 +123,6 @@ public class OidcAuthServiceAccountMatchTests
     private void AssertNotOffered(OidcCallbackResult result)
     {
         result.IsAccessDenied.Should().BeTrue("the person is refused exactly as when no account has the address");
-        result.Error.Should().Be("not_a_member");
         result.PendingIdentityLinkToken.Should().BeNull();
         _links.Stored.Should().BeEmpty();
     }
@@ -139,7 +138,8 @@ public class OidcAuthServiceAccountMatchTests
 
         result.Success.Should().BeFalse();
         result.IsAccessDenied.Should().BeFalse();
-        result.Error.Should().Be(OidcCallbackResult.AccountMatchError);
+        result.PendingIdentityLinkToken.Should().NotBeNull();
+        result.Error.Should().BeNull();
         result.SubjectId.Should().Be(_memberId);
         result.ProviderId.Should().Be(_gitHub.Id);
         result.ReturnUrl.Should().Be("/reports");
@@ -153,7 +153,7 @@ public class OidcAuthServiceAccountMatchTests
             _time.GetUtcNow().UtcDateTime, _time.GetUtcNow().UtcDateTime + PendingIdentityLinkService.Lifetime));
         _subjectService.Verify(s => s.FindOrCreateFromOidcAsync(
             It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<bool>(),
-            It.IsAny<string?>(), It.IsAny<IEnumerable<string>?>(), It.IsAny<OidcAccountName?>()), Times.Never, "no account is created");
+            It.IsAny<string?>(), It.IsAny<OidcAccountName?>()), Times.Never, "no account is created");
         _subjectService.Verify(s => s.AttachOidcIdentityAsync(
             It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(),
             It.IsAny<bool>(), It.IsAny<OidcAccountName?>(), It.IsAny<string?>(), It.IsAny<OidcLinkAudit?>()), Times.Never, "nothing is linked before the account's owner answers");
@@ -227,7 +227,7 @@ public class OidcAuthServiceAccountMatchTests
 
         var result = await SignInWithGitHubAsync();
 
-        result.Error.Should().Be("not_a_member");
+        result.IsAccessDenied.Should().BeTrue();
         _links.Stored.Should().BeEmpty();
     }
 
@@ -239,7 +239,8 @@ public class OidcAuthServiceAccountMatchTests
 
         var result = await SignInWithGitHubAsync(tenantless: true);
 
-        result.Error.Should().Be(OidcCallbackResult.AccountMatchError);
+        result.PendingIdentityLinkToken.Should().NotBeNull();
+        result.Error.Should().BeNull();
         _links.Stored.Should().ContainSingle().Which.Value.BoundTenantId.Should().BeNull();
     }
 
@@ -258,7 +259,11 @@ public class OidcAuthServiceAccountMatchTests
 
         await SignInWithGitHubAsync(new OidcAuthService.OidcIdTokenClaims
         {
-            Sub = GitHubSub, Email = Address, EmailVerified = true, Name = "Member", PreferredUsername = "octocat",
+            Sub = GitHubSub,
+            Email = Address,
+            EmailVerified = true,
+            Name = "Member",
+            PreferredUsername = "octocat",
         });
 
         _links.Stored.Should().ContainSingle().Which.Value.AccountName.Should().Be(new OidcAccountName("octocat", null));
@@ -280,7 +285,10 @@ public class OidcAuthServiceAccountMatchTests
 
         await SignInWithGitHubAsync(new OidcAuthService.OidcIdTokenClaims
         {
-            Sub = "google-7", Email = address, EmailVerified = true, HostedDomain = hostedDomain,
+            Sub = "google-7",
+            Email = address,
+            EmailVerified = true,
+            HostedDomain = hostedDomain,
         });
 
         _links.Stored.Should().HaveCount(offered ? 1 : 0);

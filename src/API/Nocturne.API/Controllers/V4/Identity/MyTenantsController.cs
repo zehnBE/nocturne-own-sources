@@ -307,7 +307,6 @@ public class MyTenantsController : ControllerBase
     [HttpPost]
     [DenyDemoSubject]
     [DenyRemoteSession]
-    [RemoteCommand(Invalidates = ["GetMyTenants"])]
     [ProducesResponseType(typeof(TenantCreatedDto), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<IActionResult> CreateTenant(
@@ -319,6 +318,9 @@ public class MyTenantsController : ControllerBase
         var authContext = HttpContext.GetAuthContext();
         if (authContext?.SubjectId == null)
             return Unauthorized();
+
+        if (await HttpContext.IsCallerInactiveAsync(ct))
+            return Challenge();
 
         var validation = await _tenantService.ValidateSlugAsync(request.Slug, ct);
         if (!validation.IsValid)

@@ -1,3 +1,4 @@
+using Nocturne.API.Tests.TestDoubles;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
@@ -6,6 +7,7 @@ using Nocturne.API.Services.Connectors;
 using Nocturne.API.Services.Realtime;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
@@ -46,7 +48,10 @@ public class ConnectorConfigurationNeededSecretTests : IDisposable
             Encryption(),
             Mock.Of<ISignalRBroadcastService>(),
             new TestAuditActor(),
+            Mock.Of<ITenantAccessor>(),
             new ConfigurationBuilder().Build(),
+            FixedOnlySite.Yes,
+            NoPrivateOrigins.Instance,
             Mock.Of<IHostEnvironment>(),
             [],
             TimeProvider.System,
@@ -82,10 +87,36 @@ public class ConnectorConfigurationNeededSecretTests : IDisposable
     }
 
     [Fact]
+    public async Task TheNightscoutSchema_SaysThatWriteBackSendsRecords()
+    {
+        using var schema = await _service.GetSchemaAsync("nightscout");
+
+        schema.RootElement.GetProperty("properties").EnumerateObject()
+            .Where(property => property.Value.TryGetProperty("x-sendsRecords", out _)).Select(property => property.Name)
+            .Should().Equal("writeBackEnabled");
+    }
+
+    [Fact]
+    public async Task TheLibreLinkUpSchema_OffersTheListOfPeopleOnThePatientId()
+    {
+        using var schema = await _service.GetSchemaAsync("librelinkup");
+
+        var properties = schema.RootElement.GetProperty("properties");
+        properties.GetProperty("patientId").GetProperty("x-listsPeople").GetBoolean().Should().BeTrue();
+        properties.GetProperty("username").TryGetProperty("x-listsPeople", out _).Should().BeFalse();
+        properties.EnumerateObject()
+            .Where(p => p.Value.TryGetProperty("x-signsIn", out var signsIn) && signsIn.GetBoolean())
+            .Select(p => p.Name)
+            .Should().BeEquivalentTo("username", "password", "region");
+    }
+
+    [Fact]
     public async Task TheStatus_NamesOnlyTheSecretsThatHoldAValue()
     {
+        await _service.SetActiveAsync(ConnectorName, isActive: true);
         await _service.SaveRuntimeSecretsAsync(
             ConnectorName,
+            new Dictionary<string, string>(),
             new Dictionary<string, string> { ["Password"] = "stored", ["Username"] = "" });
 
         var status = (await _service.GetAllConnectorStatusAsync()).Single(s => s.ConnectorName == ConnectorName);

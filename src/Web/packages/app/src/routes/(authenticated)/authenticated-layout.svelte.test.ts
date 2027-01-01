@@ -2,8 +2,8 @@ import { render } from "vitest-browser-svelte";
 import type { ComponentProps } from "svelte";
 import { page } from "vitest/browser";
 import { flushSync } from "svelte";
+import { describe, it, expect, beforeEach, afterEach, vi, onTestFinished } from "vitest";
 import { GlucoseStatus } from "@nocturne/api-client";
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { remoteCommand, remoteQuery } from "#lib/test-stubs/remote-resource.js";
 
 let expiresAt: string | undefined;
@@ -289,6 +289,19 @@ describe("authenticated layout", () => {
       expect(stripOf().getBoundingClientRect().top).toBe(0);
       expect(barTop()).toBeCloseTo(stripOf().getBoundingClientRect().height, 0);
     });
+
+    it.each([360, 1024])("keeps a sticky bar below the glucose bar, %i px wide", async (width) => {
+      await page.viewport(width, 700);
+      await renderWithBackupPrompt();
+      window.scrollTo(0, 1000);
+      await vi.waitFor(() => expect(window.scrollY).toBeGreaterThan(500));
+      const without = barTop();
+      document.documentElement.style.setProperty("--glucose-bar-height", "44px");
+      onTestFinished(() => {
+        document.documentElement.style.removeProperty("--glucose-bar-height");
+      });
+      expect(barTop()).toBeCloseTo(without + 44, 0);
+    });
   });
 
   describe("sidebar", () => {
@@ -367,6 +380,7 @@ describe("authenticated layout", () => {
     unmount();
 
     appState.page.url = new URL("http://localhost/?welcome=1") as typeof appState.page.url;
+    appState.page.shallow = null;
     Object.assign(appState.page.data, { effectivePermissions: ["glucose.read"] });
     await render(AuthenticatedLayoutHarness, {
       props: { data: layoutData({ tenantless: false }) },
@@ -529,6 +543,107 @@ describe("authenticated layout", () => {
       for (const key of ["firstReading", "firstSummary", "servedAt"])
         delete appState.page.data[key];
     }
+  });
+
+  describe("browser tab", () => {
+    const pageTitle = document.title;
+
+    afterEach(() => {
+      document.title = pageTitle;
+    });
+
+    /** The layout's store, with no reading yet. */
+    async function mountStore(): Promise<RealtimeStore> {
+      document.title = "Reports";
+      const initialize = vi.spyOn(RealtimeStore.prototype, "initialize").mockResolvedValue();
+      await render(AuthenticatedLayoutHarness, {
+        props: { data: layoutData({ tenantless: false, canViewRealtimeData: true }) },
+      });
+      await expect.element(page.getByText("page content")).toBeVisible();
+      const store = initialize.mock.contexts.at(-1) as RealtimeStore;
+      store.now = BASE;
+      return store;
+    }
+
+    function show(
+      store: RealtimeStore,
+      sgv: number,
+      status: GlucoseStatus,
+      outsideSensorRange?: string
+    ) {
+      store.firstReading = {
+        type: "sgv",
+        mills: BASE,
+        sgv,
+        direction: "Flat",
+        outsideSensorRange,
+        served: { status },
+      };
+      flushSync();
+    }
+
+    it.each([
+      ["Below", 39, GlucoseStatus.Low, "Nocturne - LOW"],
+      ["Above", 401, GlucoseStatus.High, "Nocturne - HIGH"],
+    ])(
+      "shows a reading %s the range of the sensor as the word",
+      async (outsideSensorRange, sgv, status, title) => {
+        const store = await mountStore();
+
+        show(store, sgv, status, outsideSensorRange);
+
+        expect(document.title).toBe(title);
+      }
+    );
+
+    it("gives a reading its age, and no arrow, once it is stale", async () => {
+      const store = await mountStore();
+      show(store, 110, GlucoseStatus.InRange);
+      expect(document.title).toBe("Nocturne - 110 →");
+
+      store.now = BASE + 13 * 60_000;
+      flushSync();
+
+      expect(document.title).toBe("Nocturne - 110 - (13m ago)");
+    });
+
+    it("keeps an old reading old, with its own age, while it is held for a newer one without a status", async () => {
+      const store = await mountStore();
+      show(store, 110, GlucoseStatus.InRange);
+      store.now = BASE + 14 * 60_000;
+      flushSync();
+      expect(document.title).toBe("Nocturne - 110 - (14m ago)");
+
+      store.entries = [
+        { _id: "a", type: "sgv", mills: BASE + 9 * 60_000, sgv: 130, direction: "Flat" },
+      ];
+      store.currentReadingLoaded = true;
+      flushSync();
+
+      expect(store.currentEntry?.sgv).toBe(130);
+      expect(document.title).toBe("Nocturne - 110 - (14m ago)");
+    });
+
+    it("keeps the title of the page when there is no reading", async () => {
+      const store = await mountStore();
+
+      store.entries = [];
+      store.currentReadingLoaded = true;
+      flushSync();
+
+      expect(document.title).toBe("Reports");
+    });
+
+    it("stops the flash of an urgent reading when the server calls it stale", async () => {
+      const store = await mountStore();
+      show(store, 45, GlucoseStatus.UrgentLow);
+      expect(document.title).toMatch(/VERY LOW - 45$/);
+
+      store.now = BASE + 13 * 60_000;
+      show(store, 45, GlucoseStatus.Stale);
+
+      expect(document.title).toBe("Nocturne - 45 - (13m ago)");
+    });
   });
 
   it.each([

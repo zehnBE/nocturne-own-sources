@@ -32,9 +32,10 @@ public interface IHealthSeriesRepository<T>
         DateTime from, DateTime to, int count, CancellationToken ct = default);
 
     /// <summary>
-    /// Stores <paramref name="records"/> and returns what was stored. A record whose
-    /// (DataSource, SyncIdentifier) or id is held by a live row updates it in place; one held by a
-    /// row the user deleted is dropped. A batch that repeats a sync key keeps its last occurrence.
+    /// Stores <paramref name="records"/> and returns what was stored, in their order. A record whose
+    /// (DataSource, SyncIdentifier), or else whose id, is held by a live row updates it in place; one
+    /// with either key held only by a row the user deleted is dropped; one whose id names a row the
+    /// system deleted revives it. Of the records that share a key or a row, the last that is not dropped is stored.
     /// </summary>
     Task<IReadOnlyList<T>> UpsertAsync(IReadOnlyCollection<T> records, CancellationToken ct = default);
 
@@ -63,10 +64,11 @@ public interface IHealthSeriesRepository<T>
 
     /// <summary>
     /// Soft-deletes the live records of <paramref name="ids"/> that <paramref name="source"/> wrote, as
-    /// a system delete that a later sync may re-create. Returns the number deleted.
+    /// a system delete that a later sync may re-create. They are deleted at <paramref name="deletedAt"/>, or now when it
+    /// is null. One a person changed stays: its source may name it under the time it had before. Returns the number deleted.
     /// </summary>
     Task<int> RetireAsync(
-        string source, IReadOnlyCollection<Guid> ids, DateTime deletedAt, CancellationToken ct = default);
+        string source, IReadOnlyCollection<Guid> ids, DateTime? deletedAt, CancellationToken ct = default);
 }
 
 /// <summary>A stored record and the key its source identifies it by.</summary>
@@ -94,6 +96,9 @@ public interface IObservedHealthSeriesRepository<T> : IHealthSeriesRepository<T>
 
     /// <summary>Whether any record observed in <c>[from, to)</c> is not in <paramref name="hidden"/>. Reads one row at most.</summary>
     Task<bool> AnyObservedInAsync(DateTime from, DateTime to, HiddenSourceSpans hidden, CancellationToken ct = default);
+
+    /// <summary>The number of records observed in <c>[from, to]</c> that are not in <paramref name="hidden"/>, a <see langword="null"/> bound being none.</summary>
+    Task<int> CountInWindowAsync(DateTime? from, DateTime? to, HiddenSourceSpans hidden, CancellationToken ct = default);
 
     /// <summary>
     /// Records observed in <c>[from, to)</c> that are not in <paramref name="hidden"/>, oldest first. A

@@ -72,36 +72,68 @@ public class ModelConventionTests
     /// timestamped table the registry lacks is reported here rather than left without an index.
     /// </summary>
     [Fact]
-    public void EveryTimestampedTable_IsIndexedByTimeWithItsTenantOrAlone_NeverBoth()
+    public void EveryTimestampedTable_IsIndexedByTimeWithItsTenant()
     {
         var model = Model();
-        var alone = new List<Type>();
-        var withTenant = new List<Type>();
         foreach (var type in Marked<IObservationTimestamped>(model.GetEntityTypes().Select(e => e.ClrType)))
         {
-            var indexes = model.FindEntityType(type)!.GetIndexes().Select(i => Columns(i).ToArray()).ToList();
-            if (indexes.Any(c => c[0] == nameof(IObservationTimestamped.Timestamp)))
-                alone.Add(type);
-            if (indexes.Any(c => c is [nameof(ITenantScoped.TenantId), nameof(IObservationTimestamped.Timestamp), ..]))
-                withTenant.Add(type);
-            else
-                alone.Should().Contain(type, "a timestamped table needs an index its time ranges are read off");
+            model.FindEntityType(type)!.GetIndexes().Select(i => Columns(i).ToArray()).Should().Contain(
+                c => c.Take(2).SequenceEqual(new[] { nameof(ITenantScoped.TenantId), nameof(IObservationTimestamped.Timestamp) }),
+                $"{type.Name} needs an index its time ranges are read off");
         }
-
-        alone.Should().BeEquivalentTo(NocturneDbContext.TimestampIndexedEntities);
-        alone.Should().NotIntersectWith(
-            withTenant, "the planner can take the timestamp-only index and walk other tenants' rows");
     }
 
+    /// <summary>
+    /// An index that does not lead with the tenant holds the rows of every tenant, and the planner can walk the others'
+    /// to reach one tenant's. A unique one is exempt, since it is probed by a value of one row, and so is one that leads
+    /// with another uuid: a record's id is in one tenant only, and a person's is in few.
+    /// </summary>
     [Fact]
-    public void EveryTimestampIndexedRecord_HasANewestFirstTimestampIndex() =>
-        AssertFamily(
-            NocturneDbContext.TimestampIndexedEntities,
-            "_timestamp",
-            i => Columns(i).SequenceEqual([nameof(IObservationTimestamped.Timestamp)])
-                && !i.IsUnique
-                && i.IsDescending is { Count: 0 }
-                && i.GetFilter() is null);
+    public void NoIndexOfATenantTable_LeadsWithAnotherValueThanTheTenant()
+    {
+        // Read across tenants: three sweeps, and the holders of one account.
+        string[] acrossTenants =
+        [
+            "ix_job_ledger_due", "ix_tenant_members_next_reason_lapse_at", "ix_connector_reset_jobs_state",
+            "ix_google_health_grant_holders_account_key",
+        ];
+        // Every read names the sender and the tenant.
+        const string namesBoth = "ix_external_notifications_sender_tenant_created";
+        // The tables of sign-ins, grants, share links and the audit of them are not held to the rule yet.
+        string[] notHeldYet =
+        [
+            "ix_auth_audit_log_created_at", "ix_auth_audit_log_event_type", "ix_auth_audit_log_ip_address",
+            "ix_auth_audit_log_actor_credential_created", "IX_login_codes_expires_at",
+            "ix_oauth_authorization_codes_expires_at", "ix_oauth_device_codes_expires_at",
+            "ix_oauth_grants_legacy_token_digest", "ix_oauth_grants_revoked_at",
+            "ix_oauth_refresh_tokens_expires_at", "ix_oauth_refresh_tokens_revoked_at", "ix_wrapped_link_routes_expires_at",
+        ];
+
+        Model().GetEntityTypes()
+            .Where(e => e.FindProperty(nameof(ITenantScoped.TenantId)) is not null)
+            .SelectMany(e => e.GetIndexes())
+            .Where(i => !i.IsUnique && Columns(i).First() != nameof(ITenantScoped.TenantId)
+                && i.Properties[0].ClrType != typeof(Guid) && i.Properties[0].ClrType != typeof(Guid?))
+            .Select(i => i.GetDatabaseName())
+            .Should().BeEquivalentTo(acrossTenants.Concat(notHeldYet).Append(namesBoth));
+    }
+
+    /// <summary>Holds for every tenant table, the ones that are no record table included.</summary>
+    [Fact]
+    public void NoIndexOfATenantTable_LeadsWithTheCreationTime()
+    {
+        var created = Model().GetEntityTypes()
+            .Where(e => typeof(ITenantScoped).IsAssignableFrom(e.ClrType)
+                && e.FindProperty(nameof(ISystemCreated.SysCreatedAt)) is not null)
+            .ToList();
+        created.Select(e => e.ClrType).Should().Contain(
+            [typeof(TreatmentFoodEntity), typeof(FoodEntity), typeof(ConnectorFoodEntryEntity), typeof(SettingsEntity)]);
+
+        created.SelectMany(e => e.GetIndexes())
+            .Where(i => Columns(i).First() == nameof(ISystemCreated.SysCreatedAt))
+            .Select(i => i.GetDatabaseName())
+            .Should().BeEmpty();
+    }
 
     [Fact]
     public void EveryLegacyIdKeyedTable_HasTheLiveLegacyIdUniqueIndex() =>
@@ -133,6 +165,36 @@ public class ModelConventionTests
             i => Columns(i).SequenceEqual([nameof(ITenantScoped.TenantId), nameof(ILegacyIdentified.LegacyId)])
                 && !i.IsUnique
                 && i.GetFilter() == $"{i.Properties[1].GetColumnName()} IS NOT NULL AND deleted_at IS NOT NULL");
+
+    [Fact]
+    public void EveryTableWhoseDeletedRowsAreReadWhole_HasTheDeletedRowsIndex()
+    {
+        NocturneDbContext.DeletedRowsReadEntities.Should().BeEquivalentTo(
+            [
+                typeof(ApsSnapshotEntity), typeof(PumpSnapshotEntity), typeof(UploaderSnapshotEntity), typeof(DeviceStatusExtrasEntity),
+                typeof(TherapySettingsEntity), typeof(BasalScheduleEntity), typeof(CarbRatioScheduleEntity),
+                typeof(SensitivityScheduleEntity), typeof(TargetRangeScheduleEntity),
+            ]);
+        AssertDeletedRowsFamily(
+            [.. NocturneDbContext.DeletedListedEntities, .. NocturneDbContext.DeletedRowsReadEntities], "_tenant_deleted_at", "deleted_at IS NOT NULL");
+    }
+
+    [Fact]
+    public void EveryUserDeletedListedTable_HasTheUserDeletedRowsIndex() =>
+        AssertDeletedRowsFamily(NocturneDbContext.UserDeletedListedEntities, "_tenant_user_deleted_at", "deleted_by_user");
+
+    private static void AssertDeletedRowsFamily(IReadOnlyList<Type> entities, string suffix, string filter) =>
+        AssertFamily(
+            entities,
+            suffix,
+            i => Columns(i).SequenceEqual([
+                    nameof(ITenantScoped.TenantId),
+                    nameof(ISoftDeletable.DeletedAt),
+                    nameof(IIdentified.Id)])
+                && !i.IsUnique
+                && i.IsDescending is not null
+                && i.IsDescending.SequenceEqual([false, true, true])
+                && i.GetFilter() == filter);
 
     [Fact]
     public void EverySyncDedupedTable_HasTheUserTombstoneSyncKeyIndex() =>
@@ -187,7 +249,7 @@ public class ModelConventionTests
     [Fact]
     public void EverySourcedRecordTable_HasTheTenantDeviceSourceIndex() =>
         AssertFamily(
-            [.. V4RecordTables.All.Select(t => t.Entity).Where(typeof(ISourcedEntity).IsAssignableFrom)],
+            [.. V4RecordTables.Attributed.Select(t => t.Entity).Where(typeof(ISourcedEntity).IsAssignableFrom)],
             "_tenant_device_source",
             i => Columns(i).SequenceEqual([
                     nameof(ITenantScoped.TenantId),
@@ -254,6 +316,8 @@ public class ModelConventionTests
                 typeof(NoteEntity), typeof(TempBasalEntity), typeof(ProfileActivationEntity),
                 typeof(HeartRateEntity), typeof(StepCountEntity), typeof(TherapySettingsEntity),
                 typeof(DeviceStatusExtrasEntity), typeof(FluidIntakeEntity), typeof(SitePlacementEntity),
+                typeof(BasalInjectionEntity), typeof(BasalScheduleEntity), typeof(CarbRatioScheduleEntity),
+                typeof(SensitivityScheduleEntity), typeof(TargetRangeScheduleEntity),
             },
             "a timestamped record table that takes no list index gets the unfiltered index by the registry, not by where its author declared it");
 
@@ -391,16 +455,9 @@ public class ModelConventionTests
                 && i.GetFilter() == "sync_identifier IS NOT NULL AND deleted_at IS NULL");
 
     [Fact]
-    public void EveryProfileTable_HasAProfileNameIndex() =>
+    public void EveryProfileTable_HasTheTenantProfileOrderingIndex() =>
         AssertFamily(
             NocturneDbContext.V4ProfileNamedEntities,
-            "_profile_name",
-            i => Columns(i).SequenceEqual([nameof(BasalScheduleEntity.ProfileName)]) && !i.IsUnique);
-
-    [Fact]
-    public void EveryProfileScheduleTable_HasTheTenantProfileOrderingIndex() =>
-        AssertFamily(
-            NocturneDbContext.V4ProfileScheduleEntities,
             "_tenant_profile_timestamp",
             i => Columns(i).SequenceEqual([
                     nameof(ITenantScoped.TenantId),

@@ -32,6 +32,7 @@ public partial class StaleAgeGuardTests
         ("src/Taskbar/mod.wh.cpp", "kStaleAfterMinutes"),
         ("src/Pebble/src/pkjs/summary.js", "DEFAULT_STALE_AFTER_MILLS"),
         ("src/Pebble/watch/core/src/state.rs", "DEFAULT_STALE_AFTER"),
+        ("src/Web/packages/desktop/src-tauri/src/tray.rs", "DEFAULT_STALE_AFTER_MILLS"),
         ("crates/nocturne-alerts-core/src/eval/glucose.rs", "DEFAULT_GLUCOSE_FRESHNESS"),
     ];
 
@@ -55,10 +56,12 @@ public partial class StaleAgeGuardTests
         ("src/API/Nocturne.API/Services/Relay/RelayHealth.cs", "StaleReport", Process),
         ("src/API/Nocturne.API/Controllers/V4/PlatformAdmin/TenantUsageController.cs", "DefaultStaleMinutes",
             "The time since a connector last synced."),
+        ("src/Tv/Nocturne.Tv.Core/Alerts/AlertScreen.cs", "StaleAfter",
+            "The time since a TV last reached its site."),
         ("src/API/Nocturne.API/Services/Connectors/DataSourceService.cs", "defaultStale",
             "The time since a data source last sent anything."),
         ("src/Connectors/Nocturne.Connectors.CareLink/Configurations/CareLinkConstants.cs", "StaleDataThresholdMinutes",
-            "The age of a pump upload past which the CareLink connector publishes nothing from it."),
+            "The age of a pump upload past which the CareLink connector checks that its readings can be dated and marks them as not current."),
         ("src/Web/packages/app/src/lib/stores/realtime-store.svelte.ts", "DATA_STALE_MS",
             "How long a hidden page's data stands before it is read again."),
         ("src/API/Nocturne.API/Services/Monitoring/LegacyFallbackRules.cs", "StaleAfterLifespans", Counted),

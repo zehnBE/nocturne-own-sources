@@ -1,3 +1,4 @@
+import { ChatSendFailure } from "@nocturne/api-client";
 import { createHmac } from "node:crypto";
 import { WhatsAppApiError } from "@chat-adapter/whatsapp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -254,6 +255,7 @@ describe("NocturneWhatsAppAdapter", () => {
     expect(bits.scopedApiFactory).toHaveBeenCalledWith("acme");
     expect(bits.markFailed).toHaveBeenCalledExactlyOnceWith("delivery-1", {
       error: WINDOW_CLOSED_REASON,
+      failure: ChatSendFailure.Refused,
       platformMessageId: "wamid.alert",
     });
     await expect(bits.window.isClosed(THREAD, Date.now())).resolves.toBe(true);
@@ -266,6 +268,7 @@ describe("NocturneWhatsAppAdapter", () => {
 
     expect(bits.markFailed).toHaveBeenCalledExactlyOnceWith("delivery-1", {
       error: "WhatsApp did not deliver the alert: Message undeliverable (error 131026).",
+      failure: ChatSendFailure.Refused,
       platformMessageId: "wamid.alert",
     });
     await expect(bits.window.isClosed(THREAD, Date.now())).resolves.toBe(false);
@@ -366,6 +369,7 @@ describe("NocturneWhatsAppAdapter", () => {
     expect(bits.markFailed).not.toHaveBeenCalled();
     await expect(bits.window.takeEarlyFailure("wamid.reply")).resolves.toEqual({
       reason: WINDOW_CLOSED_REASON,
+      failure: ChatSendFailure.Refused,
       windowClosed: true,
     });
   });
@@ -476,9 +480,40 @@ describe("NocturneWhatsAppAdapter", () => {
     expect(response.status).toBe(200);
     expect(bits.markFailed).toHaveBeenCalledExactlyOnceWith("delivery-1", {
       error: "Template name does not exist in the translation",
+      failure: ChatSendFailure.Refused,
       platformMessageId: "wamid.alert",
     });
     expect(bits.markDelivered).not.toHaveBeenCalled();
+  });
+
+  it("logs and reports a refused template without the number it quotes", async () => {
+    const quoted = Object.assign(new Error("No user +15550009999 for 15550001111"), {
+      status: 400,
+    });
+    bits.adapter.sendTemplate = vi.fn().mockRejectedValue(quoted) as never;
+    await bits.window.rememberSent("wamid.alert", { ...SENT, fallback: true });
+
+    await bits.post(failedStatus("wamid.alert", 131047, "Re-engagement message"));
+
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith("The WhatsApp alert template failed", {
+      deliveryId: "delivery-1",
+      error: expect.stringContaining("No user (destination) for (destination)"),
+    });
+    expect(bits.markFailed.mock.calls[0]?.[1].error).toBe(
+      "No user (destination) for (destination)"
+    );
+  });
+
+  it("logs a report the API refuses by its delivery, since a message id holds the phone number", async () => {
+    await bits.window.rememberSent("wamid.alert", SENT);
+    bits.markFailed.mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
+
+    await bits.post(failedStatus("wamid.alert", 131026, "Message undeliverable"));
+
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith(
+      "Failed to report a WhatsApp alert's status",
+      { deliveryId: "delivery-1", error: expect.any(Error) }
+    );
   });
 
   it("tries the template again when Meta refused it and the failure could not be recorded", async () => {
@@ -501,6 +536,7 @@ describe("NocturneWhatsAppAdapter", () => {
     expect(sendTemplate).toHaveBeenCalledTimes(2);
     expect(bits.markFailed).toHaveBeenLastCalledWith("delivery-1", {
       error: expect.stringContaining("Template name does not exist in the translation"),
+      failure: ChatSendFailure.Refused,
       platformMessageId: "wamid.alert",
     });
   });
@@ -595,6 +631,7 @@ describe("NocturneWhatsAppAdapter", () => {
     expect(sendTemplate).not.toHaveBeenCalled();
     expect(bits.markFailed).toHaveBeenCalledExactlyOnceWith("delivery-1", {
       error: WINDOW_CLOSED_REASON,
+      failure: ChatSendFailure.Refused,
       platformMessageId: "wamid.alert",
     });
   });

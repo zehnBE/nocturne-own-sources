@@ -8,6 +8,7 @@ using Moq;
 using Nocturne.API.Controllers.V4.Monitoring;
 using Nocturne.API.Models.Requests.V4;
 using Nocturne.API.Extensions;
+using Nocturne.API.Models.Responses;
 using Nocturne.API.Services.Alerts;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts.Multitenancy;
@@ -65,6 +66,9 @@ public class AlertAcknowledgeEndpointTests
     private AlertReceiptService Receipts =>
         new(_contextFactoryMock.Object, new OAuthGrantRepository(_contextFactoryMock.Object), TimeProvider.System);
 
+    private OpenAlertReader OpenAlerts =>
+        new(_contextFactoryMock.Object, _acknowledgementServiceMock.Object, _tenantAccessor, TimeProvider.System);
+
     private AlertsController CreateController()
     {
         var controller = new AlertsController(
@@ -112,45 +116,7 @@ public class AlertAcknowledgeEndpointTests
     // ---- AcknowledgeExcursion ----
 
     [Fact]
-    public async Task AcknowledgeAll_RecordsThatTheMemberSawEachAlarmItAnswered_AndNoOther()
-    {
-        var first = await SeedExcursionAsync();
-        var second = await SeedExcursionAsync();
-        await SeedExcursionAsync();
-        _acknowledgementServiceMock
-            .Setup(s => s.AcknowledgeAllAsync(
-                _tenantId, It.IsAny<string>(), It.IsAny<CancellationToken>(), It.IsAny<AcknowledgementOrigin?>()))
-            .ReturnsAsync([first, second]);
-
-        await CreateController().Acknowledge(new AcknowledgeRequest(), Receipts, CancellationToken.None);
-
-        await using var db = new NocturneDbContext(_options) { TenantId = _tenantId };
-        (await db.AlertExcursionReceipts.Select(r => r.AlertExcursionId).ToListAsync())
-            .Should().BeEquivalentTo([first, second]);
-    }
-
-    [Fact]
-    public async Task AcknowledgeExcursion_RecordsThatTheMemberSawIt()
-    {
-        var excursionId = await SeedExcursionAsync();
-        _acknowledgementServiceMock
-            .Setup(s => s.AcknowledgeExcursionAsync(
-                _tenantId, excursionId, It.IsAny<string>(), It.IsAny<AlertAcknowledgementAuthority>(),
-                true, It.IsAny<CancellationToken>(), It.IsAny<AcknowledgementOrigin?>()))
-            .ReturnsAsync(AlertAcknowledgementOutcome.Muted);
-
-        await CreateController().AcknowledgeExcursion(
-            excursionId, new AcknowledgeRequest(), Receipts, CancellationToken.None);
-
-        await using var db = new NocturneDbContext(_options) { TenantId = _tenantId };
-        var receipt = await db.AlertExcursionReceipts.SingleAsync();
-        receipt.AlertExcursionId.Should().Be(excursionId);
-        receipt.ActorKind.Should().Be(AlertActorKind.Member);
-        receipt.ActorId.Should().Be(_subjectId);
-    }
-
-    [Fact]
-    public async Task AcknowledgeExcursion_WithAnAnswerFromBeforeTheAlertWasSentAgain_SaysSo_AndRecordsNoReceipt()
+    public async Task AcknowledgeExcursion_WithAnAnswerFromBeforeTheAlertWasSentAgain_SaysSo()
     {
         var excursionId = await SeedExcursionAsync();
         _acknowledgementServiceMock
@@ -160,12 +126,10 @@ public class AlertAcknowledgeEndpointTests
             .ReturnsAsync(AlertAcknowledgementOutcome.SentAgain);
 
         var result = await CreateController().AcknowledgeExcursion(
-            excursionId, new AcknowledgeRequest(), Receipts, CancellationToken.None);
+            excursionId, new AcknowledgeRequest(), CancellationToken.None);
 
         var body = result.Result.Should().BeOfType<OkObjectResult>().Which.Value;
         JsonSerializer.Serialize(body).Should().Contain("\"sent_again\"");
-        await using var db = new NocturneDbContext(_options) { TenantId = _tenantId };
-        (await db.AlertExcursionReceipts.AnyAsync()).Should().BeFalse();
     }
 
     [Fact]
@@ -180,7 +144,7 @@ public class AlertAcknowledgeEndpointTests
             .ReturnsAsync(AlertAcknowledgementOutcome.Muted);
 
         var result = await controller.AcknowledgeExcursion(
-            excursionId, new AcknowledgeRequest(), Receipts, CancellationToken.None);
+            excursionId, new AcknowledgeRequest(), CancellationToken.None);
 
         var ok = result.Result.Should().BeOfType<OkObjectResult>().Subject;
         ok.Value.Should().BeOfType<AcknowledgeExcursionResponse>()
@@ -204,7 +168,7 @@ public class AlertAcknowledgeEndpointTests
         var controller = CreateController();
 
         await controller.AcknowledgeExcursion(
-            excursionId, new AcknowledgeRequest { AcknowledgedBy = "user:bob" }, Receipts, CancellationToken.None);
+            excursionId, new AcknowledgeRequest { AcknowledgedBy = "user:bob" }, CancellationToken.None);
 
         _acknowledgementServiceMock.Verify(
             s => s.AcknowledgeExcursionAsync(
@@ -219,7 +183,7 @@ public class AlertAcknowledgeEndpointTests
         var excursionId = await SeedExcursionAsync();
         var controller = CreateController();
 
-        await controller.AcknowledgeExcursion(excursionId, new AcknowledgeRequest(), Receipts, CancellationToken.None);
+        await controller.AcknowledgeExcursion(excursionId, new AcknowledgeRequest(), CancellationToken.None);
 
         _acknowledgementServiceMock.Verify(
             s => s.AcknowledgeExcursionAsync(
@@ -234,7 +198,7 @@ public class AlertAcknowledgeEndpointTests
         var excursionId = await SeedExcursionAsync(isTest: true);
 
         var result = await CreateController().AcknowledgeExcursion(
-            excursionId, new AcknowledgeRequest { AcknowledgedBy = "user:bob" }, Receipts, CancellationToken.None);
+            excursionId, new AcknowledgeRequest { AcknowledgedBy = "user:bob" }, CancellationToken.None);
 
         result.Result.Should().BeOfType<OkObjectResult>();
         _acknowledgementServiceMock.Verify(
@@ -263,7 +227,7 @@ public class AlertAcknowledgeEndpointTests
         var request = new AcknowledgeRequest { AcknowledgedBy = "user:bob" };
 
         // Act
-        var result = await controller.AcknowledgeExcursion(Guid.NewGuid(), request, Receipts, CancellationToken.None);
+        var result = await controller.AcknowledgeExcursion(Guid.NewGuid(), request, CancellationToken.None);
 
         // Assert
         result.Result.Should().BeOfType<NotFoundResult>();
@@ -284,7 +248,7 @@ public class AlertAcknowledgeEndpointTests
         var request = new AcknowledgeRequest { AcknowledgedBy = "user:bob" };
 
         // Act
-        var result = await controller.AcknowledgeExcursion(excursionId, request, Receipts, CancellationToken.None);
+        var result = await controller.AcknowledgeExcursion(excursionId, request, CancellationToken.None);
 
         // Assert
         result.Result.Should().BeOfType<NotFoundResult>();
@@ -305,7 +269,7 @@ public class AlertAcknowledgeEndpointTests
         var request = new AcknowledgeRequest { AcknowledgedBy = "user:bob" };
 
         // Act
-        var result = await controller.Acknowledge(request, Receipts, CancellationToken.None);
+        var result = await controller.Acknowledge(request, CancellationToken.None);
 
         // Assert
         result.Should().BeOfType<NoContentResult>();
@@ -363,7 +327,7 @@ public class AlertAcknowledgeEndpointTests
             await db.SaveChangesAsync();
         }
 
-        var active = Active(await CreateController().GetActiveAlerts(CancellationToken.None));
+        var active = Active(await CreateController().GetActiveAlerts(OpenAlerts, CancellationToken.None));
 
         active.Select(a => (a.RuleName, a.ConditionType, a.Severity, a.AcknowledgedBy, a.Hold?.Since)).Should().BeEquivalentTo(
             [
@@ -400,7 +364,7 @@ public class AlertAcknowledgeEndpointTests
             await db.SaveChangesAsync();
         }
 
-        var active = Active(await CreateController().GetActiveAlerts(CancellationToken.None));
+        var active = Active(await CreateController().GetActiveAlerts(OpenAlerts, CancellationToken.None));
 
         active.Select(a => (a.RuleName, a.MutedByCaller)).Should().Equal(
             ("Muted by someone else", false),
@@ -437,8 +401,8 @@ public class AlertAcknowledgeEndpointTests
         var link = CreateController();
         link.HttpContext.SetAuthContext(new AuthContext { IsAuthenticated = true, AuthType = AuthType.Guest, TokenId = guest });
 
-        var toMember = Active(await CreateController().GetActiveAlerts(CancellationToken.None)).Single();
-        var toGuest = Active(await link.GetActiveAlerts(CancellationToken.None)).Single();
+        var toMember = Active(await CreateController().GetActiveAlerts(OpenAlerts, CancellationToken.None)).Single();
+        var toGuest = Active(await link.GetActiveAlerts(OpenAlerts, CancellationToken.None)).Single();
 
         toMember.AcknowledgedBy.Should().Be("Alex");
         toMember.Receipts.Select(r => r.ActorLabel).Should().Equal("Alex", "School", "Babysitter");
@@ -463,7 +427,7 @@ public class AlertAcknowledgeEndpointTests
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(forEveryone);
 
-        var result = await CreateController().GetActiveAlerts(CancellationToken.None);
+        var result = await CreateController().GetActiveAlerts(OpenAlerts, CancellationToken.None);
 
         Active(result).Should().ContainSingle().Which.AcknowledgesForEveryone.Should().Be(forEveryone);
     }
@@ -497,7 +461,7 @@ public class AlertAcknowledgeEndpointTests
             mutedAt = (await db.AlertExcursionMutes.SingleAsync(m => m.SubjectId == _subjectId)).CreatedAt;
         }
 
-        var alerts = Active(await CreateController().GetActiveAlerts(CancellationToken.None)).ToDictionary(a => a.Id == own);
+        var alerts = Active(await CreateController().GetActiveAlerts(OpenAlerts, CancellationToken.None)).ToDictionary(a => a.Id == own);
 
         alerts[true].Should().BeEquivalentTo(new
         {
@@ -526,7 +490,7 @@ public class AlertAcknowledgeEndpointTests
         var controller = CreateController();
         controller.HttpContext.SetAuthContext(new AuthContext { IsAuthenticated = true });
 
-        var result = await controller.GetActiveAlerts(CancellationToken.None);
+        var result = await controller.GetActiveAlerts(OpenAlerts, CancellationToken.None);
 
         Active(result).Should().ContainSingle().Which.AcknowledgesForEveryone.Should().BeTrue();
     }
@@ -534,7 +498,7 @@ public class AlertAcknowledgeEndpointTests
     [Fact]
     public async Task GetActiveAlerts_WithNothingActive_DoesNotAskWhoTheAcknowledgementReaches()
     {
-        var result = await CreateController().GetActiveAlerts(CancellationToken.None);
+        var result = await CreateController().GetActiveAlerts(OpenAlerts, CancellationToken.None);
 
         Active(result).Should().BeEmpty();
         _acknowledgementServiceMock.Verify(
@@ -551,8 +515,8 @@ public class AlertAcknowledgeEndpointTests
         var request = new AcknowledgeRequest { App = "Phone app", GivenAt = givenAt };
         var origin = new AcknowledgementOrigin("Phone app", new DateTime(2026, 9, 3, 3, 0, 0, DateTimeKind.Utc));
 
-        await CreateController().AcknowledgeExcursion(excursionId, request, Receipts, CancellationToken.None);
-        await CreateController().Acknowledge(request, Receipts, CancellationToken.None);
+        await CreateController().AcknowledgeExcursion(excursionId, request, CancellationToken.None);
+        await CreateController().Acknowledge(request, CancellationToken.None);
 
         _acknowledgementServiceMock.Verify(
             s => s.AcknowledgeExcursionAsync(

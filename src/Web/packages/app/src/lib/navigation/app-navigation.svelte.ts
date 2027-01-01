@@ -16,6 +16,7 @@ import Server from "@lucide/svelte/icons/server";
 import Clock from "@lucide/svelte/icons/clock";
 import Apple from "@lucide/svelte/icons/apple";
 import Utensils from "@lucide/svelte/icons/utensils";
+import StickyNote from "@lucide/svelte/icons/sticky-note";
 import Bell from "@lucide/svelte/icons/bell";
 import BellOff from "@lucide/svelte/icons/bell-off";
 import Calendar from "@lucide/svelte/icons/calendar";
@@ -24,6 +25,7 @@ import HeartHandshake from "@lucide/svelte/icons/heart-handshake";
 import Import from "@lucide/svelte/icons/import";
 import Inbox from "@lucide/svelte/icons/inbox";
 import Timer from "@lucide/svelte/icons/timer";
+import MapPin from "@lucide/svelte/icons/map-pin";
 import ChartGantt from "@lucide/svelte/icons/chart-gantt";
 import HeartPulse from "@lucide/svelte/icons/heart-pulse";
 import Syringe from "@lucide/svelte/icons/syringe";
@@ -33,6 +35,7 @@ import Target from "@lucide/svelte/icons/target";
 import Sparkles from "@lucide/svelte/icons/sparkles";
 import PlayCircle from "@lucide/svelte/icons/circle-play";
 import HistoryIcon from "@lucide/svelte/icons/history";
+import { demoSubjectAccess, type DemoSubjectGrant } from "#lib/authorization/demo-subject.js";
 import { satisfiesAllScopes, satisfiesScope } from "#lib/authorization/scopes.js";
 import { getSidebarReportItems } from "#lib/navigation/report-navigation.svelte.js";
 import { SECTION_ACCESS } from "#lib/navigation/section-access.js";
@@ -54,9 +57,11 @@ export type NavItemId =
   | "people"
   | "food"
   | "meals"
+  | "notes"
   | "tools"
   | "alerts"
   | "trackers"
+  | "body-sites"
   | "community"
   | "legacy"
   | "settings"
@@ -116,6 +121,8 @@ export interface NavViewer {
   canReadTeams?: boolean;
   /** The viewer's granted scopes, as `page.data.effectivePermissions` carries them. */
   grantedScopes: readonly string[];
+  /** Whether the viewer may read only the last 24 hours. */
+  limitTo24Hours?: boolean;
   /** How many tenants the viewer can switch between. */
   tenantCount: number;
   /** Whether this host serves the cross-tenant dashboard rather than one tenant. */
@@ -124,11 +131,51 @@ export interface NavViewer {
   wrappedAvailable?: boolean;
 }
 
+/** What of a viewer decides the pages they are offered, read from `page.data` in one place. */
+export function navViewer(
+  session: Pick<NavViewer, "user" | "isGuestSession" | "isPlatformAdmin">,
+  data: DemoSubjectGrant & {
+    effectivePermissions?: readonly string[] | null;
+    limitTo24Hours?: boolean;
+  }
+): Omit<NavViewer, "tenantCount" | "tenantless" | "wrappedAvailable"> {
+  return {
+    user: session.user,
+    isGuestSession: session.isGuestSession,
+    isPlatformAdmin: session.isPlatformAdmin,
+    canReadTeams: demoSubjectAccess(data).canReadTeams,
+    grantedScopes: data.effectivePermissions ?? [],
+    limitTo24Hours: data.limitTo24Hours,
+  };
+}
+
 /** Entries a guest link session keeps. */
 const GUEST_NAV: readonly NavItemId[] = ["dashboard", "calendar", "time-spans", "reports"];
 
+interface ShareNavEntry {
+  id: NavItemId;
+  /** Every scope the share must hold, on top of the entry's own `scope`. */
+  scopes?: readonly string[];
+  /** Left out of a share limited to the last 24 hours. */
+  fullHistory?: boolean;
+}
+
 /** Entries the public share view keeps, before each is held to its own scope. */
-const PUBLIC_SHARE_NAV: readonly NavItemId[] = ["dashboard", "reports"];
+const PUBLIC_SHARE_NAV: readonly ShareNavEntry[] = [
+  { id: "dashboard" },
+  // The last 24 hours would leave all but two days of the month empty.
+  { id: "calendar", scopes: ["glucose.read", "reports.read"], fullHistory: true },
+  { id: "reports" },
+];
+
+function keptOnShare(item: NavItem, viewer: NavViewer): boolean {
+  const entry = PUBLIC_SHARE_NAV.find(({ id }) => id === item.id);
+  return (
+    entry !== undefined &&
+    !(entry.fullHistory && viewer.limitTo24Hours) &&
+    satisfiesAllScopes(viewer.grantedScopes, entry.scopes ?? [])
+  );
+}
 
 /** The entries whose scope, if any, the viewer holds. */
 function withinScope(items: NavItem[], viewer: NavViewer): NavItem[] {
@@ -154,7 +201,7 @@ export function readOnlyNav(items: NavItem[], viewer: NavViewer): NavItem[] | nu
   if (viewer.user) return null;
 
   return withinScope(
-    items.filter((item) => PUBLIC_SHARE_NAV.includes(item.id)),
+    items.filter((item) => keptOnShare(item, viewer)),
     viewer
   );
 }
@@ -212,6 +259,7 @@ export function buildAppNavigation(viewer: NavViewer): NavItem[] {
         ...getSidebarReportItems({
           grantedScopes: viewer.grantedScopes,
           anonymous: !viewer.user,
+          share: !viewer.user && !viewer.isGuestSession,
         }),
       ],
     },
@@ -268,6 +316,13 @@ export function buildAppNavigation(viewer: NavViewer): NavItem[] {
       icon: Utensils,
     },
     {
+      id: "notes",
+      title: "Notes",
+      href: "/notes",
+      icon: StickyNote,
+      scope: "treatments.read",
+    },
+    {
       id: "tools",
       title: "Tools",
       icon: Wrench,
@@ -298,6 +353,13 @@ export function buildAppNavigation(viewer: NavViewer): NavItem[] {
         { title: "Trackers", href: "/trackers", icon: Timer },
         { title: "Notifications", href: "/notifications", icon: Inbox },
       ],
+    },
+    {
+      id: "body-sites",
+      title: "Body sites",
+      href: "/sites",
+      icon: MapPin,
+      scope: "devices.read",
     },
     {
       id: "community",
@@ -331,4 +393,24 @@ export function buildAppNavigation(viewer: NavViewer): NavItem[] {
   }
 
   return visible;
+}
+
+/**
+ * Whether the sidebar of a read-only viewer leads to an address, or `null` for a member. Any other
+ * list of pages holds itself to it, so it offers such a viewer nothing the menu withholds. An entry
+ * leads to the pages below its own too, unless it is `strict`.
+ */
+export function readOnlyMenu(
+  viewer: ReturnType<typeof navViewer>
+): ((href: string) => boolean) | null {
+  if (viewer.user && !viewer.isGuestSession) return null;
+
+  const links = buildAppNavigation({ ...viewer, tenantCount: 0, tenantless: false }).flatMap(
+    (item): Pick<NavItem, "href" | "strict">[] => [item, ...(item.children ?? [])]
+  );
+  return (href) =>
+    links.some(
+      (link) =>
+        link.href === href || (!!link.href && !link.strict && href.startsWith(`${link.href}/`))
+    );
 }

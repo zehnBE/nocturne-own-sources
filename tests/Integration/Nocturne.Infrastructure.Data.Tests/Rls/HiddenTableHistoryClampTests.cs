@@ -40,7 +40,9 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
         "device_clock_observations",
         "alert_excursion_mutes",
         "alert_deliveries",
+        "alert_showings",
         "wrapped_links",
+        "alert_hold_backs",
     ];
 
     [Theory]
@@ -241,6 +243,19 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
             StartedAt = now.AddHours(-30), EndedAt = now.AddHours(-1),
         };
         db.AlertExcursions.AddRange(openSinceThreeDays, endedTwoDaysAgo, endedAnHourAgo);
+        db.AlertHoldBacks.AddRange(
+            HoldBack(visible: true, startedAt: now.AddDays(-3), endedAt: null),
+            HoldBack(visible: true, startedAt: now.AddHours(-30), endedAt: now.AddHours(-1)),
+            HoldBack(visible: false, startedAt: now.AddDays(-4), endedAt: now.AddDays(-2)));
+        AlertHoldBackEntity HoldBack(bool visible, DateTime startedAt, DateTime? endedAt) => new()
+        {
+            Id = Track("alert_hold_backs", visible),
+            AlertRuleId = rule.Id,
+            HeldBackById = Guid.CreateVersion7(),
+            HeldBackByName = "other",
+            StartedAt = startedAt,
+            EndedAt = endedAt,
+        };
         var openInstance = new AlertInstanceEntity
         {
             Id = Track("alert_instances", true), AlertExcursionId = openSinceThreeDays.Id, TriggeredAt = now.AddDays(-3),
@@ -263,6 +278,14 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
             new AlertExcursionMuteEntity { Id = Track("alert_excursion_mutes", true), SubjectId = member.Id, AlertExcursionId = openSinceThreeDays.Id, CreatedAt = now.AddDays(-3) },
             new AlertExcursionMuteEntity { Id = Track("alert_excursion_mutes", false), SubjectId = member.Id, AlertExcursionId = endedTwoDaysAgo.Id, CreatedAt = now.AddDays(-4) },
             new AlertExcursionMuteEntity { Id = Track("alert_excursion_mutes", true), SubjectId = member.Id, AlertExcursionId = endedAnHourAgo.Id, CreatedAt = now.AddHours(-30) });
+
+        AlertShowingEntity Showing(AlertExcursionEntity excursion, bool visibleWhenClamped) => new()
+        {
+            Id = Track("alert_showings", visibleWhenClamped), AlertExcursionId = excursion.Id,
+            ClientDeviceId = Guid.CreateVersion7(), ShownAt = excursion.StartedAt,
+        };
+        db.AlertShowings.AddRange(
+            Showing(openSinceThreeDays, true), Showing(endedTwoDaysAgo, false), Showing(endedAnHourAgo, true));
 
         AlertDeliveryEntity Delivery(AlertInstanceEntity instance, bool visibleWhenClamped, string status) => new()
         {

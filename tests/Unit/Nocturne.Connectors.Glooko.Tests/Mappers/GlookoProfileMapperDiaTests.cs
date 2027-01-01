@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Moq;
 using Nocturne.Connectors.Glooko.Mappers;
 using Nocturne.Connectors.Glooko.Models;
+using Nocturne.Core.Models.V4;
 using Xunit;
 
 namespace Nocturne.Connectors.Glooko.Tests.Mappers;
@@ -40,10 +41,13 @@ public class GlookoProfileMapperDiaTests
         },
     };
 
-    [Fact]
-    public void AProfileWithNoActiveInsulinTime_HasNoDia()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0.0)]
+    public void AProfileWithNoActiveInsulinTime_HasNoDia(double? hours)
     {
-        var profiles = _mapper.TransformDeviceSettingsToProfiles(Settings(null));
+        var profiles = _mapper.TransformDeviceSettingsToProfiles(
+            Settings(hours is { } sent ? new GlookoV3GeneralSettings { ActiveInsulinTime = sent } : null), GlucoseUnit.MgDl);
 
         profiles.Single().Store["A"].Dia.Should().BeNull();
     }
@@ -52,8 +56,9 @@ public class GlookoProfileMapperDiaTests
     public void AProfileWithAnActiveInsulinTime_TakesIt()
     {
         var profiles = _mapper.TransformDeviceSettingsToProfiles(
-            Settings(new GlookoV3GeneralSettings { ActiveInsulinTime = 4.5 }));
+            Settings(new GlookoV3GeneralSettings { ActiveInsulinTime = 4.5 }), GlucoseUnit.MgDl);
 
         profiles.Single().Store["A"].Dia.Should().Be(4.5);
+        profiles.Single().IsExternallyManaged.Should().BeTrue("else the primary insulin of the person sets the DIA");
     }
 }

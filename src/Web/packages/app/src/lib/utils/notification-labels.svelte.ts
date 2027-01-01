@@ -2,6 +2,7 @@ import {
   InAppNotificationType,
   NotificationActionId,
   NotificationLabel,
+  RefusedKeyKind,
   type InAppNotificationDto,
   type NotificationActionDto,
 } from "@nocturne/api-client";
@@ -11,12 +12,28 @@ import { canChangeAlertRules } from "#lib/authorization/alert-rules.js";
 import { satisfiesScope } from "#lib/authorization/scopes.js";
 import { toDayString } from "./date-range.js";
 import { metadataNumber, metadataText } from "./notification-metadata.js";
+import { pluralFor } from "./plural-for.js";
+import { isStringEnumMember } from "./type-guards.js";
+
+const keyInRecords = (key?: string) =>
+  key
+    ? `The API key ${key} was in the text of old records. Nocturne removed it there. Make a new key and delete this one.`
+    : "An API key was in the text of old records. Nocturne removed it there. Make a new key and delete the old one.";
+
+const memberKeyInRecords = (key?: string) =>
+  key
+    ? `The API key ${key} of a member was in the text of old records. Nocturne removed it there. Tell the member to make a new key and delete this one.`
+    : "The API key of a member was in the text of old records. Nocturne removed it there. Tell the member to make a new key and delete the old one.";
+
+const checkApiTokens = () =>
+  "An API token made or read with the old key still works after that, so check the API tokens in Connections too.";
 
 // Some notifications are created by the backend with i18n keys for their title,
 // subtitle, and action labels (the backend has no copy layer; per project
 // convention strings live on the frontend). This maps those keys to human text.
 // Any value not in the map is returned unchanged, so notifications that already
-// carry human-readable text render as-is.
+// carry human-readable text render as-is. The desktop app shows a shorter text
+// of its own: see DeviceNotificationText in the API.
 const labelTexts = (): Record<NotificationLabel, string> => ({
   [NotificationLabel.CompressionLowDetected]: "Compression low detected",
   [NotificationLabel.CompressionLowDetectedSubtitle]:
@@ -29,11 +46,17 @@ const labelTexts = (): Record<NotificationLabel, string> => ({
   [NotificationLabel.KeyRingUnencrypted]: "Set DATA_PROTECTION_KEY on the server",
   [NotificationLabel.KeyRingUnencryptedSubtitle]:
     "The keys that protect authenticator app secrets, sign-in provider (OIDC) client secrets and the server signing key are not encrypted in the database. A person with a copy of the database can read them. Set DATA_PROTECTION_KEY on the server. Then start Nocturne again.",
+  [NotificationLabel.DatabaseDiskLow]: "The disk of the database is almost full",
+  [NotificationLabel.DatabaseDiskLowSubtitle]:
+    "Less than 2 GB is free on the disk that holds the database. When the disk is full, Nocturne stops: it stores no readings and sends no alerts. Make space on this disk.",
   [NotificationLabel.OpenConnectors]: "Open connectors",
   [NotificationLabel.OpenConnector]: "Open the connector",
   [NotificationLabel.MyLifeCloudEnding]: "mylife Cloud ends",
   [NotificationLabel.MyLifeCloudEndingSubtitle]:
     "The end date is December 31, 2026 in Australia and Canada, and soon in other countries. Open the mylife connector to copy your older history while mylife Cloud answers. The page also tells you how to get new data through Glooko.",
+  [NotificationLabel.FingerSticksOnly]: "Glucose alerts need a sensor",
+  [NotificationLabel.FingerSticksOnlySubtitle]:
+    "Nocturne gets finger sticks from Tidepool, but no sensor readings. Glucose alerts and time in range use only sensor readings, so they do not work without a sensor. Nocturne shows your finger sticks as BG checks.",
   [NotificationLabel.OpenAlerts]: "Open alerts",
   [NotificationLabel.AlertUnevaluableSubtitle]:
     "This rule cannot run as set, so it sends no alerts.",
@@ -66,6 +89,7 @@ const labelTexts = (): Record<NotificationLabel, string> => ({
   [NotificationLabel.RelayEnding]: "Nocturne Relay stops",
   [NotificationLabel.RelayDown]: "Nocturne Relay does not send alerts",
   [NotificationLabel.RelayRestored]: "Nocturne Relay sends alerts again",
+  [NotificationLabel.FallbackFailed]: "A fallback channel does not work",
   [NotificationLabel.RelayDiscordNotLinked]: "Your Discord alerts do not arrive",
   [NotificationLabel.TeamRenamed]: "A team has a new name",
   [NotificationLabel.TeamStaffJoined]: "A team has new staff",
@@ -86,17 +110,37 @@ const labelTexts = (): Record<NotificationLabel, string> => ({
   [NotificationLabel.DeviceClockAheadSubtitle]:
     "A device sent data with a time more than 5 minutes after the current time. Alerts do not use this data until the current time is near that time. Set the clock on the device to the correct time.",
   [NotificationLabel.DeclaredZoneChanged]: "Timezone updated from your connected account",
-  [NotificationLabel.RejectedUploads]: "Some uploads could not be stored",
+  [NotificationLabel.RejectedUploads]: "Some uploads were not stored",
   [NotificationLabel.RejectedUploadsSubtitle]:
-    "An uploader sent a record Nocturne could not store. Most uploaders show it as saved, but it is not in your data. Open Rejected uploads to see the cause.",
+    "An uploader or a connector sent a record that Nocturne did not store, or stored only in part. Most uploaders show it as saved. Open Rejected uploads to see what is not in your data.",
+  [NotificationLabel.DosesUnread]: "Nocturne could not read a dose",
+  [NotificationLabel.DosesUnreadSubtitle]:
+    "The amount of insulin is missing from your data, so insulin on board is possibly too low. Check the dose in the app of your pump or pen.",
+  [NotificationLabel.BasalProgramUnread]: "Nocturne could not read your basal program",
+  [NotificationLabel.BasalProgramUnreadSubtitle]:
+    "Nocturne could not read a rate in the active basal program, so the basal rate in Nocturne is possibly wrong.",
+  [NotificationLabel.ConnectorSignInNeeded]: "A connector needs your action to sign in",
+  [NotificationLabel.ConnectorSignInNeededSubtitle]:
+    "Nocturne gets no data from it until you act. Open the connectors to see what to do.",
   [NotificationLabel.RawMmolProfileValues]: "Some profile values look like mmol/L",
   [NotificationLabel.RawMmolProfileValuesSubtitle]:
     "Some target or ISF values look like mmol/L values stored as mg/dL. These values change insulin and alert calculations. Go to your profile settings to check and correct them.",
+  [NotificationLabel.KeyRefused]: "Nocturne refused a key",
+  [NotificationLabel.KeyRefusedSubtitle]:
+    "An app or a device sent a key that is wrong, revoked or expired. Its data does not arrive. Set a correct key in the app.",
   [NotificationLabel.Dismiss]: "Dismiss",
   [NotificationLabel.Acknowledge]: "Acknowledge",
   [NotificationLabel.MuteForMe]: "Mute for me",
   [NotificationLabel.Accept]: "Accept",
   [NotificationLabel.ManageKeys]: "Manage keys",
+  [NotificationLabel.ApiKeyInRecords]: "Replace an API key",
+  [NotificationLabel.ApiKeyInRecordsSubtitle]: keyInRecords(),
+  [NotificationLabel.ApiKeyInRecordsMemberSubtitle]: memberKeyInRecords(),
+  [NotificationLabel.ApiKeyInRecordsFullAccessSubtitle]: `${keyInRecords()} ${checkApiTokens()}`,
+  [NotificationLabel.ApiKeyInRecordsMemberFullAccessSubtitle]: `${memberKeyInRecords()} ${checkApiTokens()}`,
+  [NotificationLabel.RotateApiKey]: "Rotate your API key",
+  [NotificationLabel.RotateApiKeySubtitle]:
+    "Your API key has full access. Create a key for each device, and give each key only the access that it needs.",
   [NotificationLabel.MembershipApproved]: "Your membership request was approved",
   [NotificationLabel.MembershipDenied]: "Your membership request was denied",
   [NotificationLabel.DeclaredZoneChangedSubtitle]:
@@ -139,6 +183,63 @@ function mealMatchText({ metadata, format }: LabelValues): string | undefined {
   return `Confirm you ate "${food}" on ${date} at ${at}`;
 }
 
+const refusedKeyTexts = (label: string | undefined): Record<RefusedKeyKind, string> => ({
+  [RefusedKeyKind.UnknownKey]: "unknown key",
+  [RefusedKeyKind.RevokedKey]: label ? `revoked key ${label}` : "revoked key",
+  [RefusedKeyKind.ExpiredKey]: label ? `expired key ${label}` : "expired key",
+  [RefusedKeyKind.RevokedAppConnection]: label
+    ? `revoked app connection ${label}`
+    : "revoked app connection",
+  [RefusedKeyKind.ExpiredAppConnection]: label
+    ? `expired app connection ${label}`
+    : "expired app connection",
+  [RefusedKeyKind.PausedMemberKey]: label
+    ? `key ${label} of a paused member`
+    : "key of a paused member",
+  [RefusedKeyKind.PausedMemberAppConnection]: label
+    ? `app connection ${label} of a paused member`
+    : "app connection of a paused member",
+});
+
+function refusedKeyLine(line: Metadata, locale: string | undefined): string | undefined {
+  const plural = pluralFor(locale);
+  const count = metadataNumber(line, "count");
+  const kind = metadataText(line, "key");
+  if (count === undefined || !isStringEnumMember(RefusedKeyKind, kind)) return undefined;
+  const key = refusedKeyTexts(metadataText(line, "label"))[kind];
+  const sender = [metadataText(line, "address"), metadataText(line, "app"), key]
+    .filter(Boolean)
+    .join(", ");
+  // The sender's words stay out of the plural message, whose "#" stands for the number.
+  return `${plural(count, ["Refused # time:", "Refused # times:"])} ${sender}`;
+}
+
+/** The total and then one line for each sender, the latest first. */
+function refusedKeysText({ metadata, format }: LabelValues): string | undefined {
+  const plural = pluralFor(format.locale);
+  const count = metadataNumber(metadata, "refusedCount");
+  const lines = metadata?.["refusedKeys"];
+  if (count === undefined || !Array.isArray(lines)) return undefined;
+  const total =
+    metadata?.["refusedOnlyPausedMembers"] === true
+      ? plural(count, [
+          "Nocturne refused # request with the key of a paused member. A new key does not help.",
+          "Nocturne refused # requests with the key of a paused member. A new key does not help.",
+        ])
+      : metadata?.["refusedPausedMember"] === true
+        ? plural(count, [
+            "Nocturne refused # request, because the key was wrong, revoked or expired, or the member is paused. Set a correct key in the app. A new key does not help a paused member.",
+            "Nocturne refused # requests, because the key was wrong, revoked or expired, or the member is paused. Set a correct key in the app. A new key does not help a paused member.",
+          ])
+        : plural(count, [
+            "Nocturne refused # request, because the key was wrong, revoked or expired. Set a correct key in the app.",
+            "Nocturne refused # requests, because the key was wrong, revoked or expired. Set a correct key in the app.",
+          ]);
+  return [total, ...lines.map((line) => refusedKeyLine(line, format.locale))]
+    .filter(Boolean)
+    .join("\n");
+}
+
 /**
  * The text of a label that is worded with values from the notification's metadata, or undefined
  * when the label takes none or a value is missing.
@@ -163,8 +264,18 @@ function labelTextWithValues(label: string, values: LabelValues): string | undef
       const requester = metadataText(metadata, "requesterName");
       return requester && `Membership request from ${requester}`;
     }
+    case NotificationLabel.ApiKeyInRecordsSubtitle:
+      return keyInRecords(metadataText(metadata, "keyName"));
+    case NotificationLabel.ApiKeyInRecordsMemberSubtitle:
+      return memberKeyInRecords(metadataText(metadata, "keyName"));
+    case NotificationLabel.ApiKeyInRecordsFullAccessSubtitle:
+      return `${keyInRecords(metadataText(metadata, "keyName"))} ${checkApiTokens()}`;
+    case NotificationLabel.ApiKeyInRecordsMemberFullAccessSubtitle:
+      return `${memberKeyInRecords(metadataText(metadata, "keyName"))} ${checkApiTokens()}`;
     case NotificationLabel.MealMatchSuggested:
       return mealMatchText(values);
+    case NotificationLabel.KeyRefusedSubtitle:
+      return refusedKeysText(values);
     case NotificationLabel.MealMatchSuggestedSubtitle: {
       const meal = metadataText(metadata, "mealName");
       if (!meal) return undefined;
@@ -173,11 +284,29 @@ function labelTextWithValues(label: string, values: LabelValues): string | undef
       const carbs = grams.toLocaleString(format.locale, { maximumFractionDigits: 0 });
       return `${meal} · ${carbs}g carbs · via MyFitnessPal`;
     }
+    case NotificationLabel.ConnectorSignInNeeded: {
+      const connector = metadataText(metadata, "connectorName");
+      return connector && `${connector} needs your action to sign in`;
+    }
     case NotificationLabel.AlertResolvedAfterSubtitle: {
       const minutes = metadataNumber(metadata, "resolvedAfterMinutes");
       return minutes === undefined
         ? undefined
         : `Resolved after ${minutes.toLocaleString(format.locale)} min`;
+    }
+    case NotificationLabel.DosesUnread: {
+      const count = metadataNumber(metadata, "unreadCount");
+      const connector = metadataText(metadata, "connectorName");
+      if (count === undefined || !connector) return undefined;
+      return `Doses from ${connector} that Nocturne could not read: ${count.toLocaleString(format.locale)}`;
+    }
+    case NotificationLabel.BasalProgramUnreadSubtitle: {
+      const connector = metadataText(metadata, "connectorName");
+      const program = metadataText(metadata, "basalProgramName");
+      if (!connector || !program) return undefined;
+      return metadataText(metadata, "keepsEarlierVersion") === "true"
+        ? `Nocturne could not read a rate in the active basal program "${program}" from ${connector}. It uses the last version that it could read, and the pump possibly runs other rates.`
+        : `Nocturne could not read a rate in the active basal program "${program}" from ${connector}, and it has no earlier version. There is no basal rate for this program.`;
     }
     default:
       return undefined;
@@ -237,7 +366,7 @@ export function resolveNotificationLabel(
 
 /**
  * Whether the notification comes from outside Nocturne: its title, body and link label are the
- * sender's own text, shown as written even when they look like a label.
+ * sender's own text.
  */
 export function isExternalNotice(notification: InAppNotificationDto): boolean {
   return (
@@ -246,13 +375,36 @@ export function isExternalNotice(notification: InAppNotificationDto): boolean {
   );
 }
 
+/**
+ * Whether the title is text a person wrote, the name of an alert rule or what a sender outside
+ * Nocturne sent: shown as written even when it looks like a label.
+ */
+function titleIsAPersonsWords(notification: InAppNotificationDto): boolean {
+  return (
+    isExternalNotice(notification) ||
+    notification.type === InAppNotificationType.AlertFiring ||
+    notification.type === InAppNotificationType.AlertUnevaluable ||
+    notification.type === InAppNotificationType.AlertHeld
+  );
+}
+
+/** As {@link titleIsAPersonsWords}, for the subtitle: a request to join has the requester's message. */
+function subtitleIsAPersonsWords(notification: InAppNotificationDto): boolean {
+  return (
+    isExternalNotice(notification) ||
+    notification.type === InAppNotificationType.MembershipRequested
+  );
+}
+
 /** The title a reader sees, with its values in the reader's `format`. */
 export function notificationTitle(notification: InAppNotificationDto, format: ChartFormat): string {
-  if (isExternalNotice(notification)) return notification.title ?? "";
-  return (
-    resolveNotificationLabel(notification.title, [], { metadata: notification.metadata, format }) ||
-    "Notification"
-  );
+  const title = titleIsAPersonsWords(notification)
+    ? notification.title
+    : resolveNotificationLabel(notification.title, [], {
+        metadata: notification.metadata,
+        format,
+      });
+  return title || "Notification";
 }
 
 /**
@@ -264,7 +416,7 @@ export function notificationSubtitle(
   format: ChartFormat,
   granted?: readonly string[]
 ): string {
-  if (isExternalNotice(notification)) return notification.subtitle ?? "";
+  if (subtitleIsAPersonsWords(notification)) return notification.subtitle ?? "";
   return resolveNotificationLabel(notification.subtitle, granted, {
     metadata: notification.metadata,
     format,

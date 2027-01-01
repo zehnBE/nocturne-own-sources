@@ -21,6 +21,20 @@ public static class UploadedAppFields
     /// <summary>The key a treatment names its uploading app under.</summary>
     public const string AppKey = "app";
 
+    /// <summary>What AAPS sends as <c>app</c>, on v3.</summary>
+    public const string AapsApp = "AAPS";
+
+    /// <summary>What AAPS sends as <c>enteredBy</c>, on v1, at times with more behind it.</summary>
+    public const string AapsEnteredBy = "openaps://AndroidAPS";
+
+    /// <summary>What Loop sends as <c>enteredBy</c>, with the name of the phone behind it.</summary>
+    public const string LoopEnteredBy = "loop://";
+
+    /// <summary>Whether AAPS uploaded the record these were sent with.</summary>
+    public static bool IsAaps(string? app, string? enteredBy) =>
+        string.Equals(app, AapsApp, StringComparison.OrdinalIgnoreCase)
+        || enteredBy?.StartsWith(AapsEnteredBy, StringComparison.OrdinalIgnoreCase) == true;
+
     /// <summary>The <c>app</c> the treatment was uploaded with, when it is a string.</summary>
     public static string? AppOf(Treatment treatment) =>
         KeptField.String(KeptField.Nullable(treatment.AdditionalProperties), AppKey);

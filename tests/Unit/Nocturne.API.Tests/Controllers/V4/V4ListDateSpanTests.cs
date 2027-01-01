@@ -2,6 +2,7 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Moq;
+using Nocturne.API.Services.V4;
 using Nocturne.API.Controllers.V4;
 using Nocturne.API.Controllers.V4.Analytics;
 using Nocturne.API.Controllers.V4.Base;
@@ -13,7 +14,6 @@ using Nocturne.API.Tests.Infrastructure;
 using Nocturne.Core.Contracts.Devices;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Profiles;
-using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Contracts.Sleep;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4;
@@ -117,7 +117,6 @@ public class V4ListDateSpanTests
             Mock.Of<ICarbIntakeRepository>(),
             Mock.Of<IBolusRepository>(),
             Mock.Of<ITreatmentFoodService>(),
-            Mock.Of<IFoodRepository>(),
             mealRead.Object)
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },

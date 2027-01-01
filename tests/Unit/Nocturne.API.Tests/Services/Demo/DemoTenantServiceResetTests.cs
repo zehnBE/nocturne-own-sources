@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
@@ -44,6 +45,9 @@ public class DemoTenantServiceResetTests : IDisposable
     private readonly FakeTimeProvider _time = new(new DateTimeOffset(2031, 5, 6, 7, 8, 9, TimeSpan.Zero));
     private readonly InMemoryGoals _goals;
     private readonly DemoTenantService _service;
+    private readonly Mock<ITenantCache> _tenantCache = new();
+    private readonly MemoryCache _rows = new(new MemoryCacheOptions());
+    private LandedWipeThrows? _wipeFault;
 
     public DemoTenantServiceResetTests()
     {
@@ -52,7 +56,9 @@ public class DemoTenantServiceResetTests : IDisposable
 
         var dbFactory = new Mock<IDbContextFactory<NocturneDbContext>>();
         dbFactory.Setup(f => f.CreateDbContextAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => _db.CreateContext());
+            .ReturnsAsync(() => _wipeFault is null
+                ? _db.CreateContext()
+                : new NocturneDbContext(new DbContextOptionsBuilder<NocturneDbContext>(_db.Options).AddInterceptors(_wipeFault).Options));
 
         // Stand in for the real re-seed, which recreates the seed roles and the Public
         // membership that ConfigureAccessAsync then grants on top.
@@ -83,15 +89,61 @@ public class DemoTenantServiceResetTests : IDisposable
             contexts, new TenantRepository(contexts), members, subjects, deletion,
             new EfFirstPartyTokenRepository(dbFactory.Object.AsNocturneFactory()),
             _tenantService.Object,
-            TestPublicAccessCache.Create(),
-            Mock.Of<ITenantCache>(),
+            new PublicAccessCacheService(_rows, members, NullLogger<PublicAccessCacheService>.Instance),
+            _tenantCache.Object,
             _time,
             _logger.Object, AccountLinkRoutes.Off,
             new Nocturne.API.Services.Auth.GrantRevocationService(new Nocturne.API.Services.Auth.GuestSessionCacheService(new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions())), new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions())),
-            new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()),
+            _rows,
             views.Object,
             rules.Object,
             _goals.Scopes());
+    }
+
+    /// <summary>Throws once the commit that puts a wiped tenant's row back has landed.</summary>
+    private sealed class LandedWipeThrows : ISaveChangesInterceptor, IDbTransactionInterceptor
+    {
+        private bool _wiping;
+
+        public ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            _wiping |= eventData.Context!.ChangeTracker.Entries<TenantEntity>().Any(e => e.State == EntityState.Deleted);
+            return ValueTask.FromResult(result);
+        }
+
+        public Task TransactionCommittedAsync(
+            System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData, CancellationToken cancellationToken = default) =>
+            _wiping ? throw new IOException("The connection was lost after the commit.") : Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task AWipeThatLandedAndThrewStillClearsEveryCopyOfTheSite()
+    {
+        var tenantId = SeedDemoTenant();
+        string[] keys = [Nocturne.API.Multitenancy.TenantResolutionMiddleware.TenantCacheKey(DemoSlug), $"share-token:{ShareToken}", $"public-permissions:{tenantId}"];
+        foreach (var key in keys)
+            _rows.Set(key, "stale");
+        _wipeFault = new LandedWipeThrows();
+
+        await FluentActions.Awaiting(() => _service.ResetAsync()).Should().ThrowAsync<IOException>();
+
+        keys.Where(key => _rows.TryGetValue(key, out _)).Should().BeEmpty();
+        _tenantCache.Verify(c => c.RemoveTenantAsync(tenantId, CancellationToken.None), Times.AtLeastOnce);
+    }
+
+    [Fact]
+    public async Task ResetAsync_WhoseProvisionAfterAFailureFailsToo_ThrowsTheFirstFailureAndLogsTheOther()
+    {
+        SeedDemoTenant();
+        _tenantCache.Setup(c => c.RemoveTenantAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("The wipe failed"));
+        _tenantService.Setup(t => t.SeedAfterResetAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException("The provision failed"));
+
+        await FluentActions.Awaiting(() => _service.ResetAsync()).Should().ThrowAsync<IOException>();
+
+        VerifyLogged(LogLevel.Error, "after a failed reset", typeof(TimeoutException), Times.Once());
     }
 
     [Fact]
@@ -413,6 +465,24 @@ public class DemoTenantServiceResetTests : IDisposable
         config.NextVisitorResetAt.Should().Be(NextVisitorReset);
         config.BackfillDays.Should().Be(90);
         config.LastResetAt.Should().NotBeNull();
+        config.NextResetAt.Should().BeNull("the reset that was due is done, and the demo service records the next one after its seed");
+    }
+
+    [Fact]
+    public async Task ProvisionAsync_LeavesATenantThatIsNotADemoAsItIs()
+    {
+        var tenantId = SeedDemoTenant();
+        await using (var db = _db.CreateContext())
+        {
+            await db.Tenants.ExecuteUpdateAsync(t => t.SetProperty(x => x.IsDemo, false).SetProperty(x => x.AllowPublicDocs, false));
+            await db.TenantMembers.Where(m => m.Username == DemoTenantService.DemoMemberUsername).ExecuteDeleteAsync();
+        }
+
+        await _service.ProvisionAsync(tenantId);
+
+        await using var after = _db.CreateContext();
+        (await after.Tenants.SingleAsync()).AllowPublicDocs.Should().BeFalse();
+        (await after.TenantMembers.AnyAsync(m => m.Username == DemoTenantService.DemoMemberUsername)).Should().BeFalse();
     }
 
     [Fact]
@@ -562,7 +632,9 @@ public class DemoTenantServiceResetTests : IDisposable
             db.TeamTenantAccess.Add(access);
             db.TeamTenantAccessRoles.Add(new TeamTenantAccessRoleEntity
             {
-                Id = Guid.CreateVersion7(), TeamTenantAccessId = access.Id, TenantRoleId = role.Id,
+                Id = Guid.CreateVersion7(),
+                TeamTenantAccessId = access.Id,
+                TenantRoleId = role.Id,
             });
             await db.SaveChangesAsync();
         }
@@ -793,12 +865,19 @@ public class DemoTenantServiceResetTests : IDisposable
             db.Add(new TenantEntity { Id = otherTenantId, Slug = "alice", DisplayName = "Alice", IsActive = true });
             db.TenantRoles.Add(new TenantRoleEntity
             {
-                Id = ownerRoleId, TenantId = otherTenantId, Name = "Owner", Slug = RoleSeeds.Owner, Permissions = [Scope.FullAccess], IsSystem = true,
+                Id = ownerRoleId,
+                TenantId = otherTenantId,
+                Name = "Owner",
+                Slug = RoleSeeds.Owner,
+                Permissions = [Scope.FullAccess],
+                IsSystem = true,
             });
             db.TenantMembers.Add(new TenantMemberEntity { Id = memberId, TenantId = otherTenantId, SubjectId = subjectId });
             db.TenantMemberRoles.Add(new TenantMemberRoleEntity
             {
-                Id = Guid.CreateVersion7(), TenantMemberId = memberId, TenantRoleId = ownerRoleId,
+                Id = Guid.CreateVersion7(),
+                TenantMemberId = memberId,
+                TenantRoleId = ownerRoleId,
             });
             db.SaveChanges();
         }

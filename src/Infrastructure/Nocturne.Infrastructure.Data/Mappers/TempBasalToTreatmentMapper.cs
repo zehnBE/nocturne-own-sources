@@ -17,6 +17,9 @@ public static class TempBasalToTreatmentMapper
     /// <returns>A Treatment representation of the TempBasal</returns>
     public static Treatment ToTreatment(TempBasal tempBasal)
     {
+        if (tempBasal.ExtendedBolusRate is not null)
+            return ToComboBolus(tempBasal);
+
         var rate = tempBasal.DeliveredRate();
         // A Nightscout client takes absolute over percent, so a relative temp serves none
         var relative = tempBasal.Percent is not null && tempBasal.Origin != TempBasalOrigin.Suspended;
@@ -65,8 +68,41 @@ public static class TempBasalToTreatmentMapper
         treatment.AdditionalProperties[TempBasalOriginProvenance.EvidenceField] =
             TempBasalOriginProvenance.EvidenceOf(tempBasal).ToString();
         if (tempBasal.ScheduledRate.HasValue)
-            treatment.AdditionalProperties["scheduledRate"] = tempBasal.ScheduledRate.Value;
+            treatment.AdditionalProperties[ScheduledRateField] = tempBasal.ScheduledRate.Value;
 
+        return treatment;
+    }
+
+    private const string ScheduledRateField = "scheduledRate";
+
+    /// <summary>
+    /// Takes the scheduled rate off a treatment served to a public share: it is a therapy setting, and no share is given
+    /// those, though the record of a temp basal can hold it.
+    /// </summary>
+    public static void WithholdScheduledRate(Treatment? treatment) =>
+        treatment?.AdditionalProperties?.Remove(ScheduledRateField);
+
+    /// <summary>The Combo Bolus of an extended bolus given with nothing at once, as uploaded.</summary>
+    private static Treatment ToComboBolus(TempBasal extended)
+    {
+        var treatment = new Treatment
+        {
+            Id = extended.Id.ToString(),
+            LegacyId = extended.LegacyId,
+            RecordId = extended.Id,
+            Mills = extended.StartMills,
+            SrvCreated = extended.CreatedAt.ToMills(),
+            SrvModified = extended.ModifiedAt.ToMills(),
+            EventType = TreatmentUploadedEventType.Of(extended.AdditionalProperties) ?? TreatmentTypes.ComboBolus,
+            PreBolus = TreatmentUploadedPreBolus.Of(extended.AdditionalProperties),
+            UtcOffset = extended.UtcOffset,
+            DataSource = extended.DataSource,
+            AdditionalProperties = TreatmentClientId.ToTreatment(extended.AdditionalProperties),
+            RawTimestamp = TreatmentUploadedTimestamp.Of(extended.AdditionalProperties),
+        };
+        TempBasalUploadedFields.Restore(treatment, extended);
+        ExtendedBolusPart.Restore(treatment, extended);
+        UploadedRest.Restore(treatment, extended.AdditionalProperties, UploadedRest.DoseOf(extended));
         return treatment;
     }
 

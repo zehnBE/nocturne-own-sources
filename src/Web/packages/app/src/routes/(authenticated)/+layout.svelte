@@ -6,8 +6,10 @@
     displayedGlucose,
     keepSummaryFresh,
     keptSummary,
-    isCurrentReadingStale,
+    isShownReadingStale,
   } from "#lib/stores/current-glucose-status.svelte.js";
+  import { serverTime } from "#lib/stores/server-clock.svelte.js";
+  import { relativeAge } from "#lib/utils/formatting.js";
   import { heldReadingOf } from "#lib/stores/first-reading.js";
   import { isNewDocument } from "#lib/utils/served-with-document.js";
   import { getGlucoseTileVariant } from "#lib/utils/glucose-status.js";
@@ -52,6 +54,8 @@
   import { toast } from "svelte-sonner";
   import { WELCOME_PARAM } from "#lib/components/members/welcome.js";
   import { page } from "$app/state";
+  import { DashboardOnPhone } from "#lib/hooks/is-mobile.svelte.js";
+  import { colorTheme } from "#lib/stores/appearance-store.svelte.js";
   import { lazyComponent } from "#lib/utils/lazy-component.svelte.js";
   import { warmEngineWhenDue } from "#lib/engine-warm.svelte.js";
   import { CoachMarkProvider, coachmark } from "@nocturne/coach";
@@ -93,6 +97,7 @@
 
   const realtimeStore = createRealtimeStore(config);
   realtimeStore.readsLiveData = () => data.canViewRealtimeData;
+  realtimeStore.limitedToOneDay = () => data.limitTo24Hours === true;
   // svelte-ignore state_referenced_locally
   if (data.canViewRealtimeData) {
     realtimeStore.firstReading ??= page.data.firstReading ?? null;
@@ -151,6 +156,17 @@
     if (!tenantless && page.url.searchParams.has(WELCOME_PARAM)) joinWelcome.open = true;
   });
   let bannerStripHeight = $state(0);
+
+  const onPhone = new DashboardOnPhone(() => page.data.wideWindow);
+  // On a phone the field of the dashboard is its header, with the menu button in it (+page.svelte).
+  const fieldOnTop = $derived(
+    page.route.id === "/(authenticated)" &&
+      !tenantless &&
+      colorTheme.current !== "nightscout" &&
+      onPhone.current
+  );
+  /** The page did not render, and neither did its field. */
+  let pageFailed = $state(false);
 
   const importWatcher = createImportWatcher({
     ended: (state, status) => {
@@ -238,11 +254,10 @@
   });
 
   // Reactive updates when glucose changes or settings change
-  const timeSinceReading = $derived(realtimeStore.timeSinceReading);
-
   const isDisconnected = $derived(realtimeStore.connectionUnavailable);
-  const isStale = $derived(isCurrentReadingStale(realtimeStore));
   const glucose = displayedGlucose(realtimeStore);
+  const isStale = $derived(isShownReadingStale(realtimeStore, glucose));
+  const readingAge = $derived(relativeAge(glucose.mills, { now: serverTime(realtimeStore.now) }));
 
   $effect(() => {
     // Determine if we should update
@@ -250,7 +265,7 @@
     const bg = glucose.value;
 
     // Explicit dependencies for visual updates
-    const title = timeSinceReading;
+    const title = readingAge;
     const delta = glucose.bgDelta;
     const dir = glucose.direction;
     const variant = getGlucoseTileVariant(glucose.status);
@@ -317,7 +332,7 @@
       event.preventDefault();
       main.focus();
     }}
-    class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-100 focus:rounded-md focus:bg-background focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow-sm focus:ring-2 focus:ring-ring focus:outline-none print:hidden"
+    class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-100 focus:rounded-md focus:bg-background focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow-sm focus:ring-2 focus:ring-ring focus:outline-hidden print:hidden"
   >
     Skip to main content
   </a>
@@ -332,14 +347,18 @@
       tenantless={data.tenantless}
       tenantTargets={data.tenantTargets}
     />
-    <!-- --app-sticky-top is the top of the usable viewport below the app chrome (the visible
-         MobileHeader on a phone, where the banner strip scrolls away; the banner strip from md);
-         page-level sticky bars pin to it with the header's 300ms transition. -->
+    <!-- --app-alert-top is the lower edge of the visible MobileHeader on a phone, where the banner
+         strip scrolls away, and of the banner strip from md. The alert bar pins to it
+         (followAlertBar), and the glucose bar of the dashboard to --app-chrome-top, the lower edge
+         of the alert bar (followScroll). --app-sticky-top is the top of the usable viewport below
+         all of them; page-level sticky bars pin to it with the header's 300ms transition. -->
     <Sidebar.Inset
-      class="min-w-0 [--app-sticky-top:var(--mobile-header-offset,0px)] md:[--app-sticky-top:var(--app-banner-height)]"
+      class="min-w-0 [--app-alert-top:var(--mobile-header-offset,0px)] [--app-chrome-top:calc(var(--app-alert-top)+var(--alert-bar-height,0px))] [--app-sticky-top:calc(var(--app-chrome-top)+var(--glucose-bar-height,0px))] md:[--app-alert-top:var(--app-banner-height)]"
       style="--app-banner-height: {bannerStripHeight}px"
     >
-      <MobileHeader />
+      {#if !fieldOnTop || pageFailed}
+        <MobileHeader />
+      {/if}
       <div class="@container z-40 md:sticky md:top-0" bind:offsetHeight={bannerStripHeight}>
         {#if data.isDemo}
           <DemoBanner
@@ -372,7 +391,7 @@
       {/if}
       {#if !tenantless}
         {#if satisfiesScope(data.effectivePermissions ?? [], "alerts.read")}
-          <AlertSurfaces />
+          <AlertSurfaces belowHeader={!fieldOnTop} />
         {/if}
       {/if}
       {#if !tenantless && data.user && !data.isGuestSession && !data.isDemo}
@@ -384,12 +403,12 @@
       <main
         id="main-content"
         tabindex="-1"
-        class="@container/main flex-1 overflow-x-clip focus:outline-none"
+        class="@container/main flex-1 overflow-x-clip outline-none"
       >
         {#if joinWelcome.component}
           <joinWelcome.component />
         {/if}
-        <svelte:boundary>
+        <svelte:boundary onerror={() => (pageFailed = true)}>
           {@render children()}
 
           {#snippet failed(e, reset)}
@@ -412,7 +431,15 @@
                     >{stack}</pre>
                 {/if}
                 <div class="flex gap-2">
-                  <Button variant="outline" onclick={reset}>Retry</Button>
+                  <Button
+                    variant="outline"
+                    onclick={() => {
+                      pageFailed = false;
+                      reset();
+                    }}
+                  >
+                    Retry
+                  </Button>
                   <Button variant="ghost" href="/">Go home</Button>
                 </div>
               </Card.Content>

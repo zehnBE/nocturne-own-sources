@@ -121,7 +121,9 @@ public interface IStateSpanRepository
     /// to another category keeps it with its metadata. Any other connector's publish is weighed as
     /// <see cref="UpsertStateSpanAsync(StateSpan, WriteOrigin, CancellationToken)"/> weighs it, a span held by another source answering
     /// <see cref="StateSpanUpsert.HeldByAnotherSource"/>. A stored data exclusion is left as it is, and answers
-    /// <see cref="V4.Repositories.UpsertOutcome.Unchanged"/>, where the write would leave it with no end.
+    /// <see cref="V4.Repositories.UpsertOutcome.Unchanged"/>, where the write would leave it with no end. A stored span
+    /// of a record written with another scope is left as it is, also when it becomes one while the write runs, and answers
+    /// <see cref="StateSpanUpsert.Kept"/>.
     /// </summary>
     /// <returns>Per input span, what the upsert did with it.</returns>
     Task<IReadOnlyList<StateSpanUpsert>> BulkUpsertAsync(
@@ -134,7 +136,7 @@ public interface IStateSpanRepository
     /// the spans around them by the succession rule.
     /// </summary>
     /// <remarks>
-    /// A span's id is its original id when it has one, as <see cref="UpdateStateSpanAsync"/> matches it. A fold ends the
+    /// A span's id is its original id when it has one, as <see cref="UpdateStateSpanAsync(string, StateSpan, WriteOrigin, CancellationToken)"/> matches it. A fold ends the
     /// spans of other sources too, and hands back the source and category it read. A row that holds another by now was
     /// changed since, by a person or as another record's, and is not written: the fold's times were worked out for what
     /// it was.
@@ -240,6 +242,18 @@ public interface IStateSpanRepository
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// <see cref="UpdateStateSpanAsync(string, StateSpan, WriteOrigin, CancellationToken)"/> for a writer who may write
+    /// only the categories in <paramref name="writable"/>, one of which the span has to be stored in when it is written.
+    /// </summary>
+    /// <exception cref="StateSpanCategoryRefusedException">The stored span is in another category.</exception>
+    Task<StateSpan?> UpdateStateSpanAsync(
+        string id,
+        StateSpan stateSpan,
+        IReadOnlySet<StateSpanCategory> writable,
+        WriteOrigin origin,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Deletes a state span by ID, with every other copy in its duplicate group.
     /// </summary>
     /// <returns>The spans deleted, the requested one first; empty if not found.</returns>
@@ -249,9 +263,20 @@ public interface IStateSpanRepository
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// <see cref="DeleteStateSpanAsync(string, WriteOrigin, CancellationToken)"/> for a writer who may delete only spans
+    /// of the categories in <paramref name="writable"/>, one of which the span has to be stored in when it is deleted.
+    /// </summary>
+    /// <exception cref="StateSpanCategoryRefusedException">The span is in another category.</exception>
+    Task<IReadOnlyList<StateSpan>> DeleteStateSpanAsync(
+        string id,
+        IReadOnlySet<StateSpanCategory> writable,
+        WriteOrigin origin,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Deletes a state span by ID because the record that reported it is gone. A copy that reads hide behind
     /// another record's span goes alone, since that record still reports the span shown; any other span goes
-    /// as <see cref="DeleteStateSpanAsync"/> deletes it.
+    /// as <see cref="DeleteStateSpanAsync(string, WriteOrigin, CancellationToken)"/> deletes it.
     /// </summary>
     /// <returns>The spans deleted, the requested one first; empty if not found.</returns>
     Task<IReadOnlyList<StateSpan>> WithdrawStateSpanAsync(
@@ -278,6 +303,32 @@ public interface IStateSpanRepository
     /// <remarks>Reads past the caller's history clamp: a fold decides what it writes from them and answers none.</remarks>
     Task<IReadOnlySet<string>> GetDeletedPumpSuspensionsAsync(
         IReadOnlyCollection<string> keys, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The suspensions no stored record supports among the first <paramref name="count"/> the folds opened after
+    /// <paramref name="after"/>, by start then row id: those whose device status or Pump Suspend is stored deleted, or is an
+    /// event of another type now. One a person edited, as far back as the audit log goes, is not among them. Nor is one of a
+    /// status that a cleanup took: a delete of many by date, one that no person or app asked for, or one that left no status of
+    /// its device within a day before or after the suspension's start.
+    /// </summary>
+    /// <returns>Their keys, and the last suspension read, null when there are no more.</returns>
+    Task<(IReadOnlyList<string> Keys, (DateTime Start, Guid Id)? Last)> GetUnsupportedPumpSuspensionsAsync(
+        (DateTime Start, Guid Id)? after, int count, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Restores the suspension last stored under each of <paramref name="keys"/> when the system deleted it, a person had
+    /// edited it, and nothing is stored under the key since.
+    /// </summary>
+    Task<IReadOnlyList<RestoredPumpSuspension>> RestoreEditedPumpSuspensionsAsync(
+        IReadOnlyCollection<string> keys, WriteOrigin origin, CancellationToken cancellationToken = default);
+
+    /// <summary>Those of the spans <paramref name="recordIds"/> whose end a person changed.</summary>
+    /// <remarks>
+    /// It is known by the audit row the edit left under the span's id, so an edit older than the tenant's audit retention is
+    /// not seen.
+    /// </remarks>
+    Task<IReadOnlySet<Guid>> GetEndedByAPersonAsync(
+        IReadOnlyCollection<Guid> recordIds, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Whether a person corrected, at <paramref name="since"/> or later, the pump suspension that statuses from
@@ -387,7 +438,7 @@ public interface IStateSpanRepository
     /// Suspend a treatment was decomposed into. Each delete is attributed to the system, so a fold can open
     /// the span again under its key. The spans it ended are reopened, to be ended at their first live
     /// successor, so the fold's span ends them again when it is written again; unlike
-    /// <see cref="DeleteStateSpanAsync"/>, a deleted span's own end does not end them. No other span is deleted.
+    /// <see cref="DeleteStateSpanAsync(string, WriteOrigin, CancellationToken)"/>, a deleted span's own end does not end them. No other span is deleted.
     /// With <see cref="PumpFoldSpans.SuspensionsAndLoopModes"/>, the loop-mode spans opened for a pump snapshot
     /// dated from <paramref name="from"/> on as well.
     /// </summary>
@@ -614,6 +665,9 @@ public interface IStateSpanRepository
         DateTime? to = null,
         CancellationToken cancellationToken = default);
 
+    /// <summary>The number of spans <see cref="GetActivityStateSpansAsync"/> returns with no page.</summary>
+    Task<int> CountActivityStateSpansAsync(DateTime? from, DateTime? to, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Returns the latest <c>StartTimestamp</c> across activity-category state spans written by
     /// <paramref name="source"/> (a connector's resume watermark), or <c>null</c> when that source
@@ -654,14 +708,17 @@ public interface IStateSpanRepository
 
     /// <returns>
     /// The created or updated <see cref="StateSpan"/> records. A span whose original id the user
-    /// deleted is not written and not returned.
+    /// deleted is not written and not returned, and neither is one kept as <see cref="BulkUpsertAsync"/> keeps it
+    /// (<see cref="V4.Repositories.BulkWrite{TRecord}.SpansKept"/>).
     /// </returns>
     Task<V4.Repositories.BulkWrite<StateSpan>> CreateActivitiesAsStateSpansAsync(
         IEnumerable<StateSpan> stateSpans,
         WriteOrigin origin,
         CancellationToken cancellationToken = default);
 
-    /// <returns>The updated <see cref="StateSpan"/>, or <c>null</c> if not found.</returns>
+    /// <returns>
+    /// The updated <see cref="StateSpan"/>, or <c>null</c> if not found or no longer an activity when it is written.
+    /// </returns>
     Task<StateSpan?> UpdateActivityStateSpanAsync(
         string id,
         StateSpan stateSpan,
@@ -671,7 +728,10 @@ public interface IStateSpanRepository
     /// <summary>
     /// Deletes an activity state span by ID, with every other copy in its duplicate group.
     /// </summary>
-    /// <returns>The spans deleted, the requested one first; empty if not found.</returns>
+    /// <returns>
+    /// The spans deleted, the requested one first; empty if not found, or if it is no longer an activity when it is
+    /// deleted.
+    /// </returns>
     Task<IReadOnlyList<StateSpan>> DeleteActivityStateSpanAsync(
         string id,
         WriteOrigin origin,
@@ -684,5 +744,11 @@ public interface IStateSpanRepository
 /// <see langword="null"/> when a row the user deleted, or one of another source, holds the span's original
 /// id, so nothing was written.
 /// </param>
-/// <param name="HeldByAnotherSource">Whether the row that blocked it is a live row of another source.</param>
-public sealed record StateSpanUpsert(StateSpan Span, V4.Repositories.UpsertOutcome? Outcome, bool HeldByAnotherSource = false);
+/// <param name="HeldByAnotherSource">Whether the row that blocked it is a live row of another source, or of a record written with another scope.</param>
+public sealed record StateSpanUpsert(StateSpan Span, V4.Repositories.UpsertOutcome? Outcome, bool HeldByAnotherSource = false)
+{
+    /// <summary>
+    /// The category of the live row that blocked an upload, when that row is of a record written with another scope.
+    /// </summary>
+    public StateSpanCategory? Kept { get; init; }
+}

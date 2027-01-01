@@ -3,6 +3,7 @@
   import { tick, untrack } from "svelte";
   import { resolve } from "$app/paths";
   import { page } from "$app/state";
+  import { shownAddress } from "#lib/navigation/shown-address.js";
   import { getGroups, getReview } from "#lib/api/generated/myTenants.generated.remote.js";
   import {
     createPeopleView,
@@ -30,6 +31,7 @@
   import { Now } from "#lib/hooks/now.svelte.js";
   import { formatMediumDateRange } from "#lib/utils/formatting.js";
   import { plural } from "#lib/utils/plural.js";
+  import { remToPx } from "#lib/utils/rem.js";
   import Flag from "@lucide/svelte/icons/flag";
   import Monitor from "@lucide/svelte/icons/monitor";
   import Users from "@lucide/svelte/icons/users";
@@ -100,11 +102,9 @@
   } from "./review-lens.js";
 
   /** The content width of Tailwind's @4xl container, from which the panel sits beside the list. */
-  const SIDE_BY_SIDE_MIN_PX = 896;
+  const SIDE_BY_SIDE_MIN_REM = 56;
 
-  // Back to an entry written by replaceState lands on the entry's old page.url; the address shown is
-  // page.shallow.url.
-  const address = () => (page.shallow?.url ?? page.url).searchParams;
+  const address = () => shownAddress().searchParams;
 
   let tab = $state<PeopleTab>(tabOf(address()));
   /** What the viewer changed on the tab and has not saved, as the address holds it. */
@@ -230,10 +230,8 @@
     personSlug = searchParams.get("person");
   });
 
-  // page.url keeps the address of the last navigation, not of a replaceState, so the address is
-  // built from what the page holds.
   function addressOf(next: Partial<PageAddress> = {}) {
-    return pageUrl(page.url, { tab, unsaved: changes, person: personSlug, ...next });
+    return pageUrl(shownAddress(), { tab, unsaved: changes, person: personSlug, ...next });
   }
 
   function writeAddress() {
@@ -336,7 +334,7 @@
   const selected = $derived(people.find((person) => person.slug === personSlug));
   // Unmeasured, the page has not chosen a placement yet.
   const placement = $derived(
-    contentWidth === 0 ? null : contentWidth >= SIDE_BY_SIDE_MIN_PX ? "side" : "sheet"
+    contentWidth === 0 ? null : contentWidth >= remToPx(SIDE_BY_SIDE_MIN_REM) ? "side" : "sheet"
   );
 
   // A person who leaves the list, as access ends, takes the open panel with them.

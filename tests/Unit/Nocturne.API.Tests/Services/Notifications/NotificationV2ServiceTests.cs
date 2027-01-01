@@ -5,6 +5,7 @@ using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.API.Services.Notifications;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Contracts.Devices;
+using Nocturne.Core.Contracts.Legacy;
 using Nocturne.API.Services.Realtime;
 using Nocturne.API.Services.Devices;
 using Nocturne.API.Tests.TestDoubles;
@@ -86,7 +87,7 @@ public class NotificationV2ServiceTests
                 }
             ),
             apns,
-            TimeProvider.System
+            new SettableTenantAccessor(), FixedOnlySite.Yes, TimeProvider.System
         );
         _mockProfileProjection
             .Setup(p => p.GetCurrentProfileAsync(It.IsAny<CancellationToken>()))
@@ -141,9 +142,9 @@ public class NotificationV2ServiceTests
             .Returns(Task.CompletedTask)
             .Callback(() => _time.Advance(_clearTakes));
         return new NotificationV1Service(
-                Mock.Of<ILogger<NotificationV1Service>>(), Mock.Of<Nocturne.Core.Contracts.Identity.IAuthorizationService>(),
+                Mock.Of<ILogger<NotificationV1Service>>(),
                 broadcast.Object, SettableTenantAccessor.Resolved(Tenant), _snoozes,
-                new LegacyNotificationStore(_time), _time)
+                new LegacyNotificationStore(_time), new Nocturne.API.Services.Auth.RefusedKeys.RefusedKeyLog(_time), Mock.Of<IDocumentProcessingService>(), _time)
             .AckNotificationAsync(new NotificationAckRequest
             {
                 Level = level,
@@ -158,14 +159,24 @@ public class NotificationV2ServiceTests
     private int Alarms() => _mockSignalRBroadcastService.Invocations.Count(i =>
         i.Method.Name is nameof(ISignalRBroadcastService.BroadcastAlarmAsync) or nameof(ISignalRBroadcastService.BroadcastUrgentAlarmAsync));
 
-    private async Task<NotificationBase[]> SentWithinAsync(int count)
+    private NotificationBase[] Sent() => [.. _mockSignalRBroadcastService.Invocations.ToArray()
+        .Where(i => i.Method.Name is nameof(ISignalRBroadcastService.BroadcastAlarmAsync) or nameof(ISignalRBroadcastService.BroadcastUrgentAlarmAsync))
+        .Select(i => (NotificationBase)i.Arguments[0]!)];
+
+    private async Task<NotificationBase[]> SentAsync(int count)
     {
-        NotificationBase[] Sent() => [.. _mockSignalRBroadcastService.Invocations.ToArray()
-            .Where(i => i.Method.Name is nameof(ISignalRBroadcastService.BroadcastAlarmAsync) or nameof(ISignalRBroadcastService.BroadcastUrgentAlarmAsync))
-            .Select(i => (NotificationBase)i.Arguments[0]!)];
-        for (var i = 0; i < 100 && Sent().Length < count; i++)
-            await Task.Delay(20);
+        await Eventually.UntilAsync($"{count} alarms to be sent", () => Sent().Length >= count);
         return Sent();
+    }
+
+    [Fact]
+    public async Task The_id_of_a_raise_is_not_taken_from_the_caller()
+    {
+        var announcement = new NotificationBase { Title = "Lunch", IsAnnouncement = true, RaiseId = Guid.NewGuid() };
+
+        await _service.ProcessNotificationAsync(announcement);
+
+        _mockSignalRBroadcastService.Verify(b => b.BroadcastAnnouncementAsync(It.Is<NotificationBase>(n => n.RaiseId == null)), Times.Once);
     }
 
     [Theory]
@@ -189,7 +200,7 @@ public class NotificationV2ServiceTests
 
         _time.Advance(TimeSpan.FromSeconds(1));
 
-        (await SentWithinAsync(1)).Should().ContainSingle().Which.Title.Should().Be("newer");
+        (await SentAsync(1)).Should().ContainSingle().Which.Title.Should().Be("newer");
         _mockSignalRBroadcastService.Invocations.Single().Method.Name.Should().Be(sentAs);
         _tenantsSeen.Should().Equal(Tenant);
     }
@@ -208,7 +219,10 @@ public class NotificationV2ServiceTests
         await RaiseAsync(level, group, clear: true);
         _time.Advance(TimeSpan.FromMinutes(30));
 
-        (await SentWithinAsync(Math.Max(sent, 1))).Should().HaveCount(sent);
+        if (sent == 0)
+            (await Eventually.HoldsWithinAsync(() => Sent().Length > 0, TimeSpan.FromSeconds(1))).Should().BeFalse();
+        else
+            (await SentAsync(sent)).Should().HaveCount(sent);
     }
 
     [Fact]
@@ -220,11 +234,11 @@ public class NotificationV2ServiceTests
         await RaiseAsync(2, title: "urgent");
         _time.Advance(TimeSpan.FromMinutes(30) - _clearTakes);
 
-        await SentWithinAsync(1);
+        await SentAsync(1);
         _time.Advance(_clearTakes);
         await Task.Delay(50);
 
-        (await SentWithinAsync(1)).Select(n => n.Title).Should().Equal("urgent");
+        (await SentAsync(1)).Select(n => n.Title).Should().Equal("urgent");
     }
 
     [Fact]
@@ -237,7 +251,7 @@ public class NotificationV2ServiceTests
 
         _time.Advance(TimeSpan.FromMinutes(1));
 
-        (await SentWithinAsync(1)).Select(n => n.Title).Should().Equal("warning");
+        (await SentAsync(1)).Select(n => n.Title).Should().Equal("warning");
     }
 
     [Fact]
@@ -252,10 +266,10 @@ public class NotificationV2ServiceTests
         await RaiseAsync(2, title: "last");
         _time.Advance(TimeSpan.FromMinutes(30));
 
-        await SentWithinAsync(1);
+        await SentAsync(1);
         await Task.Delay(50);
 
-        (await SentWithinAsync(1)).Select(n => n.Title).Should().Equal("last");
+        (await SentAsync(1)).Select(n => n.Title).Should().Equal("last");
     }
 
     [Fact]
@@ -264,11 +278,11 @@ public class NotificationV2ServiceTests
         _snoozes.TrySnooze(Tenant, 2, "default", 60_000);
         await RaiseAsync(2, title: "held");
         _time.Advance(TimeSpan.FromMinutes(1));
-        await SentWithinAsync(1);
+        await SentAsync(1);
 
         await RaiseAsync(2, title: "new");
 
-        (await SentWithinAsync(2)).Select(n => n.Title).Should().Equal("held", "new");
+        (await SentAsync(2)).Select(n => n.Title).Should().Equal("held", "new");
     }
 
     [Theory]
@@ -762,7 +776,7 @@ public class NotificationV2ServiceTests
     public async Task GetNotificationStatusAsync_WithValidLoopService_ReturnsCompleteStatus()
     {
         // Arrange
-        _mockLoopService.Setup(x => x.IsConfigurationValid()).Returns(true);
+        _mockLoopService.Setup(x => x.IsConfigurationValidAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
 
         // Act
         var result = await _service.GetNotificationStatusAsync();
@@ -778,7 +792,7 @@ public class NotificationV2ServiceTests
     public async Task GetNotificationStatusAsync_WithInvalidLoopService_ReturnsLimitedStatus()
     {
         // Arrange
-        _mockLoopService.Setup(x => x.IsConfigurationValid()).Returns(false);
+        _mockLoopService.Setup(x => x.IsConfigurationValidAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
 
         // Act
         var result = await _service.GetNotificationStatusAsync();

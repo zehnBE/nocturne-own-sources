@@ -49,6 +49,7 @@ public class WebhookRequestSender(
     /// <c>X-Nocturne-Timestamp</c>, <c>X-Nocturne-Signature</c>, and
     /// <c>X-Nocturne-Signature-Version</c> headers computed by <see cref="WebhookSignature"/>.
     /// </param>
+    /// <param name="what">What is sent, such as the alert instance, for the log.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>
     /// The URLs that failed to receive the payload (non-2xx answer, transport failure or timeout),
@@ -58,6 +59,7 @@ public class WebhookRequestSender(
         IEnumerable<string> urls,
         string payload,
         string? secret,
+        string what,
         CancellationToken cancellationToken = default
     )
     {
@@ -65,13 +67,18 @@ public class WebhookRequestSender(
         var urlList = urls.Where(url => !string.IsNullOrWhiteSpace(url)).ToList();
 
         var delivered = await Task.WhenAll(
-            urlList.Select(url => SendOneAsync(httpClient, url, payload, secret, cancellationToken)));
+            urlList.Select((url, i) =>
+                SendOneAsync(httpClient, url, i + 1, urlList.Count, payload, secret, what, cancellationToken)));
 
         return [.. urlList.Where((_, i) => !delivered[i])];
     }
 
+    /// <summary>
+    /// A log line names the URL by its position, counted from 1 over the URLs that are not blank: the
+    /// address can be the only credential of the service behind it.
+    /// </summary>
     private async Task<bool> SendOneAsync(
-        HttpClient httpClient, string url, string payload, string? secret, CancellationToken cancellationToken)
+        HttpClient httpClient, string url, int position, int count, string payload, string? secret, string what, CancellationToken cancellationToken)
     {
         using var limit = new CancellationTokenSource(AlertDeliveryClient.Timeout, timeProvider);
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
@@ -81,8 +88,10 @@ public class WebhookRequestSender(
             if (!await OutboundDestination.IsAllowedAsync(url, _addressPolicy, attempt.Token, resolver))
             {
                 logger.LogWarning(
-                    "Refusing to send webhook to {Url}: destination is not allowed under the {Policy} policy",
-                    url,
+                    "Refusing to send {What} to webhook address {Position} of {Count}: destination is not allowed under the {Policy} policy",
+                    what,
+                    position,
+                    count,
                     _addressPolicy
                 );
                 return false;
@@ -103,11 +112,16 @@ public class WebhookRequestSender(
                 content.Headers.Add("X-Nocturne-Signature-Version", "v1");
             }
 
-            using var response = await httpClient.PostAsync(url, content, attempt.Token);
+            // The status is the whole answer: the body is not read.
+            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+            using var response = await httpClient.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, attempt.Token);
             if (response.IsSuccessStatusCode) return true;
             logger.LogWarning(
-                "Webhook delivery failed for {Url} with status {StatusCode}",
-                url,
+                "Webhook delivery of {What} failed for address {Position} of {Count}, status {StatusCode}",
+                what,
+                position,
+                count,
                 response.StatusCode
             );
             return false;
@@ -115,13 +129,22 @@ public class WebhookRequestSender(
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             logger.LogWarning(
-                "Webhook to {Url} timed out after {Timeout} seconds", url, AlertDeliveryClient.Timeout.TotalSeconds);
+                "Sending {What} to webhook address {Position} of {Count} timed out after {Timeout} seconds",
+                what,
+                position,
+                count,
+                AlertDeliveryClient.Timeout.TotalSeconds);
             return false;
         }
         catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException
                                       or NotSupportedException or UriFormatException)
         {
-            logger.LogWarning(ex, "Failed to send webhook to {Url}", url);
+            logger.LogWarning(
+                "Failed to send {What} to webhook address {Position} of {Count}: {Fault}",
+                what,
+                position,
+                count,
+                AlertDeliveryClient.FaultOf(ex));
             return false;
         }
     }

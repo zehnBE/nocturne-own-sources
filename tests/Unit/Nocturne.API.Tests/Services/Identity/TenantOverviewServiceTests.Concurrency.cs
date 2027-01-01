@@ -2,6 +2,7 @@ using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 using Nocturne.API.Reports;
+using Nocturne.API.Services.Devices;
 using Nocturne.API.Services.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models;
@@ -53,6 +54,32 @@ public partial class TenantOverviewServiceTests
             j.OnAReadsFlow.Should().BeFalse("judging runs on the request's own flow, never on a person's read");
         });
         rules.MostJudgingAtOnce.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(5, 3.0)]
+    [InlineData(360, null)]
+    public async Task The_facts_are_judged_on_the_last_reading_with_a_value_when_the_newest_has_none(int minutesAgo, double? rate)
+    {
+        var subjectId = Guid.NewGuid();
+        var options = NewOptions();
+        SeedMembership(options, subjectId, "family", [Scope.GlucoseRead]);
+        var empty = new SensorGlucose { Mgdl = 0, Timestamp = DateTime.UtcNow.AddMinutes(-1) };
+        var valued = new SensorGlucose { Mgdl = 118, Timestamp = DateTime.UtcNow.AddMinutes(-minutesAgo), TrendRate = 3 };
+        var rules = new RecordingRules();
+        var fakes = new Fakes
+        {
+            Default = minutesAgo < 180
+                ? new TenantData { Recent = [empty, valued] }
+                : new TenantData { Recent = [empty], LatestUsable = valued },
+        };
+
+        await NewService(options, fakes: fakes, flagRules: rules)
+            .GetOverviewAsync(subjectId, OverviewRuleSet.All, PeopleQuery.Empty);
+
+        var judged = rules.JudgedOn.Should().ContainSingle().Subject;
+        judged.Latest.Should().BeSameAs(valued);
+        judged.GlucoseRate.Should().Be((decimal?)rate);
     }
 
     [Fact]
@@ -150,7 +177,7 @@ public partial class TenantOverviewServiceTests
 
             public async Task<ViewerJudgement> JudgeAsync(
                 GlucoseReadTenant person, IServiceProvider personScope, SensorGlucose? latest,
-                IReadOnlyList<TrackerInstance>? activeTrackers, PumpSnapshot? pump, OnBoardFigures? onBoard, CancellationToken ct,
+                IReadOnlyList<TrackerInstance>? activeTrackers, LastPumpLevels? pump, OnBoardFigures? onBoard, CancellationToken ct,
                 IReadOnlyList<Goal>? goals = null, DateOnly? today = null, decimal? glucoseRate = null)
             {
                 try
@@ -216,6 +243,7 @@ public partial class TenantOverviewServiceTests
         public Guid? Cancelling { get; init; }
         public List<Guid> BegunFor { get; } = [];
         public List<(Guid Tenant, int ReadsDone, bool OnAReadsFlow)> Judged { get; } = [];
+        public List<(SensorGlucose? Latest, decimal? GlucoseRate)> JudgedOn { get; } = [];
         public int MostJudgingAtOnce { get; private set; }
         public bool Finished { get; private set; }
 
@@ -239,13 +267,16 @@ public partial class TenantOverviewServiceTests
 
             public async Task<ViewerJudgement> JudgeAsync(
                 GlucoseReadTenant person, IServiceProvider personScope, SensorGlucose? latest,
-                IReadOnlyList<TrackerInstance>? activeTrackers, PumpSnapshot? pump, OnBoardFigures? onBoard, CancellationToken ct,
+                IReadOnlyList<TrackerInstance>? activeTrackers, LastPumpLevels? pump, OnBoardFigures? onBoard, CancellationToken ct,
                 IReadOnlyList<Goal>? goals = null, DateOnly? today = null, decimal? glucoseRate = null)
             {
                 var judging = Interlocked.Increment(ref owner._judging);
                 owner.MostJudgingAtOnce = Math.Max(owner.MostJudgingAtOnce, judging);
                 lock (owner.Judged)
+                {
                     owner.Judged.Add((person.Tenant.Id, Volatile.Read(ref owner._readsDone), ReadFlow.Value));
+                    owner.JudgedOn.Add((latest, glucoseRate));
+                }
                 await Task.Yield();
                 Interlocked.Decrement(ref owner._judging);
                 if (person.Tenant.Id == owner.Failing)

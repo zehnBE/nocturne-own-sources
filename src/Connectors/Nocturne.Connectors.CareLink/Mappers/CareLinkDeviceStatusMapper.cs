@@ -3,13 +3,12 @@ using Nocturne.Connectors.CareLink.Models;
 using Nocturne.Connectors.CareLink.Utilities;
 using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
 
 namespace Nocturne.Connectors.CareLink.Mappers;
 
 public static class CareLinkDeviceStatusMapper
 {
-    private const string GuardianFamily = "Guardian";
-
     private static readonly ConnectorLegacyIds LegacyIds = ConnectorLegacyIds.For<CareLinkConnectorConfiguration>();
 
     public static DeviceStatus? Map(CareLinkData? data, double pumpOffsetMs)
@@ -22,8 +21,7 @@ public static class CareLinkDeviceStatusMapper
             ? timestamp.Value.ToMills()
             : data.CurrentServerTime;
 
-        var isGuardian = data.MedicalDeviceFamily?.Contains(GuardianFamily, StringComparison.OrdinalIgnoreCase) == true;
-        var deviceName = $"CareLink {data.MedicalDeviceFamily ?? "Unknown"}";
+        var deviceName = CareLinkLevels.DeviceName(data.MedicalDeviceFamily);
 
         var status = new DeviceStatus
         {
@@ -35,11 +33,11 @@ public static class CareLinkDeviceStatusMapper
             Device = deviceName,
         };
 
-        if (isGuardian)
+        if (data.IsGuardian)
         {
             status.Uploader = new UploaderStatus
             {
-                Battery = data.MedicalDeviceBatteryLevelPercent,
+                Battery = CareLinkLevels.Of(data.MedicalDeviceBatteryLevelPercent),
             };
         }
         else
@@ -48,9 +46,9 @@ public static class CareLinkDeviceStatusMapper
             {
                 Battery = new PumpBattery
                 {
-                    Percent = data.MedicalDeviceBatteryLevelPercent,
+                    Percent = CareLinkLevels.Of(data.MedicalDeviceBatteryLevelPercent),
                 },
-                Reservoir = data.ReservoirRemainingUnits,
+                Reservoir = CareLinkLevels.Of(data.ReservoirRemainingUnits),
                 Clock = CareLinkTimestampParser.ToPumpTime(data.MedicalDeviceTime, pumpOffsetMs),
                 Iob = data.ActiveInsulin != null
                     ? new PumpIob
@@ -71,7 +69,7 @@ public static class CareLinkDeviceStatusMapper
 
             status.Uploader = new UploaderStatus
             {
-                Battery = data.ConduitBatteryLevel,
+                Battery = CareLinkLevels.Of(data.ConduitBatteryLevel),
             };
         }
 
@@ -85,7 +83,7 @@ public static class CareLinkDeviceStatusMapper
                 SensorState = data.SensorState,
                 CalibrationStatus = data.CalibStatus,
                 SessionTimeRemaining = SensorLifeRemainingMinutes(data.SensorDurationMinutes),
-                TransmitterBattery = data.GstBatteryLevel,
+                TransmitterBattery = CareLinkLevels.Of(data.GstBatteryLevel),
             };
         }
 
@@ -156,7 +154,7 @@ public static class CareLinkDeviceStatusMapper
             extended["hardwareRevision"] = info.HardwareRevision;
         if (!string.IsNullOrEmpty(info?.SoftwareRevision))
             extended["softwareRevision"] = info.SoftwareRevision;
-        if (data.ReservoirLevelPercent is { } reservoirPercent)
+        if (CareLinkLevels.Of(data.ReservoirLevelPercent) is { } reservoirPercent)
             extended["reservoirLevelPercent"] = reservoirPercent;
 
         return extended.Count > 0 ? extended : null;

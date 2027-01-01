@@ -33,6 +33,22 @@ public interface IEntryService
     Task<Entry?> GetEntryByIdAsync(string id, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The entry an upload stored under <paramref name="id"/>, as its own reading holds it, or null. When two sources
+    /// report one reading, <see cref="GetEntryByIdAsync"/> can serve the id with the other source's values. It serves no
+    /// reading the sensor marked as not glucose, and this reads one too.
+    /// It does not find an entry by the ObjectId a text id is served as, since that lookup hashes every stored id
+    /// (<see cref="SettleServedIdsAsync"/>).
+    /// </summary>
+    Task<Entry?> GetUploadedEntryAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Gives each of the uploaded <paramref name="entries"/> whose id is the ObjectId a stored text id is served as that
+    /// stored id. A client's upload is settled before it is looked up or created. <see cref="UpsertUploadAsync"/> settles
+    /// those with <c>isValid: false</c> itself and matches the others by their time.
+    /// </summary>
+    Task SettleServedIdsAsync(IReadOnlyList<Entry> entries, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Find the stored entry an upload would duplicate: one of the same type, from the same device (any
     /// device when <paramref name="device"/> is null), at the same Unix millisecond.
     /// </summary>
@@ -124,6 +140,17 @@ public interface IEntryService
     );
 
     /// <summary>
+    /// <see cref="UpdateEntryAsync"/> for an upload sent again: it is written onto the reading
+    /// <see cref="GetUploadedEntryAsync"/> reads, also where reads show another source's copy in its place.
+    /// </summary>
+    /// <returns>The replaced entry, or null when none is stored under <paramref name="id"/></returns>
+    Task<Entry?> ReplaceEntryAsync(
+        string id,
+        Entry entry,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>
     /// Partially update an entry via JSON merge-patch.
     /// </summary>
     /// <remarks>
@@ -146,6 +173,12 @@ public interface IEntryService
 
     /// <summary>The deleted readings, meter readings and calibrations <paramref name="id"/> names, under any key a read by id resolves.</summary>
     Task<IReadOnlyList<StoredTombstone>> GetEntryTombstonesAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Delete the one reading matching the uploader ID or timestamp. Returns the count
+    /// (zero or one), or null if the filter names more than one record.
+    /// </summary>
+    Task<long?> DeleteSingleEntryAsync(string clientId, DateTime timestamp, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Delete multiple entries matching the optional MongoDB query <paramref name="find"/>

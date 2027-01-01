@@ -252,7 +252,7 @@
       <CannotChangeNote of="page" />
     {/if}
 
-    <RawMmolSchedulesAlert />
+    <RawMmolSchedulesAlert wrongUnitRules={data.wrongUnitRules} />
 
     {#if profileNames.length === 0}
       <EmptyState
@@ -299,7 +299,9 @@
                   data-sveltekit-reset="false"
                   data-sveltekit-replacestate
                   class="flex items-center gap-3 p-3 rounded-lg border text-left transition-colors
-                       {isSelected ? 'border-primary bg-primary/5' : 'hover:bg-accent/50'}"
+                       {isSelected
+                    ? 'border-primary bg-primary/5 system-mark'
+                    : 'hover:bg-accent/50'}"
                 >
                   <div
                     class="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg
@@ -405,7 +407,16 @@
             </Alert.Title>
             <Alert.Description>
               <p>
-                {#if origin?.source === TherapySource.Imported}
+                {#if !canWrite && origin?.source === TherapySource.Imported}
+                  You cannot change an imported profile in Nocturne. An app possibly manages these
+                  settings.
+                {:else if !canWrite && origin?.sourceName}
+                  You cannot change this profile in Nocturne. {origin.sourceName} manages these
+                  settings.
+                {:else if !canWrite}
+                  You cannot change this profile in Nocturne. The app that sent it manages these
+                  settings.
+                {:else if origin?.source === TherapySource.Imported}
                   You cannot change an imported profile in Nocturne. If an app manages these
                   settings, change them in the app. To change them here, copy the profile.
                 {:else if origin?.sourceName}
