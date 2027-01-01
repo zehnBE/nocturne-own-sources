@@ -17,6 +17,7 @@ using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Extensions;
@@ -89,7 +90,8 @@ public sealed class ProvisioningController : ControllerBase
     // owner's first sign-in finds it instead of making a second subject. A given apiSecret becomes a migrated
     // direct grant (SHA-1 legacy hash), so uploaders keep working without new settings. Idempotent.
     [HttpPost("owner")]
-    public async Task<IActionResult> ProvisionOwner([FromBody] ProvisionOwnerRequest request, CancellationToken ct)
+    public async Task<IActionResult> ProvisionOwner(
+        [FromBody] ProvisionOwnerRequest request, [FromServices] ITenantRepository tenants, CancellationToken ct)
     {
         if (!IsAuthorized())
             return Unauthorized();
@@ -145,10 +147,21 @@ public sealed class ProvisioningController : ControllerBase
             }
         }
 
+        // The operator brings the data over itself (an import from another site), so the setup wizard has nothing to do:
+        // marked done here as the wizard's own completion would (PasskeyController.CompleteOnboarding).
+        var onboarded = false;
+        if (request.OnboardingComplete == true
+            && await tenants.GetAsync(tenant.Id, ct) is { OnboardingCompletedAt: null })
+        {
+            var now = DateTime.UtcNow;
+            onboarded = await tenants.UpdateAsync(
+                tenant.Id, new TenantEdit(OnboardingCompletedAt: now, SetupHubEnrolledAt: now), ct);
+        }
+
         _logger.LogInformation(
-            "Provisioning: owner {SubjectId} set for tenant {Slug} (legacyGrant={Grant})",
-            subject.Id, request.Slug, legacyGrant);
-        return Ok(new { tenantId = tenant.Id, subjectId = subject.Id, legacyGrant });
+            "Provisioning: owner {SubjectId} set for tenant {Slug} (legacyGrant={Grant}, onboarded={Onboarded})",
+            subject.Id, request.Slug, legacyGrant, onboarded);
+        return Ok(new { tenantId = tenant.Id, subjectId = subject.Id, legacyGrant, onboarded });
     }
 
     // GET api/v4/provisioning/tenants/{slug}: 200 when the tenant exists on this instance, 404 when it does not.
@@ -340,4 +353,5 @@ public sealed record ProvisionOwnerRequest(
     string OwnerSub,
     string? OwnerEmail,
     string? OwnerName,
-    string? ApiSecret);
+    string? ApiSecret,
+    bool? OnboardingComplete = null);
