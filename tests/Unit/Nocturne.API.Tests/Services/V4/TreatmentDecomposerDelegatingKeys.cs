@@ -32,6 +32,10 @@ internal class DelegatingDecomposedTreatmentKeys(IDecomposedTreatmentKeys keys) 
     public virtual Task<IReadOnlySet<Guid>> GetSentDeletedRowsAsync(IReadOnlyCollection<Guid> rowIds, CancellationToken ct = default)
         => keys.GetSentDeletedRowsAsync(rowIds, ct);
 
+    public virtual Task<IReadOnlyList<CopyBehindAConnectors>> GetCopiesBehindConnectorsAsync(
+        IReadOnlyCollection<Guid> rowIds, bool withTheirMeals = false, CancellationToken ct = default)
+        => keys.GetCopiesBehindConnectorsAsync(rowIds, withTheirMeals, ct);
+
     public virtual Task<IReadOnlySet<Guid>> GetRowsOnlyTheirDocumentHoldsAsync(IReadOnlyCollection<Guid> rowIds, CancellationToken ct = default)
         => keys.GetRowsOnlyTheirDocumentHoldsAsync(rowIds, ct);
 
@@ -62,8 +66,15 @@ internal class DelegatingDecomposedTreatmentKeys(IDecomposedTreatmentKeys keys) 
     public virtual Task<string?> GetLegacyIdAsync(Guid rowId, CancellationToken ct = default)
         => keys.GetLegacyIdAsync(rowId, ct);
 
+    public virtual Task<IReadOnlySet<Guid>> GetCarbsOfMealAsync(Guid bolusId, CancellationToken ct = default)
+        => keys.GetCarbsOfMealAsync(bolusId, ct);
+
     public virtual Task<IReadOnlyDictionary<Guid, Type>> GetLiveRowsUnderAsync(string key, CancellationToken ct = default)
         => keys.GetLiveRowsUnderAsync(key, ct);
+
+    public virtual Task<EverStored> GetEverStoredAsync(
+        string? key, IReadOnlyCollection<Guid> rowIds, CancellationToken ct = default)
+        => keys.GetEverStoredAsync(key, rowIds, ct);
 
     public virtual Task<bool> IsWrittenOntoAsync(string key, CancellationToken ct = default)
         => keys.IsWrittenOntoAsync(key, ct);

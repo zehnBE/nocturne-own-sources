@@ -4,6 +4,7 @@
   import BgCheckSwatch from "./legend/BgCheckSwatch.svelte";
   import BasalGapSwatch from "./legend/BasalGapSwatch.svelte";
   import SensorErrorSwatch from "./legend/SensorErrorSwatch.svelte";
+  import UnsmoothedSwatch from "./legend/UnsmoothedSwatch.svelte";
   import type { Snippet } from "svelte";
   import { cn } from "@nocturne/ui/utils";
   import { glucoseEdges, glucoseText, type GlucoseUnits } from "./format.js";
@@ -67,6 +68,7 @@
     showOverrideSpans: boolean;
     showProfileSpans: boolean;
     showActivitySpans: boolean;
+    showUnsmoothed?: boolean;
 
     // Toggle callbacks
     onToggleBasal: () => void;
@@ -80,6 +82,7 @@
     onToggleOverrideSpans: () => void;
     onToggleProfileSpans: () => void;
     onToggleActivitySpans: () => void;
+    onToggleUnsmoothed?: () => void;
 
     // Data for conditional rendering
     deviceEventMarkers: DeviceEventMarker[];
@@ -98,6 +101,8 @@
 
     // Marks keyed only on paper, where there is no tooltip to name them
     hasBgChecks?: boolean;
+    /** A reading in view has an unsmoothed value behind the one shown. */
+    hasUnsmoothed?: boolean;
     /** A reading in view was marked invalid by the sensor, so the glucose track outlines it. */
     hasInvalidReadings?: boolean;
     /** A period in view is left out of statistics, so the glucose lane shades it. */
@@ -128,6 +133,7 @@
     showOverrideSpans,
     showProfileSpans,
     showActivitySpans,
+    showUnsmoothed = false,
     onToggleBasal,
     onToggleIob,
     onToggleCob,
@@ -139,6 +145,7 @@
     onToggleOverrideSpans,
     onToggleProfileSpans,
     onToggleActivitySpans,
+    onToggleUnsmoothed,
     deviceEventMarkers,
     systemEvents,
     pumpModeSpans,
@@ -149,6 +156,7 @@
     expandedPumpModes,
     onToggleExpandedPumpModes,
     hasBgChecks = false,
+    hasUnsmoothed = false,
     hasInvalidReadings = false,
     hasExcludedTime = false,
     hasUnreportedBasal = false,
@@ -205,7 +213,7 @@
      printed key names each range's bounds for reading a point against the rules. -->
 {#snippet glucoseRangeIndicator(colorClass: string, label: string, bounds: string)}
   <div class="flex items-center gap-1">
-    <div class="w-2 h-2 rounded-full {colorClass}"></div>
+    <div class="w-2 h-2 rounded-full color-key {colorClass}"></div>
     <span>{label}</span>
     <span class="hidden print:inline">{bounds}</span>
   </div>
@@ -215,13 +223,15 @@
 <!-- Scheduled step, then temp step: the pair the basal track draws. -->
 {#snippet basalIcon()}
   <div class="flex items-end">
-    <div class="w-2 h-1.5 bg-insulin-basal"></div>
-    <div class="w-2 h-2.5 bg-insulin-temp-basal border border-insulin-bolus"></div>
+    <div class="w-2 h-1.5 bg-insulin-basal color-key"></div>
+    <div class="w-2 h-2.5 bg-insulin-temp-basal border border-insulin-bolus color-key"></div>
   </div>
 {/snippet}
-{#snippet iobIcon()}<div class="w-3 h-2 bg-iob-basal border border-insulin"></div>{/snippet}
+{#snippet iobIcon()}
+  <div class="w-3 h-2 bg-iob-basal border border-insulin color-key"></div>
+{/snippet}
 {#snippet cobIcon()}
-  <div class="w-3 h-2 bg-carbs/40 border border-carbs {bgPatternClass('carbs')}"></div>
+  <div class="w-3 h-2 bg-carbs/40 border border-carbs color-key {bgPatternClass('carbs')}"></div>
 {/snippet}
 {#snippet bolusIconSnippet()}<BolusIcon size={16} />{/snippet}
 {#snippet carbsIconSnippet()}<CarbsIcon size={16} />{/snippet}
@@ -252,24 +262,27 @@
 {/snippet}
 {#snippet bgCheckSwatch()}<BgCheckSwatch />{/snippet}
 {#snippet sensorErrorSwatch()}<SensorErrorSwatch />{/snippet}
+{#snippet unsmoothedSwatch()}<UnsmoothedSwatch />{/snippet}
 {#snippet excludedTimeSwatch()}
-  <div class="h-3 w-3 rounded-sm bg-muted-foreground/15"></div>
+  <div class="h-3 w-3 rounded-sm bg-muted-foreground/15 color-key"></div>
 {/snippet}
 {#snippet hatchSwatch()}<TextureSwatch texture="basal-unreported" color="transparent" />{/snippet}
 {#snippet basalGapSwatch()}<BasalGapSwatch />{/snippet}
 {#snippet extendedBolusSwatch()}
-  <div class="h-2.5 w-3 bg-insulin-extended-bolus"></div>
+  <div class="h-2.5 w-3 bg-insulin-extended-bolus color-key"></div>
 {/snippet}
 {#snippet overrideIcon()}
-  <div class="w-3 h-2 rounded border border-pump-mode-boost bg-pump-mode-boost opacity-30"></div>
+  <div
+    class="w-3 h-2 rounded border border-pump-mode-boost bg-pump-mode-boost color-key opacity-30"
+  ></div>
 {/snippet}
 {#snippet profileIcon()}
-  <div class="w-3 h-2 rounded border border-chart-1 bg-chart-1 opacity-20"></div>
+  <div class="w-3 h-2 rounded border border-chart-1 bg-chart-1 color-key opacity-20"></div>
 {/snippet}
 {#snippet activityIcon()}
   <div class="flex items-center gap-0.5">
-    <div class="w-2 h-2 rounded bg-pump-mode-sleep"></div>
-    <div class="w-2 h-2 rounded bg-pump-mode-exercise"></div>
+    <div class="w-2 h-2 rounded bg-pump-mode-sleep color-key"></div>
+    <div class="w-2 h-2 rounded bg-pump-mode-exercise color-key"></div>
   </div>
 {/snippet}
 
@@ -328,6 +341,9 @@
   {/if}
 
   <!-- Data toggles -->
+  {#if hasUnsmoothed && onToggleUnsmoothed && !omitted.includes("unsmoothed")}
+    {@render legendToggle(showUnsmoothed, onToggleUnsmoothed, labels.unsmoothed, unsmoothedSwatch)}
+  {/if}
   {#if !omitted.includes("basal")}
     {@render legendToggle(showBasal, onToggleBasal, labels.basal, basalIcon)}
   {/if}

@@ -8,9 +8,15 @@ public class ReleaseCheckOptions
     public const string SectionName = "ReleaseCheck";
 
     /// <summary>
-    /// Off for a hosted deployment, whose tenant owners do not install updates.
+    /// Off for a hosted deployment, whose tenant owners do not install updates. This build keeps it off for good: no
+    /// setting turns it on, so no instance asks api.github.com for releases (the operator updates the images).
     /// </summary>
-    public bool Enabled { get; set; } = true;
+    public bool Enabled
+    {
+        get => false;
+        // Bound from configuration; ignored on purpose.
+        set { }
+    }
 
     public string Owner { get; set; } = GitHubApi.DefaultOwner;
 

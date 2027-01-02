@@ -1,8 +1,24 @@
-import { setUpBy, type Chapter, type ChapterId, type Plan, type PlanStep } from "./plan.js";
+import {
+  NIGHTSCOUT_OFF,
+  setUpBy,
+  type Chapter,
+  type ChapterId,
+  type Plan,
+  type PlanStep,
+} from "./plan.js";
 import { product as productOf, type ProductId } from "./products.js";
 
-/** Nothing waits for it, and the guide never offers it as the next part. */
-export const isExtra = ({ id }: Chapter) => id === "turn-off-nightscout";
+/**
+ * Nothing waits for it, and the guide never offers it as the next part. That ends when Nightscout
+ * is off and the account that takes its place is not on: Nocturne then gets no doses.
+ */
+export const isExtra = ({ id, steps, nightscoutComesBack }: Chapter, done: readonly string[]) =>
+  id === "turn-off-nightscout" &&
+  !(
+    !nightscoutComesBack &&
+    done.includes(NIGHTSCOUT_OFF) &&
+    steps.some((step) => step.product !== "nightscout" && !isDone(step, done))
+  );
 
 export const isDone = ({ id }: PlanStep, done: readonly string[]) => done.includes(id);
 
@@ -37,23 +53,10 @@ const chapterOf = (plan: Plan, id: ChapterId) => plan.chapters.find((chapter) =>
 export const firstSource = (plan: Plan): ProductId | undefined =>
   chapterOf(plan, "first-reading")?.steps.find(({ kind }) => kind === "check-glucose")?.product;
 
-/** Who brings the glucose of the sensor and the insulin of the pump, when Nightscout does not. */
-export function sourcesOf(plan: Plan): { glucose?: ProductId; insulin?: ProductId } {
-  const inChapter = (id: ChapterId) =>
-    chapterOf(plan, id)?.steps.find(({ product }) => product && product !== "nightscout")?.product;
-  const first = firstSource(plan);
-  const glucose = inChapter("glucose") ?? (first === "nightscout" ? undefined : first);
-  return { glucose, insulin: inChapter("insulin") ?? chapterOf(plan, "insulin")?.coveredBy };
-}
-
 /** The parts that prepare a connection or look at it, and do not make it. */
-const AROUND: readonly ChapterId[] = [
-  "get-ready",
-  "site",
-  "first-reading",
-  "import",
-  "turn-off-nightscout",
-];
+const AROUND: readonly ChapterId[] = ["get-ready", "site", "first-reading", "import"];
+const isAboutTheEnd = ({ id }: Chapter, { product }: PlanStep) =>
+  id === "turn-off-nightscout" && product === "nightscout";
 
 /**
  * What is prepared outside Nocturne, and what is connected. The source of the first reading is
@@ -75,7 +78,12 @@ export function connections(
   const hasReading = reading !== undefined && isFinished(reading, done);
   const site = chapterOf(plan, "site");
   const prepared = plan.chapters.filter(({ id }) => id === "get-ready");
-  const making = plan.chapters.filter(({ id }) => !AROUND.includes(id));
+  const making = plan.chapters
+    .filter(({ id }) => !AROUND.includes(id))
+    .map((chapter) => ({
+      ...chapter,
+      steps: chapter.steps.filter((step) => !isAboutTheEnd(chapter, step)),
+    }));
 
   const products = plan.chapters.flatMap(({ steps }) => steps.flatMap(setUpBy));
   for (const product of products) {
@@ -90,5 +98,6 @@ export function connections(
     connected.add("nocturne");
     connected.add(first ?? "meter");
   }
+  if (done.includes(NIGHTSCOUT_OFF)) connected.delete("nightscout");
   return { ready, connected };
 }

@@ -164,7 +164,7 @@ internal sealed class CopiedRecords(
                 copiedRows.DeleteUneditedAsync(kind, source, keys, auditedSince, cancellationToken);
             deleted = kind == CopiedRowKind.Food && foodNames is not null
                 ? await foodNames.AnnouncingFoodsAsync(DeleteStoredAsync, cancellationToken)
-                : await DeleteStoredAsync();
+                : await treatments.DeletingByConnectorAsync(DeleteStoredAsync);
         }
 
         if (kind == CopiedRowKind.Food)
@@ -175,6 +175,8 @@ internal sealed class CopiedRecords(
         string[] activityIds = [.. deleted.Where(row => IsActivity(kind, row)).Select(row => row.Key)];
         if (activityIds.Length > 0)
             await activities.AnnounceDeletedAsync(activityIds);
+        if (kind is CopiedRowKind.SleepSession or CopiedRowKind.HeartRate or CopiedRowKind.StepCount)
+            await treatments.SendActivitiesDeletedByConnectorAsync([.. deleted.Select(row => new RowOfDelete(row.Id, row.Key))]);
         return deleted.Count;
     }
 

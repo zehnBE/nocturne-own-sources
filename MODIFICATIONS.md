@@ -3,8 +3,8 @@
 This repository is the source code of a modified version of Nocturne
 (<https://github.com/nightscout/nocturne>), licensed under the GNU Affero General Public License v3.0 like the original.
 
-- Based on upstream commit `f7a19ab9e4f1843621014d8e4eefca9f521d25d0`.
-- Modified on 2027-01-01.
+- Based on upstream commit `14713d60ece54418466ac37246e28f7935cfdb59`.
+- Modified on 2027-01-02.
 
 Files changed from that upstream commit (A added, M modified, D deleted):
 
@@ -31,6 +31,7 @@ Files changed from that upstream commit (A added, M modified, D deleted):
 - M `src/API/Nocturne.API/Services/Entries/EntryService.cs`
 - M `src/API/Nocturne.API/Services/Identity/TenantService.cs`
 - M `src/API/Nocturne.API/Services/Jobs/JobScheduler.cs`
+- M `src/API/Nocturne.API/Services/Platform/Releases/ReleaseCheckOptions.cs`
 - M `src/API/Nocturne.API/Services/Telemetry/UsageReportReceiver.cs`
 - M `src/API/Nocturne.API/Services/Treatments/IV4ToLegacyProjectionService.cs`
 - M `src/API/Nocturne.API/Services/Treatments/TreatmentReadService.cs`

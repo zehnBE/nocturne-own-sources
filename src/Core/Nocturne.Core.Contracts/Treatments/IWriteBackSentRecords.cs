@@ -185,11 +185,32 @@ public interface IWriteBackSentRecords : IWriteBackSends
     /// </summary>
     Task<string?> GetHeldCopyKeyAsync(Guid recordId, CancellationToken ct = default);
 
+    /// <summary>
+    /// Each live bolus and carb intake a person or an app gave, in the duplicate groups of <paramref name="rowIds"/>, that reads hide behind
+    /// a connector's. The connector's is not sent, so the document of the other is that of the dose reads show. None of a
+    /// group with a copy that the Nightscout connector pulled (<see cref="GetHeldCopyKeyAsync"/>), nor of one whose
+    /// connector's record has a document of its own, or one that stayed for it (<see cref="GetStayedDocumentsAsync"/>).
+    /// </summary>
+    /// <param name="rowIds">The rows.</param>
+    /// <param name="withTheirMeals">Whether the boluses and the carbs of the meals of <paramref name="rowIds"/> are asked for too.</param>
+    /// <param name="ct">Cancels the operation.</param>
+    Task<IReadOnlyList<CopyBehindAConnectors>> GetCopiesBehindConnectorsAsync(
+        IReadOnlyCollection<Guid> rowIds, bool withTheirMeals = false, CancellationToken ct = default);
+
     /// <summary>The legacy id of the live treatment row <paramref name="rowId"/>, or null when it has none.</summary>
     Task<string?> GetLegacyIdAsync(Guid rowId, CancellationToken ct = default);
 
+    /// <summary>The live carb intakes in the meal of the bolus <paramref name="bolusId"/>.</summary>
+    Task<IReadOnlySet<Guid>> GetCarbsOfMealAsync(Guid bolusId, CancellationToken ct = default);
+
     /// <summary>The live treatment rows with <paramref name="key"/> as their legacy id, each with its kind of record.</summary>
     Task<IReadOnlyDictionary<Guid, Type>> GetLiveRowsUnderAsync(string key, CancellationToken ct = default);
+
+    /// <summary>
+    /// What Nocturne has held of one treatment, deleted rows included: those of <paramref name="rowIds"/>, those with
+    /// <paramref name="key"/> as their legacy id, and those in the group of either.
+    /// </summary>
+    Task<EverStored> GetEverStoredAsync(string? key, IReadOnlyCollection<Guid> rowIds, CancellationToken ct = default);
 
     /// <summary>
     /// Whether a live record under <paramref name="key"/>, its legacy id or else its uuid, says that a send of Nocturne's under
@@ -213,6 +234,11 @@ public interface IWriteBackSentRecords : IWriteBackSends
 /// </param>
 public sealed record DeletedDocument(
     Guid Row, SentDocument Document, bool HeldLive, bool IsBesideALiveHalf = false, bool LiveHalfHasNoOther = false);
+
+/// <param name="Shown">The connector's record, which reads show.</param>
+/// <param name="Copy">The record hidden behind it.</param>
+/// <param name="IsSent">Whether upstream accepted a send of <paramref name="Copy"/>.</param>
+public sealed record CopyBehindAConnectors(Guid Shown, Guid Copy, bool IsSent);
 
 /// <param name="Of">The row under the key.</param>
 /// <param name="Key">The key.</param>
@@ -260,6 +286,12 @@ public sealed record WriteBackSentRecord(
     /// </summary>
     public IReadOnlyCollection<Guid>? Rows { get; init; }
 
+    /// <summary>
+    /// For an upstream edit a pull applied, the kinds of record it left as they are: their rows keep what they had, so a
+    /// pull that takes those kinds reads the document as an edit it has yet to apply. The same for each record of a call.
+    /// </summary>
+    public IReadOnlySet<Type> LeavesOut { get; init; } = new HashSet<Type>();
+
     /// <summary>Whether the send went to the document of another record than the row it is stamped on.</summary>
     public bool OnlyCarried { get; init; }
 
@@ -271,4 +303,18 @@ public sealed record WriteBackSentRecord(
         LegacyId is { Length: > 0 } key
             ? LegacyIdCase.Stored(key) == LegacyIdCase.Stored(legacyId)
             : RecordId == rowId || string.IsNullOrEmpty(legacyId);
+}
+
+/// <param name="Kinds">
+/// The kinds of the rows. A part of the treatment's document that is of no such kind was never stored, so nobody took it
+/// out here, unless Nocturne sent the document itself.
+/// </param>
+/// <param name="Sends">What the rows keep of the sends upstream accepted (<see cref="WriteBackFingerprint.SendAccepted"/>).</param>
+/// <param name="At">When it was read.</param>
+public sealed record EverStored(IReadOnlySet<Type> Kinds, IReadOnlyList<string> Sends, DateTimeOffset At)
+{
+    /// <summary>Whether <paramref name="document"/>, as upstream holds it, is one Nocturne sent.</summary>
+    public bool IsSent(Treatment document) =>
+        WriteBackFingerprint.Of(document) is var fingerprint
+        && Sends.Any(kept => WriteBackFingerprint.MayBeSent(kept, fingerprint, At));
 }

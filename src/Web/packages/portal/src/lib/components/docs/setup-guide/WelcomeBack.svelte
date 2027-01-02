@@ -7,10 +7,14 @@
   import { endingOf } from "./ending.svelte.js";
   import { guide } from "./guide.svelte.js";
   import { open } from "./open.js";
+  import { misfitText } from "./phone-notes.js";
 
   const ending = $derived(endingOf(guide));
-  const question = $derived(guide.mapped ? null : guide.firstUnanswered());
-  const next = $derived(guide.mapped ? guide.next : undefined);
+  const misfit = $derived(guide.blockers[0]);
+  const question = $derived(guide.mapped ? (misfit?.question ?? null) : guide.firstUnanswered());
+  const next = $derived(
+    guide.mapped && !misfit && guide.stillOn.length === 0 ? guide.next : undefined
+  );
   // A part that asks something opens on the map, which has the question.
   const step = $derived(next && next.asks.length === 0 ? guide.nextStep(next) : undefined);
   const text = $derived(next && step && stepText(step, next.id, guide.stepReader));
@@ -32,10 +36,15 @@
     <DocsHero hero={{ artwork: "crescent-moon", palette: "moonlight" }} class="mb-6 w-28 sm:w-36" />
     <GuideHeading size="lead">Welcome back</GuideHeading>
     <p class="mt-4 max-w-prose text-lead text-muted-foreground">
-      {#if question}
+      {#if misfit}
+        {misfitText(guide.blockers, guide.reading.asker.helps)} The guide asks you to select again.
+        {#if guide.done.length > 0}Your finished steps stay.{/if}
+      {:else if question}
         Your answers are still here. You can continue with the next question.
       {:else if !guide.mapped}
         Your answers are still here, and your plan is ready.
+      {:else if guide.stillOn.length > 0}
+        Your plan is still here. It starts with something to turn off in Nocturne.
       {:else if !next && !guide.complete}
         Your plan is still here, with the parts that you left for later.
       {:else if !next}
